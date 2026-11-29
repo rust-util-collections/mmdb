@@ -37,8 +37,9 @@ store. It writes and syncs the header and initial edit before publishing
 
 1. Read `CURRENT`, open the named MANIFEST, and decode its header. A missing
    referenced MANIFEST or an unsupported header yields `Corruption`. A
-   writable opener checks the requested level count and prefix length and
-   reports `InvalidArgument` on mismatch. A read-only opener adopts both.
+   writable opener checks the requested level count and prefix length by
+   default, reporting `InvalidArgument` on mismatch. Read-only opens and
+   writable opens with `adopt_manifest_geometry` adopt both stored values.
 2. Replay the edits to determine the surviving files, then open those SSTs.
    Validate sizes, file-key bounds, range-deletion metadata, and disjoint
    file-key bounds within every level below L0.

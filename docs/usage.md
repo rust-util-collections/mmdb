@@ -10,9 +10,11 @@ existing database. The default, `create_if_missing = true`, also creates a
 missing store. Set `with_create_if_missing(false)` when a typo in the path
 should fail. To create a new store only, set `with_error_if_exists(true)`.
 
-Creation records two settings in the MANIFEST. Supply the same `num_levels`
-and `prefix_len` on each writable reopen. A mismatch returns
-`ErrorKind::InvalidArgument`. If `CURRENT` is missing alongside an SST or WAL,
+Creation records `num_levels` and `prefix_len` in the MANIFEST. By default,
+a writable reopen checks both settings and returns `ErrorKind::InvalidArgument`
+on mismatch. Set `with_adopt_manifest_geometry(true)` to reuse the stored
+values on reopen. Creation always validates the supplied settings.
+If `CURRENT` is missing alongside an SST or WAL,
 creation returns `ErrorKind::Corruption`. MMDB syncs the parent of each
 directory it creates. If you supply an existing directory under a search-only
 parent, its entry must already be durable. [Creation and recovery](architecture/recovery.md)
@@ -163,6 +165,8 @@ while let Some((key, _)) = rows.step_next()? {
 ```
 
 `with_fill_cache(false)` serves cached hits and skips insertion on misses.
+Add `with_fill_index_cache(true)` to admit SST index leaves independently
+while keeping data misses out of the cache.
 Scan predicates apply to visible rows. `iter_with_batch` also overlays pending
 mutations from a `WriteBatchWithIndex`. [Scan behavior](architecture/reads.md#range-and-prefix-scans)
 
