@@ -515,11 +515,17 @@ impl BlockCachePool {
         &self.inner[idx].0
     }
 
-    fn invalidate_key(&self, key: &CacheKey, check_overflow: bool) {
+    fn invalidate_key(&self, key: &CacheKey, check_overflow: bool, remove_from_index: bool) {
         let hash = hash_cache_key(key);
-        self.segment_for_hash(hash).write().remove_key(key);
-        if check_overflow {
-            self.overflow.0.write().remove_key(key);
+        let mut seg = self.segment_for_hash(hash).write();
+        let removed = if check_overflow {
+            let mut overflow = self.overflow.0.write();
+            seg.remove_key(key) | overflow.remove_key(key)
+        } else {
+            seg.remove_key(key)
+        };
+        if removed && remove_from_index {
+            self.index.remove(key);
         }
     }
 
@@ -679,39 +685,31 @@ impl BlockCache {
         let key = (self.member, file_number, block_offset);
         // Block weights fit in u32. A larger allocation cannot be charged in
         // full, and a replacement must retire any older cached value.
+        // Lock hierarchy: `segment[i]` -> `overflow` -> `FileOffsetsIndex`.
         let Ok(weight) = u32::try_from(value.0.raw_arc().capacity().max(1)) else {
             let has_overflow = self.pool.has_overflow.load(Ordering::Acquire);
-            self.pool.invalidate_key(&key, has_overflow);
-            self.pool.index.remove(&key);
+            self.pool.invalidate_key(&key, has_overflow, true);
             return;
         };
         let weight_u64 = weight as u64;
         if weight_u64 > self.pool.capacity_bytes {
             let has_overflow = self.pool.has_overflow.load(Ordering::Acquire);
-            self.pool.invalidate_key(&key, has_overflow);
-            self.pool.index.remove(&key);
+            self.pool.invalidate_key(&key, has_overflow, true);
             return;
         }
         let hash = hash_cache_key(&key);
         if weight_u64 > self.pool.segment_capacity {
             self.pool.has_overflow.store(true, Ordering::Release);
-            let mut existed_in_main = self.pool.segment_for_hash(hash).write().remove_key(&key);
+            let mut seg = self.pool.segment_for_hash(hash).write();
             let mut overflow = self.pool.overflow.0.write();
-            if existed_in_main && !overflow.index.contains_key(&key) {
-                self.pool.index.remove(&key);
-                existed_in_main = false;
-            }
-            let _ = existed_in_main;
+            let _ = seg.remove_key(&key);
             overflow.insert(key, value, weight_u64, &self.pool.index);
             return;
         }
-        let mut existed_in_overflow = false;
-        if self.pool.has_overflow.load(Ordering::Acquire) {
-            existed_in_overflow = self.pool.overflow.0.write().remove_key(&key);
-        }
         let mut shard = self.pool.segment_for_hash(hash).write();
-        if existed_in_overflow && !shard.index.contains_key(&key) {
-            self.pool.index.remove(&key);
+        if self.pool.has_overflow.load(Ordering::Acquire) {
+            let mut overflow = self.pool.overflow.0.write();
+            let _ = overflow.remove_key(&key);
         }
         shard.insert(key, value, weight_u64, &self.pool.index);
     }
@@ -828,7 +826,7 @@ impl BlockCache {
             let has_overflow = self.pool.has_overflow.load(Ordering::Acquire);
             for offset in offsets {
                 let key = (self.member, file_number, offset);
-                self.pool.invalidate_key(&key, has_overflow);
+                self.pool.invalidate_key(&key, has_overflow, false);
             }
         }
     }
@@ -855,7 +853,7 @@ impl BlockCache {
         for (file_number, offsets) in files {
             for offset in offsets {
                 let key = (self.member, file_number, offset);
-                self.pool.invalidate_key(&key, has_overflow);
+                self.pool.invalidate_key(&key, has_overflow, false);
             }
         }
     }
@@ -1297,5 +1295,48 @@ mod tests {
         assert!(cache.get(1, 0).is_some());
         assert!(cache.get(1, 3).is_some());
         assert!(cache.get(1, 1).is_none());
+    }
+
+    #[test]
+    fn cross_tier_and_oversized_replacements_keep_file_index_consistent() {
+        let pool = Arc::new(BlockCachePool::new(64 * 1024 * 1024));
+        let cache = Arc::new(pool.attach());
+
+        // Transition same key main -> overflow -> main -> over-capacity -> main,
+        // including concurrent threads racing across tiers.
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let c = Arc::clone(&cache);
+                thread::spawn(move || {
+                    for step in 0..32u32 {
+                        let size = match (t + step) % 3 {
+                            0 => 1024,
+                            1 => 2 * 1024 * 1024,
+                            _ => 70 * 1024 * 1024,
+                        };
+                        c.insert(1, 0, vec![step as u8; size]);
+                    }
+                })
+            })
+            .collect();
+        for handle in threads {
+            handle.join().unwrap();
+        }
+
+        // Ensure a valid entry is resident, then verify `invalidate_file` and `detach`
+        // sweep both tiers cleanly with zero stranded entries.
+        cache.insert(1, 0, vec![0x5A; 2 * 1024 * 1024]);
+        cache.insert(1, 0, vec![0xA5; 512]);
+        assert_eq!(pool.entry_count(), 1);
+        cache.invalidate_file(1);
+        assert!(cache.get(1, 0).is_none());
+        assert_eq!(pool.entry_count(), 0);
+
+        cache.insert(2, 0, vec![0xCC; 2 * 1024 * 1024]);
+        assert_eq!(pool.entry_count(), 1);
+        cache.detach();
+        assert_eq!(pool.entry_count(), 0);
+        assert_eq!(pool.usage().segmented_weighted_bytes, 0);
+        assert_eq!(pool.usage().overflow_weighted_bytes, 0);
     }
 }

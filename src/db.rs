@@ -3775,7 +3775,8 @@ impl DB {
     // Snapshot registration and group publication both hold inner. At the last
     // range write covering any elementary interval, one sequence can be needed
     // per distinct snapshot plus the group's newest visible sequence. Snapshots
-    // taken later all see that same latest range unless another write covers it.
+    // taken later all see that same latest range unless another write covers it,
+    // including snapshots acquired via `wants_snapshot` earlier in this group.
     fn admit_range_stripes(&self, requests: &mut WriteGroup) {
         #[cfg(not(test))]
         let limit = MAX_RANGE_STRIPES;
@@ -3784,26 +3785,56 @@ impl DB {
             .snapshot_list
             .range_stripe_limit
             .load(Ordering::Relaxed);
-        if self.snapshot_list.count.load(Ordering::Relaxed) < limit {
+        let group_snapshots = requests
+            .iter()
+            .filter(|&&ptr| {
+                // SAFETY: `wants_snapshot` is immutable while the owner waits.
+                unsafe { (*ptr).wants_snapshot }
+            })
+            .count();
+        if self
+            .snapshot_list
+            .count
+            .load(Ordering::Relaxed)
+            .saturating_add(group_snapshots)
+            < limit
+        {
             return;
         }
-        let mut full = None;
+        let mut sim_next_seq = self.sequence.load(Ordering::Acquire);
+        let current_seq = sim_next_seq.saturating_sub(1);
+        let mut distinct: Option<Vec<u64>> = None;
         requests.retain(|&mut ptr| {
-            // SAFETY: the leader has exclusive access to result, and batch is
-            // immutable until completion.
-            let batch = unsafe { &(*ptr).batch };
-            if batch
+            // SAFETY: the leader has exclusive access to result, and batch and
+            // wants_snapshot are immutable until completion.
+            let (batch, wants_snapshot) = unsafe { (&(*ptr).batch, (*ptr).wants_snapshot) };
+            let has_range_delete = batch
                 .entries()
-                .any(|entry| entry.value_type == ValueType::RangeDeletion)
-                && *full.get_or_insert_with(|| self.snapshot_list.as_sorted_vec().len() >= limit)
-            {
-                // SAFETY: only the active leader writes `result` before `STATE_DONE`.
-                unsafe {
-                    (*ptr).result = Some(Err(Error::invalid_argument(
-                        "too many distinct live snapshot sequences for a range-deletion SST leaf",
-                    )))
-                };
-                return false;
+                .any(|entry| entry.value_type == ValueType::RangeDeletion);
+            if has_range_delete {
+                let snaps = distinct.get_or_insert_with(|| self.snapshot_list.as_sorted_vec());
+                if snaps.len() >= limit {
+                    // SAFETY: only the active leader writes `result` before `STATE_DONE`.
+                    unsafe {
+                        (*ptr).result = Some(Err(Error::invalid_argument(
+                            "too many distinct live snapshot sequences for a range-deletion SST leaf",
+                        )))
+                    };
+                    return false;
+                }
+            }
+            let batch_len = batch.len() as u64;
+            let req_seq = if batch_len == 0 {
+                current_seq
+            } else {
+                sim_next_seq.saturating_add(batch_len) - 1
+            };
+            sim_next_seq = sim_next_seq.saturating_add(batch_len);
+            if wants_snapshot {
+                let snaps = distinct.get_or_insert_with(|| self.snapshot_list.as_sorted_vec());
+                if let Err(pos) = snaps.binary_search(&req_seq) {
+                    snaps.insert(pos, req_seq);
+                }
             }
             true
         });
@@ -3916,8 +3947,8 @@ impl DB {
                 true
             });
         }
-        self.admit_range_stripes(&mut group);
         Self::admit_same_key_runs(&inner.active_memtable, &mut group);
+        self.admit_range_stripes(&mut group);
         let batch_group = group.as_slice();
         let total_ops: u64 = batch_group
             .iter()
@@ -4066,12 +4097,26 @@ impl DB {
             }
         }
 
-        let group_id = if track_report && !assigned.is_empty() {
+        let group_size = assigned
+            .iter()
+            .filter(|&&(p, _)| {
+                // SAFETY: request pointers remain owned by this leader until `STATE_DONE`.
+                matches!(unsafe { (*p).kind }, WriteRequestKind::Batch)
+            })
+            .count();
+        let report_leader_ptr = assigned
+            .iter()
+            .map(|&(p, _)| p)
+            .find(|&p| {
+                // SAFETY: as above.
+                matches!(unsafe { (*p).kind }, WriteRequestKind::Batch)
+            })
+            .unwrap_or(self_ptr);
+        let group_id = if track_report && group_size > 0 {
             self.next_write_group_id.fetch_add(1, Ordering::Relaxed)
         } else {
             0
         };
-        let group_size = assigned.len();
         for &(req_ptr, first_seq) in &assigned {
             // SAFETY: request pointers remain owned by this leader until `STATE_DONE`.
             unsafe {
@@ -4089,7 +4134,7 @@ impl DB {
                     (*req_ptr).report = Some(WriteReport {
                         group_id,
                         group_size,
-                        is_leader: req_ptr == self_ptr,
+                        is_leader: req_ptr == report_leader_ptr,
                         sequence: req_seq,
                         queue_wait: Duration::ZERO,
                         wal_append: wal_append_dur,
@@ -9131,5 +9176,120 @@ mod tests {
             wait_until_settled(&db, "dead_key_sweep move_l0");
             db.close().unwrap();
         }
+    }
+
+    #[test]
+    fn write_and_snapshot_intra_group_registrations_respect_range_stripe_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_test_db(dir.path());
+        db.snapshot_list
+            .range_stripe_limit
+            .store(3, Ordering::Relaxed);
+
+        let mut requests = [0, 1, 2, 3].map(|_| {
+            let mut batch = WriteBatch::new();
+            batch.delete_range(b"a", b"z");
+            WriteRequest {
+                batch,
+                kind: WriteRequestKind::Batch,
+                no_slowdown: false,
+                durability: DurabilityMode::WalAsync,
+                wants_snapshot: true,
+                wants_report: false,
+                waiter: None,
+                result: None,
+                snapshot: None,
+                report: None,
+                state: AtomicU8::new(REQ_QUEUED),
+            }
+        });
+        let mut completed = false;
+        db.write_batch_group(
+            &requests.each_mut().map(std::ptr::from_mut),
+            std::ptr::null_mut(),
+            &mut completed,
+        )
+        .unwrap();
+
+        let mut kept_snapshots = Vec::new();
+        for req in &mut requests[..3] {
+            assert!(req.result.is_none());
+            kept_snapshots.push(req.snapshot.take().expect("admitted snapshot"));
+        }
+        assert_eq!(
+            requests[3].result.take().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert!(requests[3].snapshot.is_none());
+        assert_eq!(db.read.current_sequence(), 3);
+
+        db.flush().unwrap();
+        let version = db.inner.lock().versions.current();
+        let ranges = version.level_files(0)[0]
+            .reader
+            .get_range_tombstones()
+            .unwrap();
+        let mut seqs: Vec<_> = ranges.into_iter().map(|(_, _, s)| s).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, vec![1, 2, 3]);
+        drop(kept_snapshots);
+    }
+
+    #[test]
+    fn write_report_excludes_wal_fence_from_group_size_and_leader_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_test_db(dir.path());
+        db.write_with_options(
+            &WriteOptions::default().with_durability(DurabilityMode::WalAsync),
+            {
+                let mut b = WriteBatch::new();
+                b.put(b"seed", b"0");
+                b
+            },
+        )
+        .unwrap();
+        let target_seq = db.read.current_sequence();
+        assert!(db.synced_wal_seq.load(Ordering::Acquire) < target_seq);
+
+        let mut fence = WriteRequest {
+            kind: WriteRequestKind::WalFence { target_seq },
+            no_slowdown: false,
+            batch: WriteBatch::new(),
+            durability: DurabilityMode::DisableWal,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+        let mut batch_req = {
+            let mut b = WriteBatch::new();
+            b.put(b"k1", b"v1");
+            WriteRequest {
+                kind: WriteRequestKind::Batch,
+                no_slowdown: false,
+                batch: b,
+                durability: DurabilityMode::WalSync,
+                wants_snapshot: false,
+                wants_report: true,
+                waiter: None,
+                result: None,
+                snapshot: None,
+                report: None,
+                state: AtomicU8::new(REQ_QUEUED),
+            }
+        };
+        let fence_ptr = std::ptr::from_mut(&mut fence);
+        let batch_ptr = std::ptr::from_mut(&mut batch_req);
+        let mut completed = false;
+        db.write_batch_group(&[fence_ptr, batch_ptr], fence_ptr, &mut completed)
+            .unwrap();
+
+        let report = batch_req.report.take().expect("batch report");
+        assert_eq!(report.group_size, 1);
+        assert!(report.is_leader);
+        assert_eq!(report.sequence, target_seq + 1);
     }
 }
