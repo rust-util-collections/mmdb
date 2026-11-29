@@ -2,7 +2,7 @@
 mod iterator;
 pub use iterator::TableIterator;
 
-use std::{cmp::Ordering, fs::File, io, ops::Deref, path::Path, sync::Arc};
+use std::{borrow::Cow, cmp::Ordering, fs::File, io, ops::Deref, path::Path, sync::Arc};
 
 #[cfg(not(unix))]
 use parking_lot::Mutex;
@@ -628,6 +628,17 @@ impl TableReader {
     /// Load and return a validated `Block` for index partition `part`.
     /// Warm hits skip `Block::new` and full-leaf entry scans while preserving `O(1)` bound checks.
     pub(super) fn index_leaf_block(&self, part: usize, fill_cache: bool) -> Result<Option<Block>> {
+        self.with_index_leaf(part, fill_cache, |leaf| Ok(leaf.into_owned()))
+    }
+
+    /// A point lookup borrows a validated cache hit. Iterators can take
+    /// ownership of newly loaded leaves without an extra reference count.
+    fn with_index_leaf<T>(
+        &self,
+        part: usize,
+        fill_cache: bool,
+        visit: impl FnOnce(Cow<'_, Block>) -> Result<T>,
+    ) -> Result<Option<T>> {
         let Some((sep, handle)) = self.partitions.get(part) else {
             return Ok(None);
         };
@@ -643,7 +654,7 @@ impl TableReader {
             }
             let block = match entry.validated_ref() {
                 Some((block, ValidatedKind::Index)) => {
-                    return Ok(Some(block.clone()));
+                    return visit(Cow::Borrowed(block)).map(Some);
                 }
                 Some((_, _)) => return Err(Error::corruption("SST block role mismatch")),
                 None => Block::new(entry.raw_arc().clone())?,
@@ -658,7 +669,7 @@ impl TableReader {
                     ValidatedKind::Index,
                 );
             }
-            return Ok(Some(block));
+            return visit(Cow::Owned(block)).map(Some);
         }
 
         if let Some(ref s) = self.stats
@@ -678,7 +689,7 @@ impl TableReader {
                 ValidatedKind::Index,
             );
         }
-        Ok(Some(block))
+        visit(Cow::Owned(block)).map(Some)
     }
 
     /// Binary-search a validated `restart_interval = 1` index leaf in place:
@@ -822,54 +833,23 @@ impl TableReader {
         let user_key = probe.user_key;
         let seek_key = probe.seek_key();
         let part = self.point_partition(seek_key);
-        let Some((sep, leaf_handle)) = self.partitions.get(part) else {
-            return Ok(None);
-        };
-
-        // Fast path on warm index leaf: borrow `&Block` from `Arc<CachedBlock>`
-        // without touching the inner `Arc<Vec<u8>>` reference count.
-        if let Some(ref cache) = self.block_cache
-            && let Some(leaf_entry) = cache.get_cached_entry(self.file_number, leaf_handle.offset)
-        {
-            let cached_size = leaf_entry.compressed_size();
-            if cached_size != u64::MAX && cached_size != leaf_handle.size {
-                return Err(Error::corruption("SST index leaf block size mismatch")).ctx();
-            }
-            if let Some((leaf, ValidatedKind::Index)) = leaf_entry.validated_ref() {
-                if let Some(ref s) = self.stats {
-                    s.record_cache_hit();
-                }
-                let idx = Self::partition_point_index_leaf(leaf, seek_key);
-                if idx >= leaf.num_restarts() {
-                    return Err(Error::corruption("index leaf ends before its separator")).ctx();
+        let found = self
+            .with_index_leaf(part, fill_index_cache, |leaf| {
+                let idx = Self::partition_point_index_leaf(&leaf, seek_key);
+                if idx == leaf.num_restarts() {
+                    return Err(Error::corruption("index leaf ends before its separator"));
                 }
                 let (separator, raw, _) = leaf.decode_restart_entry(idx)?;
-                let entry = decode_index_entry(raw).ctx()?;
-                return self.point_in_data_block(
+                let entry = decode_index_entry(raw)?;
+                self.point_in_data_block(
                     (entry.handle, entry.first_key),
                     separator,
                     (user_key, seek_key, covering_tombstone_seq),
                     fill_cache,
-                );
-            }
-        }
-
-        let Some(index_block) = self.index_leaf_block(part, fill_index_cache).ctx()? else {
-            return Ok(None);
-        };
-        let idx = Self::partition_point_index_leaf(&index_block, seek_key);
-        if idx >= index_block.num_restarts() {
-            let _ = sep;
-            return Err(Error::corruption("index leaf ends before its separator")).ctx();
-        }
-        let (separator, raw, _) = index_block.decode_restart_entry(idx)?;
-        let entry = decode_index_entry(raw).ctx()?;
-        self.point_in_data_block(
-            (entry.handle, entry.first_key),
-            separator,
-            (user_key, seek_key, covering_tombstone_seq),
-            fill_cache,
-        )
+                )
+            })
+            .ctx()?;
+        Ok(found.flatten())
     }
 
     #[inline]

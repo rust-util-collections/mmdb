@@ -155,6 +155,7 @@ const FO_SHARDS: usize = 16;
 
 #[cfg(test)]
 thread_local! {
+    static CACHE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MAINTAIN_AFTER_INSERT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BEFORE_TAKE_FILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -454,6 +455,8 @@ impl BlockCache {
         file_number: u64,
         block_offset: u64,
     ) -> Option<Arc<CachedBlock>> {
+        #[cfg(test)]
+        CACHE_PROBES.set(CACHE_PROBES.get() + 1);
         if !self.is_enabled() {
             return None;
         }
@@ -722,6 +725,22 @@ impl Drop for BlockCache {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn scalar_sst_read_probes_each_cache_key_once() {
+        use crate::{DB, DbOptions, ReadOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        db.ingest_sorted([(b"k", b"value")]).unwrap();
+        for admit in [false, false, true, true] {
+            let opts = ReadOptions::default().with_fill_cache(admit);
+            CACHE_PROBES.set(0);
+            let value = db.get_pinned_with_options(&opts, b"k").unwrap().unwrap();
+            assert_eq!(value.as_ref(), b"value");
+            assert_eq!(CACHE_PROBES.get(), 2, "one index and one data lookup");
+        }
+    }
 
     #[test]
     fn empty_blocks_and_spare_capacity_count_toward_the_limit() {
