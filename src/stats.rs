@@ -43,8 +43,8 @@ impl ReaderStatsShard {
 /// Tracks database statistics for monitoring and diagnostics.
 ///
 /// Writer-hot, reader-hot, and background counters are separated by 64-byte
-/// alignment/padding, and reader-hot counters are sharded across cache lines
-/// so concurrent reads never bounce a shared line across cores.
+/// alignment/padding. Readers update one of 64 stripes. Threads assigned the
+/// same stripe still share its cache line.
 #[repr(C)]
 pub struct DbStats {
     #[cfg(feature = "bench-metrics")]
