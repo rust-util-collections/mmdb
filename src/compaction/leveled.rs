@@ -225,6 +225,25 @@ fn file_overlaps_extent(tf: &TableFile, extent: &UserKeyRange) -> bool {
         .any(|(begin, end)| tombstone_overlaps_extent(begin, end, extent))
 }
 
+fn input_user_key_bounds(inputs: &[TableFile]) -> Option<(&[u8], &[u8])> {
+    let mut agg_smallest: Option<&[u8]> = None;
+    let mut agg_largest: Option<&[u8]> = None;
+    for tf in inputs {
+        if tf.meta.smallest_key.is_empty() || tf.meta.largest_key.is_empty() {
+            continue;
+        }
+        let s = user_key(&tf.meta.smallest_key);
+        let l = user_key(&tf.meta.largest_key);
+        if agg_smallest.is_none_or(|cur| s < cur) {
+            agg_smallest = Some(s);
+        }
+        if agg_largest.is_none_or(|cur| l > cur) {
+            agg_largest = Some(l);
+        }
+    }
+    agg_smallest.zip(agg_largest)
+}
+
 fn overlapping_files_for_inputs(files: &[TableFile], inputs: &[TableFile]) -> Vec<TableFile> {
     let mut extents = Vec::new();
     for tf in inputs {
@@ -238,28 +257,11 @@ fn overlapping_files_for_inputs(files: &[TableFile], inputs: &[TableFile]) -> Ve
     // gap MUST be included as an input — otherwise the installed output would
     // overlap it, breaking the L1+ disjointness invariant and making keys
     // unreachable via binary search.
-    {
-        let mut agg_smallest: Option<&[u8]> = None;
-        let mut agg_largest: Option<&[u8]> = None;
-        for tf in inputs {
-            if tf.meta.smallest_key.is_empty() || tf.meta.largest_key.is_empty() {
-                continue;
-            }
-            let s = user_key(&tf.meta.smallest_key);
-            let l = user_key(&tf.meta.largest_key);
-            if agg_smallest.is_none_or(|cur| s < cur) {
-                agg_smallest = Some(s);
-            }
-            if agg_largest.is_none_or(|cur| l > cur) {
-                agg_largest = Some(l);
-            }
-        }
-        if let (Some(s), Some(l)) = (agg_smallest, agg_largest) {
-            extents.push(UserKeyRange::File {
-                smallest: s.to_vec(),
-                largest: l.to_vec(),
-            });
-        }
+    if let Some((s, l)) = input_user_key_bounds(inputs) {
+        extents.push(UserKeyRange::File {
+            smallest: s.to_vec(),
+            largest: l.to_vec(),
+        });
     }
 
     let mut selected_numbers = HashSet::new();
@@ -307,22 +309,7 @@ fn overlapping_files_in_disjoint_level(
     let inputs_have_ranges = inputs.iter().any(|tf| tf.meta.has_range_deletions);
 
     if range_indices.is_empty() && !inputs_have_ranges {
-        let mut agg_smallest: Option<&[u8]> = None;
-        let mut agg_largest: Option<&[u8]> = None;
-        for tf in inputs {
-            if tf.meta.smallest_key.is_empty() || tf.meta.largest_key.is_empty() {
-                continue;
-            }
-            let s = user_key(&tf.meta.smallest_key);
-            let l = user_key(&tf.meta.largest_key);
-            if agg_smallest.is_none_or(|cur| s < cur) {
-                agg_smallest = Some(s);
-            }
-            if agg_largest.is_none_or(|cur| l > cur) {
-                agg_largest = Some(l);
-            }
-        }
-        let Some((s, l)) = agg_smallest.zip(agg_largest) else {
+        let Some((s, l)) = input_user_key_bounds(inputs) else {
             return Vec::new();
         };
         let lo = files.partition_point(|tf| {
@@ -343,28 +330,11 @@ fn overlapping_files_in_disjoint_level(
     for tf in inputs {
         add_file_extents(tf, &mut pending_extents);
     }
-    {
-        let mut agg_smallest: Option<&[u8]> = None;
-        let mut agg_largest: Option<&[u8]> = None;
-        for tf in inputs {
-            if tf.meta.smallest_key.is_empty() || tf.meta.largest_key.is_empty() {
-                continue;
-            }
-            let s = user_key(&tf.meta.smallest_key);
-            let l = user_key(&tf.meta.largest_key);
-            if agg_smallest.is_none_or(|cur| s < cur) {
-                agg_smallest = Some(s);
-            }
-            if agg_largest.is_none_or(|cur| l > cur) {
-                agg_largest = Some(l);
-            }
-        }
-        if let (Some(s), Some(l)) = (agg_smallest, agg_largest) {
-            pending_extents.push(UserKeyRange::File {
-                smallest: s.to_vec(),
-                largest: l.to_vec(),
-            });
-        }
+    if let Some((s, l)) = input_user_key_bounds(inputs) {
+        pending_extents.push(UserKeyRange::File {
+            smallest: s.to_vec(),
+            largest: l.to_vec(),
+        });
     }
 
     let mut selected = std::collections::BTreeSet::<usize>::new();
@@ -558,19 +528,7 @@ fn build_sub_tasks(task: &CompactionTask, split_points: &[Vec<u8>]) -> Vec<SubCo
         // Filter target-level files to those overlapping [lower, upper)
         let sub_next: Vec<TableFile> = next_files
             .iter()
-            .filter(|tf| {
-                let file_smallest = user_key(&tf.meta.smallest_key);
-                let file_largest = user_key(&tf.meta.largest_key);
-                let above_lower = match &lower {
-                    Some(lo) => file_largest >= lo.as_slice(),
-                    None => true,
-                };
-                let below_upper = match &upper {
-                    Some(hi) => file_smallest < hi.as_slice(),
-                    None => true,
-                };
-                above_lower && below_upper
-            })
+            .filter(|tf| file_metadata_overlaps_bounds(tf, lower.as_deref(), upper.as_deref()))
             .cloned()
             .collect();
 
@@ -581,19 +539,7 @@ fn build_sub_tasks(task: &CompactionTask, split_points: &[Vec<u8>]) -> Vec<SubCo
         } else {
             task.input_files_level
                 .iter()
-                .filter(|tf| {
-                    let file_smallest = user_key(&tf.meta.smallest_key);
-                    let file_largest = user_key(&tf.meta.largest_key);
-                    let above_lower = match &lower {
-                        Some(lo) => file_largest >= lo.as_slice(),
-                        None => true,
-                    };
-                    let below_upper = match &upper {
-                        Some(hi) => file_smallest < hi.as_slice(),
-                        None => true,
-                    };
-                    above_lower && below_upper
-                })
+                .filter(|tf| file_metadata_overlaps_bounds(tf, lower.as_deref(), upper.as_deref()))
                 .cloned()
                 .collect()
         };
@@ -3991,6 +3937,94 @@ mod tests {
         db.compact_range(Some(b"a"), None).unwrap();
         assert_eq!(db.get(b"b0").unwrap().as_deref(), Some(&[b'x'; 256][..]));
         db.close().unwrap();
+    }
+
+    #[test]
+    fn input_bounds_include_gaps_and_sub_tasks_respect_half_open_boundaries() {
+        use std::sync::Arc;
+
+        use super::{
+            CompactionTask, build_sub_tasks, input_user_key_bounds, overlapping_files_for_inputs,
+            overlapping_files_in_disjoint_level,
+        };
+        use crate::manifest::version::TableFile;
+        use crate::manifest::version_edit::FileMetaData;
+        use crate::sst::table_builder::{TableBuildOptions, TableBuilder};
+        use crate::sst::table_reader::TableReader;
+        use crate::types::{InternalKey, ValueType};
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_file = |number: u64, first: &[u8], last: &[u8]| {
+            let path = dir.path().join(format!("{number:06}.sst"));
+            let mut b = TableBuilder::new(&path, TableBuildOptions::default()).unwrap();
+            for k in [first, last] {
+                b.add(
+                    InternalKey::new(k, 1, ValueType::Value).as_bytes(),
+                    b"value",
+                )
+                .unwrap();
+            }
+            let res = b.finish().unwrap();
+            TableFile {
+                meta: FileMetaData {
+                    number,
+                    file_size: res.file_size,
+                    smallest_key: res.smallest_key.unwrap(),
+                    largest_key: res.largest_key.unwrap(),
+                    has_range_deletions: false,
+                },
+                reader: Arc::new(TableReader::open(&path).unwrap()),
+            }
+        };
+
+        let left = make_file(1, b"a", b"c");
+        let gap = make_file(2, b"m", b"n");
+        let right = make_file(3, b"x", b"z");
+        let mut missing_bound = left.clone();
+        missing_bound.meta.largest_key.clear();
+
+        assert_eq!(
+            input_user_key_bounds(std::slice::from_ref(&missing_bound)),
+            None
+        );
+        assert_eq!(
+            input_user_key_bounds(&[missing_bound, left.clone(), right.clone()]),
+            Some((b"a".as_slice(), b"z".as_slice()))
+        );
+
+        let targets = [left.clone(), gap.clone(), right.clone()];
+        let inputs = [left.clone(), right.clone()];
+        let nums = |v: Vec<TableFile>| v.into_iter().map(|f| f.meta.number).collect::<Vec<_>>();
+        assert_eq!(
+            nums(overlapping_files_for_inputs(&targets, &inputs)),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            nums(overlapping_files_in_disjoint_level(&targets, &[], &inputs)),
+            vec![1, 2, 3]
+        );
+
+        let end_at_m = make_file(10, b"d", b"m");
+        let start_at_t = make_file(11, b"t", b"v");
+        let splits = vec![b"m".to_vec(), b"t".to_vec()];
+        let ln_task = CompactionTask {
+            level: 1,
+            target_level: 2,
+            input_files_level: vec![left.clone(), end_at_m.clone(), start_at_t.clone()],
+            input_files_next: vec![end_at_m.clone(), gap.clone(), start_at_t.clone()],
+            deeper_disjoint_levels: None,
+        };
+        let subs = build_sub_tasks(&ln_task, &splits);
+        assert_eq!(subs.len(), 3);
+        assert_eq!(nums(subs[1].input_files_level.clone()), vec![10]);
+        assert_eq!(nums(subs[1].input_files_next.clone()), vec![10, 2]);
+
+        let l0_task = CompactionTask {
+            level: 0,
+            ..ln_task
+        };
+        let l0_subs = build_sub_tasks(&l0_task, &splits);
+        assert_eq!(nums(l0_subs[1].input_files_level.clone()), vec![1, 10, 11]);
     }
 }
 
