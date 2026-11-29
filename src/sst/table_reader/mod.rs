@@ -3,7 +3,6 @@ mod iterator;
 pub use iterator::TableIterator;
 
 use std::{
-    borrow::Cow,
     cmp::Ordering,
     fs::File,
     io,
@@ -41,6 +40,11 @@ type RangeTombstoneEntry = (Vec<u8>, Vec<u8>, SequenceNumber);
 
 /// Outcome of a point lookup inside one SST file or data block.
 type PointLookupOutcome<V> = Result<Option<(Option<V>, SequenceNumber)>>;
+
+enum IndexCacheHit<R> {
+    Resolved(R),
+    Upgraded(Block),
+}
 
 /// Maximum allowed decompressed block size. Used by readers to cap
 /// block buffer allocations from damaged length headers and by compaction to
@@ -663,53 +667,34 @@ impl TableReader {
         self.check_index_leaf_partition_bounds(part, sep, block)
     }
 
-    /// Load and return a validated `Block` for index partition `part`.
-    /// Warm hits skip `Block::new` and full-leaf entry scans while preserving `O(1)` bound checks.
-    pub(super) fn index_leaf_block(&self, part: usize, fill_cache: bool) -> Result<Option<Block>> {
-        self.with_index_leaf(part, fill_cache, |leaf| Ok(leaf.into_owned()))
-    }
-
-    /// A point lookup borrows a validated cache hit. Iterators can take
-    /// ownership of newly loaded leaves without an extra reference count.
-    fn with_index_leaf<T>(
+    fn validate_and_cache_index_leaf(
         &self,
         part: usize,
+        sep: &PartitionKey,
+        handle: &BlockHandle,
+        block: &Block,
         fill_cache: bool,
-        visit: impl FnOnce(Cow<'_, Block>) -> Result<T>,
-    ) -> Result<Option<T>> {
-        let Some((sep, handle)) = self.partitions.get(part) else {
-            return Ok(None);
-        };
-        if let Some(ref cache) = self.block_cache
-            && let Some(entry) = cache.get_cached_entry(self.file_number, handle.offset)
-        {
-            let cached_size = entry.compressed_size();
-            if cached_size != u64::MAX && cached_size != handle.size {
-                return Err(Error::corruption("SST index leaf block size mismatch"));
-            }
-            if let Some(ref s) = self.stats {
-                s.record_cache_hit();
-            }
-            let block = match entry.validated_ref() {
-                Some((block, ValidatedKind::Index)) => {
-                    return visit(Cow::Borrowed(block)).map(Some);
-                }
-                Some((_, _)) => return Err(Error::corruption("SST block role mismatch")),
-                None => Block::new(entry.raw_arc().clone())?,
-            };
-            self.validate_index_leaf(part, sep, &block)?;
-            if fill_cache {
-                cache.insert_validated_block(
-                    self.file_number,
-                    handle.offset,
-                    handle.size,
-                    &block,
-                    ValidatedKind::Index,
-                );
-            }
-            return visit(Cow::Owned(block)).map(Some);
+    ) -> Result<()> {
+        self.validate_index_leaf(part, sep, block)?;
+        if fill_cache && let Some(ref cache) = self.block_cache {
+            cache.insert_validated_block(
+                self.file_number,
+                handle.offset,
+                handle.size,
+                block,
+                ValidatedKind::Index,
+            );
         }
+        Ok(())
+    }
 
+    fn load_cold_index_leaf(
+        &self,
+        part: usize,
+        sep: &PartitionKey,
+        handle: &BlockHandle,
+        fill_cache: bool,
+    ) -> Result<Block> {
         if let Some(ref s) = self.stats
             && self.block_cache.is_some()
         {
@@ -717,17 +702,85 @@ impl TableReader {
         }
         let data = Self::read_block_data(&self.file, handle).ctx()?;
         let block = Block::from_vec(data)?;
-        self.validate_index_leaf(part, sep, &block)?;
-        if fill_cache && let Some(ref cache) = self.block_cache {
-            cache.insert_validated_block(
-                self.file_number,
-                handle.offset,
-                handle.size,
-                &block,
-                ValidatedKind::Index,
-            );
+        self.validate_and_cache_index_leaf(part, sep, handle, &block, fill_cache)?;
+        Ok(block)
+    }
+
+    #[inline]
+    fn probe_cached_index_leaf<R>(
+        &self,
+        part: usize,
+        sep: &PartitionKey,
+        handle: &BlockHandle,
+        fill_cache: bool,
+        on_validated: impl FnOnce(&Block) -> Result<R>,
+    ) -> Option<Result<IndexCacheHit<R>>> {
+        enum RawOrValidated<R> {
+            Validated(Result<R>),
+            RoleMismatch,
+            SizeMismatch,
+            Raw(Arc<Vec<u8>>),
         }
-        visit(Cow::Owned(block)).map(Some)
+
+        let cache = self.block_cache.as_ref()?;
+        let hit = cache.with_cached_arc(self.file_number, handle.offset, |entry| {
+            let cached_size = entry.compressed_size();
+            if cached_size != u64::MAX && cached_size != handle.size {
+                return RawOrValidated::SizeMismatch;
+            }
+            match entry.validated_ref() {
+                Some((block, ValidatedKind::Index)) => {
+                    RawOrValidated::Validated(on_validated(block))
+                }
+                Some((_, _)) => RawOrValidated::RoleMismatch,
+                None => RawOrValidated::Raw(entry.raw_arc().clone()),
+            }
+        })?;
+
+        Some(match hit {
+            RawOrValidated::SizeMismatch => {
+                Err(Error::corruption("SST index leaf block size mismatch"))
+            }
+            RawOrValidated::RoleMismatch => {
+                if let Some(ref s) = self.stats {
+                    s.record_cache_hit();
+                }
+                Err(Error::corruption("SST block role mismatch"))
+            }
+            RawOrValidated::Validated(res) => {
+                if let Some(ref s) = self.stats {
+                    s.record_cache_hit();
+                }
+                res.map(IndexCacheHit::Resolved)
+            }
+            RawOrValidated::Raw(raw) => {
+                if let Some(ref s) = self.stats {
+                    s.record_cache_hit();
+                }
+                (|| {
+                    let block = Block::new(raw)?;
+                    self.validate_and_cache_index_leaf(part, sep, handle, &block, fill_cache)?;
+                    Ok(IndexCacheHit::Upgraded(block))
+                })()
+            }
+        })
+    }
+
+    /// Load and return a validated `Block` for index partition `part`.
+    /// Warm hits skip `Block::new`, `Arc<CachedBlock>` cloning, and full-leaf entry scans.
+    pub(super) fn index_leaf_block(&self, part: usize, fill_cache: bool) -> Result<Option<Block>> {
+        let Some((sep, handle)) = self.partitions.get(part) else {
+            return Ok(None);
+        };
+        if let Some(hit) =
+            self.probe_cached_index_leaf(part, sep, handle, fill_cache, |leaf| Ok(leaf.clone()))
+        {
+            return hit.map(|out| match out {
+                IndexCacheHit::Resolved(block) | IndexCacheHit::Upgraded(block) => Some(block),
+            });
+        }
+        self.load_cold_index_leaf(part, sep, handle, fill_cache)
+            .map(Some)
     }
 
     /// Binary-search a validated `restart_interval = 1` index leaf in place:
@@ -979,81 +1032,16 @@ impl TableReader {
             Ok((entry.handle, idx))
         };
 
-        enum LeafCacheHit {
-            Extracted(Result<(BlockHandle, u32)>),
-            RoleMismatch,
-            SizeMismatch,
-            Raw(Arc<Vec<u8>>),
-        }
-
-        if let Some(ref cache) = self.block_cache
-            && let Some(hit) = cache.with_cached_arc(self.file_number, handle.offset, |entry| {
-                let cached_size = entry.compressed_size();
-                if cached_size != u64::MAX && cached_size != handle.size {
-                    return LeafCacheHit::SizeMismatch;
-                }
-                match entry.validated_ref() {
-                    Some((block, ValidatedKind::Index)) => {
-                        LeafCacheHit::Extracted(extract(block, first_key_out, sep_out))
-                    }
-                    Some((_, _)) => LeafCacheHit::RoleMismatch,
-                    None => LeafCacheHit::Raw(entry.raw_arc().clone()),
-                }
-            })
-        {
-            return match hit {
-                LeafCacheHit::SizeMismatch => {
-                    Err(Error::corruption("SST index leaf block size mismatch"))
-                }
-                LeafCacheHit::RoleMismatch => {
-                    if let Some(ref s) = self.stats {
-                        s.record_cache_hit();
-                    }
-                    Err(Error::corruption("SST block role mismatch"))
-                }
-                LeafCacheHit::Extracted(res) => {
-                    if let Some(ref s) = self.stats {
-                        s.record_cache_hit();
-                    }
-                    res.map(Some)
-                }
-                LeafCacheHit::Raw(raw) => {
-                    if let Some(ref s) = self.stats {
-                        s.record_cache_hit();
-                    }
-                    let block = Block::new(raw)?;
-                    self.validate_index_leaf(part, sep, &block)?;
-                    if fill_cache {
-                        cache.insert_validated_block(
-                            self.file_number,
-                            handle.offset,
-                            handle.size,
-                            &block,
-                            ValidatedKind::Index,
-                        );
-                    }
-                    extract(&block, first_key_out, sep_out).map(Some)
-                }
+        if let Some(hit) = self.probe_cached_index_leaf(part, sep, handle, fill_cache, |block| {
+            extract(block, first_key_out, sep_out)
+        }) {
+            return match hit? {
+                IndexCacheHit::Resolved(res) => Ok(Some(res)),
+                IndexCacheHit::Upgraded(block) => extract(&block, first_key_out, sep_out).map(Some),
             };
         }
 
-        if let Some(ref s) = self.stats
-            && self.block_cache.is_some()
-        {
-            s.record_cache_miss();
-        }
-        let data = Self::read_block_data(&self.file, handle).ctx()?;
-        let block = Block::from_vec(data)?;
-        self.validate_index_leaf(part, sep, &block)?;
-        if fill_cache && let Some(ref cache) = self.block_cache {
-            cache.insert_validated_block(
-                self.file_number,
-                handle.offset,
-                handle.size,
-                &block,
-                ValidatedKind::Index,
-            );
-        }
+        let block = self.load_cold_index_leaf(part, sep, handle, fill_cache)?;
         extract(&block, first_key_out, sep_out).map(Some)
     }
 
@@ -3546,5 +3534,119 @@ mod tests {
                 .unwrap();
             assert_eq!(upgraded_small.as_ref(), v_small.as_slice());
         }
+    }
+
+    #[test]
+    fn index_leaf_cache_admission_hit_counts_and_raw_upgrade_guard_bounds() {
+        use super::{
+            Arc, BlockCache, DbStats, ErrorKind, InternalKey, PinnedSlice, PointProbe,
+            ValidatedKind, ValueType,
+        };
+        use crate::sst::block_builder::BlockBuilder;
+        use crate::sst::table_builder::{TableBuildOptions, TableBuilder};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("idx_cache.sst");
+        let mut builder = TableBuilder::new(&path, TableBuildOptions::default()).unwrap();
+        let ik = InternalKey::new(b"row_1", 10, ValueType::Value);
+        builder.add(ik.as_bytes(), b"val_1").unwrap();
+        builder.finish().unwrap();
+
+        let cache = Arc::new(BlockCache::new(1024 * 1024));
+        let stats = Arc::new(DbStats::new());
+        let reader = TableReader::open_with_all(
+            &path,
+            77,
+            Some(Arc::clone(&cache)),
+            Some(Arc::clone(&stats)),
+        )
+        .unwrap();
+        let leaf_handle = reader.partitions[0].1;
+
+        // Cold non-admitting reads succeed without populating the cache.
+        assert!(reader.index_leaf_block(0, false).unwrap().is_some());
+        assert!(cache.get_cached_entry(77, leaf_handle.offset).is_none());
+        assert_eq!(
+            (stats.block_cache_hits(), stats.block_cache_misses()),
+            (0, 1)
+        );
+
+        let mut probe = PointProbe::new(b"row_1", 10);
+        let found = reader
+            .point_value_with_probe::<PinnedSlice>(&mut probe, 0, false, false)
+            .unwrap()
+            .unwrap()
+            .0
+            .unwrap();
+        assert_eq!(found.as_ref(), b"val_1");
+        assert!(cache.get_cached_entry(77, leaf_handle.offset).is_none());
+        assert_eq!(
+            (stats.block_cache_hits(), stats.block_cache_misses()),
+            (0, 3)
+        );
+
+        // Raw cached bytes disagreeing with partition separator must report
+        // corruption and never upgrade to ValidatedKind::Index.
+        let mut bad = BlockBuilder::new(1);
+        let wrong_sep = InternalKey::new(b"zzz", 10, ValueType::Value);
+        let mut fake_idx_val = Vec::new();
+        fake_idx_val.extend_from_slice(&leaf_handle.encode());
+        crate::sst::block::encode_varint_vec(&mut fake_idx_val, wrong_sep.as_bytes().len() as u32);
+        fake_idx_val.extend_from_slice(wrong_sep.as_bytes());
+        bad.add(wrong_sep.as_bytes(), &fake_idx_val);
+        cache.insert(77, leaf_handle.offset, bad.finish());
+
+        assert_eq!(
+            reader.index_leaf_block(0, true).err().unwrap().kind(),
+            ErrorKind::Corruption
+        );
+        assert!(
+            cache
+                .get_cached_entry(77, leaf_handle.offset)
+                .unwrap()
+                .validated_ref()
+                .is_none()
+        );
+        assert_eq!(
+            (stats.block_cache_hits(), stats.block_cache_misses()),
+            (1, 3)
+        );
+
+        // Replace with valid raw bytes: point read upgrades to ValidatedKind::Index
+        // on one hit, and subsequent index_leaf_block / point reads hit in place.
+        let valid_raw = TableReader::read_block_data(&reader.file, &leaf_handle).unwrap();
+        cache.insert(77, leaf_handle.offset, valid_raw);
+        let mut probe2 = PointProbe::new(b"row_1", 10);
+        assert!(
+            reader
+                .point_value_with_probe::<PinnedSlice>(&mut probe2, 0, true, true)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            cache
+                .get_cached_entry(77, leaf_handle.offset)
+                .unwrap()
+                .validated_ref()
+                .map(|(_, k)| k),
+            Some(ValidatedKind::Index)
+        );
+        assert_eq!(
+            (stats.block_cache_hits(), stats.block_cache_misses()),
+            (2, 4)
+        );
+
+        assert!(reader.index_leaf_block(0, true).unwrap().is_some());
+        let mut probe3 = PointProbe::new(b"row_1", 10);
+        assert!(
+            reader
+                .point_value_with_probe::<PinnedSlice>(&mut probe3, 0, true, true)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            (stats.block_cache_hits(), stats.block_cache_misses()),
+            (5, 4)
+        );
     }
 }
