@@ -10,8 +10,8 @@ use crate::wal::record::*;
 /// WAL reader. Reads records from a WAL file, handling fragmentation.
 pub struct WalReader {
     reader: BufReader<File>,
-    /// Current block offset for tracking position within blocks.
-    block_offset: usize,
+    /// File offset after validated physical fragments and consumed block padding.
+    physical_offset: u64,
     /// Whether we've reached EOF.
     eof: bool,
     /// Byte position of the end of the last successfully read complete record.
@@ -32,7 +32,7 @@ impl WalReader {
         let file = File::open(path).ctx()?;
         Ok(Self {
             reader: BufReader::new(file),
-            block_offset: 0,
+            physical_offset: 0,
             eof: false,
             last_valid_offset: 0,
             last_error_is_truncation: false,
@@ -105,7 +105,7 @@ impl WalReader {
         checksum: u32,
         data: &[u8],
     ) -> Result<bool> {
-        let remaining = BLOCK_SIZE - self.block_offset - HEADER_SIZE;
+        let remaining = BLOCK_SIZE - self.offset_in_block() - HEADER_SIZE;
         let position = self.reader.stream_position().ctx()?;
         let mut suffix = data.to_vec();
         let read_result = (&mut self.reader)
@@ -191,7 +191,7 @@ impl WalReader {
                         if in_fragmented_record {
                             return self.fail_corruption("full record inside fragment");
                         }
-                        self.last_valid_offset = self.reader.stream_position().ctx()?;
+                        self.last_valid_offset = self.physical_offset;
                         return Ok(Some(data));
                     }
                     RecordType::First => {
@@ -212,7 +212,7 @@ impl WalReader {
                             return self.fail_corruption("last record without first");
                         }
                         result.extend_from_slice(&data);
-                        self.last_valid_offset = self.reader.stream_position().ctx()?;
+                        self.last_valid_offset = self.physical_offset;
                         return Ok(Some(result));
                     }
                     RecordType::Zero => unreachable!("zero records are handled as padding"),
@@ -221,13 +221,17 @@ impl WalReader {
         }
     }
 
+    fn offset_in_block(&self) -> usize {
+        (self.physical_offset % BLOCK_SIZE as u64) as usize
+    }
+
     /// Read a single physical record (fragment).
     /// Returns None at EOF.
     fn read_physical_record(&mut self) -> Result<Option<(RecordType, Vec<u8>)>> {
         let mut skipped_trailer = false;
         loop {
             // Check if we need to skip to the next block
-            let leftover = BLOCK_SIZE - self.block_offset;
+            let leftover = BLOCK_SIZE - self.offset_in_block();
             if leftover < HEADER_SIZE {
                 // Skip the trailer padding. A clean EOF at the trailer start is
                 // a normal end of file; any non-zero trailer byte is corruption,
@@ -256,7 +260,7 @@ impl WalReader {
                     }
                     skipped_trailer = true;
                 }
-                self.block_offset = 0;
+                self.physical_offset += leftover as u64;
                 continue;
             }
 
@@ -303,7 +307,7 @@ impl WalReader {
             // Validate that the record payload fits within the current block.
             // An invalid length must fail closed: it is semantic corruption,
             // not a short read of a real physical record.
-            let remaining = BLOCK_SIZE - self.block_offset - HEADER_SIZE;
+            let remaining = BLOCK_SIZE - self.offset_in_block() - HEADER_SIZE;
             if length > remaining {
                 return self.fail_corruption(format!(
                     "WAL record length {} exceeds remaining block space {}",
@@ -371,7 +375,7 @@ impl WalReader {
                 };
             }
 
-            self.block_offset += HEADER_SIZE + length;
+            self.physical_offset += (HEADER_SIZE + length) as u64;
             return Ok(Some((record_type, data)));
         }
     }
@@ -401,6 +405,43 @@ mod tests {
     use super::*;
     use crate::wal::writer::WalWriter;
     use std::{fs::OpenOptions, io::SeekFrom};
+
+    #[test]
+    fn replay_offsets_follow_complete_records_across_block_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("offsets.wal");
+        let mut writer = WalWriter::new(&path).unwrap();
+        // Leave a three-byte trailer, span two boundaries, and finish with
+        // small records that share the same buffered read.
+        let sizes = [BLOCK_SIZE - HEADER_SIZE - 3, 2 * BLOCK_SIZE, 0]
+            .into_iter()
+            .chain(std::iter::repeat_n(24, 1024));
+        let mut expected = Vec::new();
+        for size in sizes {
+            writer.add_record(&vec![7; size]).unwrap();
+            writer.flush().unwrap();
+            expected.push((size, std::fs::metadata(&path).unwrap().len()));
+        }
+        writer.add_record(&[9; 80]).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let last_complete = expected.last().unwrap().1;
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(last_complete + HEADER_SIZE as u64 + 1)
+            .unwrap();
+
+        let mut reader = WalReader::new(&path).unwrap();
+        for (size, end) in expected {
+            assert_eq!(reader.read_record().unwrap().unwrap(), vec![7; size]);
+            assert_eq!(reader.last_valid_offset(), end);
+        }
+        assert!(reader.read_record().is_err());
+        assert!(reader.last_error_is_truncation());
+        assert_eq!(reader.last_valid_offset(), last_complete);
+    }
 
     #[test]
     fn changed_complete_fragment_type_is_not_a_torn_tail() {

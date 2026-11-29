@@ -59,6 +59,11 @@ impl<'a> Snapshot<'a> {
         self.db.get_pinned_with_options(&self.read_options(), key)
     }
 
+    /// Borrow the visible bytes at this snapshot inside `f` without retaining a pin afterward.
+    pub fn with_value<R>(&self, key: &[u8], f: impl FnOnce(Option<&[u8]>) -> R) -> Result<R> {
+        self.db.with_value(&self.read_options(), key, f)
+    }
+
     /// Check point and range deletion visibility at this snapshot.
     pub fn contains_key(&self, key: &[u8]) -> Result<bool> {
         self.db.contains_key_with_options(&self.read_options(), key)
@@ -158,8 +163,12 @@ pub struct ArcSnapshot(Arc<SnapshotLease>);
 
 impl ArcSnapshot {
     pub(super) fn register(db: &DB) -> Self {
+        Self::from_registered_seq(db, db.snapshot_seq())
+    }
+
+    pub(super) fn from_registered_seq(db: &DB, seq: SequenceNumber) -> Self {
         Self(Arc::new(SnapshotLease {
-            seq: db.snapshot_seq(),
+            seq,
             db_id: db.read.db_id,
             reader: Arc::downgrade(&db.read),
             snapshots: db.snapshot_list.clone(),
@@ -187,6 +196,11 @@ impl ArcSnapshot {
     /// Pin the visible bytes at this snapshot. See [`PinnedSlice`] for retention costs.
     pub fn get_pinned(&self, key: &[u8]) -> Result<Option<PinnedSlice>> {
         self.reader()?.point_lookup(&self.read_options(), key)
+    }
+
+    /// Borrow the visible bytes at this snapshot inside `f` without retaining a pin afterward.
+    pub fn with_value<R>(&self, key: &[u8], f: impl FnOnce(Option<&[u8]>) -> R) -> Result<R> {
+        self.reader()?.with_value(&self.read_options(), key, f)
     }
 
     /// Check point and range deletion visibility at this snapshot.

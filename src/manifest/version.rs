@@ -1,6 +1,6 @@
 //! Version: an immutable snapshot of which SST files exist at each level.
 
-use std::{cmp::Reverse, fmt, ops::Deref, sync::Arc};
+use std::{cmp::Reverse, collections::HashSet, fmt, ops::Deref, sync::Arc};
 
 use crate::manifest::version_edit::FileMetaData;
 use crate::sst::table_reader::TableReader;
@@ -51,6 +51,25 @@ impl LevelFiles {
                 .retain(|reader| !Arc::ptr_eq(reader, &removed.reader));
         }
         true
+    }
+
+    /// Drop selected files in one forward pass, preserving the order of
+    /// surviving files and of the independent range-tombstone reader list.
+    pub(super) fn remove_where(&mut self, mut remove: impl FnMut(u64) -> bool) {
+        let mut removed_readers = HashSet::new();
+        self.files.retain(|file| {
+            if !remove(file.meta.number) {
+                return true;
+            }
+            if file.meta.has_range_deletions {
+                removed_readers.insert(Arc::as_ptr(&file.reader));
+            }
+            false
+        });
+        if !removed_readers.is_empty() {
+            self.range_readers
+                .retain(|reader| !removed_readers.contains(&Arc::as_ptr(reader)));
+        }
     }
 }
 

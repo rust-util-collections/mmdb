@@ -60,7 +60,7 @@ purging other members' entries. [Block cache and pin map](../../src/cache/block_
 
 | Measurement | What to count |
 |---|---|
-| `BlockCachePool::usage()` | Sample once per shared pool. Read `segmented_capacity_bytes` and `overflow_capacity_bytes` for configured limits, and the corresponding `*_weighted_bytes` for approximate evictable charges. Concurrent cache maintenance can make a charge lag. |
+| `BlockCachePool::usage()` | Sample once per shared pool. Read `segmented_capacity_bytes` and `overflow_capacity_bytes` for configured limits, and the corresponding `*_weighted_bytes` for evictable charges. Each shard updates its byte charge synchronously under its write lock; a pool-wide sample under concurrent traffic reads shards at slightly different instants. |
 | `DB::memory_usage()` | Sample each DB. `active_memtable_bytes`, `immutable_memtable_count`, and `immutable_memtable_bytes` describe the published view. `l0_pin_bytes` samples the member pin map separately. A flush removes a retired generation from this view after durable install, even if a reader still owns it. |
 | `get_property("block-cache-usage")` | An approximate **entry count** including pool-wide evictable entries and this member's pins. Adding this property across members would count shared entries more than once. |
 | Process resident set size (RSS) | Includes resident memory outside those gauges, such as live table readers, retired blocks or arenas held by callers, and allocator overhead. The operating system's file-page residency is a separate measurement. |

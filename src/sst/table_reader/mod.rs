@@ -2,16 +2,27 @@
 mod iterator;
 pub use iterator::TableIterator;
 
-use std::{cmp::Ordering, fs::File, io, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    fs::File,
+    io,
+    ops::{ControlFlow, Range},
+    path::Path,
+    sync::Arc,
+};
 
 #[cfg(not(unix))]
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
-use crate::cache::block_cache::{BlockCache, ValidatedKind};
+use crate::cache::block_cache::{BlockCache, CachedBlock, ValidatedKind};
 use crate::error::{Error, ErrorKind, Result, ResultExt};
 use crate::pinned::{PinnedSlice, PointValue};
-use crate::sst::block::{Block, decode_entry_reuse};
+use crate::sst::block::{
+    Block, ColdLocateMatch, decode_entry_reuse, validate_block_restarts,
+    validate_point_block_bytes_and_locate,
+};
 use crate::sst::filter::AlignedBytes;
 use crate::sst::format::{
     BLOCK_TRAILER_SIZE, BlockHandle, CompressionType, FILTER_FORMAT_BLOCKED_64B,
@@ -27,6 +38,9 @@ use crate::types::{
 
 /// A range tombstone: (begin_key, end_key, sequence_number).
 type RangeTombstoneEntry = (Vec<u8>, Vec<u8>, SequenceNumber);
+
+/// Outcome of a point lookup inside one SST file or data block.
+type PointLookupOutcome<V> = Result<Option<(Option<V>, SequenceNumber)>>;
 
 /// Maximum allowed decompressed block size. Used by readers to cap
 /// block buffer allocations from damaged length headers and by compaction to
@@ -87,6 +101,26 @@ thread_local! {
     /// `(offset, len)` byte spans passed to `advise_willneed` on this thread.
     pub(crate) static WILLNEED_RANGES: std::cell::RefCell<Vec<(u64, u64)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Maximum retained capacity for the thread-local cold-read scratch buffer.
+/// Oversized blocks are released immediately after use so a single large block
+/// cannot pin memory indefinitely in a worker thread.
+const COLD_SCRATCH_MAX_CAP: usize = 64 * 1024;
+
+thread_local! {
+    static COLD_BLOCK_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ScratchCapGuard<'a>(&'a mut Vec<u8>);
+
+impl Drop for ScratchCapGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.capacity() > COLD_SCRATCH_MAX_CAP {
+            *self.0 = Vec::new();
+        }
+    }
 }
 
 /// An open, immutable SST file. On unix, block reads are positional
@@ -253,6 +287,7 @@ impl<'a> PointProbe<'a> {
     #[inline]
     pub(crate) fn seek_key(&mut self) -> &[u8] {
         if self.seek_key.is_empty() {
+            self.seek_key.reserve_exact(self.user_key.len() + 8);
             self.seek_key.extend_from_slice(self.user_key);
             self.seek_key.extend_from_slice(
                 &(!pack_sequence_and_type(self.sequence, ValueType::RangeDeletion)).to_be_bytes(),
@@ -290,6 +325,49 @@ impl GroupedPointBlocks {
             }
         }
         &mut self.files[self.recent]
+    }
+}
+
+enum IndexBound {
+    Empty,
+    Inline {
+        bytes: [u8; 128],
+        len: u8,
+    },
+    Shared {
+        data: Arc<Vec<u8>>,
+        range: Range<usize>,
+    },
+}
+
+impl IndexBound {
+    #[inline]
+    fn set_from_leaf(&mut self, leaf: &Block, slice: &[u8]) {
+        if slice.len() <= 128 {
+            let mut bytes = [0u8; 128];
+            bytes[..slice.len()].copy_from_slice(slice);
+            *self = Self::Inline {
+                bytes,
+                len: slice.len() as u8,
+            };
+        } else {
+            let base = leaf.data().as_ptr() as usize;
+            let start = (slice.as_ptr() as usize) - base;
+            debug_assert!(start + slice.len() <= leaf.data().len());
+            *self = Self::Shared {
+                data: leaf.data_arc().clone(),
+                range: start..start + slice.len(),
+            };
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
+            Self::Shared { data, range } => &data[range.clone()],
+        }
     }
 }
 
@@ -588,6 +666,17 @@ impl TableReader {
     /// Load and return a validated `Block` for index partition `part`.
     /// Warm hits skip `Block::new` and full-leaf entry scans while preserving `O(1)` bound checks.
     pub(super) fn index_leaf_block(&self, part: usize, fill_cache: bool) -> Result<Option<Block>> {
+        self.with_index_leaf(part, fill_cache, |leaf| Ok(leaf.into_owned()))
+    }
+
+    /// A point lookup borrows a validated cache hit. Iterators can take
+    /// ownership of newly loaded leaves without an extra reference count.
+    fn with_index_leaf<T>(
+        &self,
+        part: usize,
+        fill_cache: bool,
+        visit: impl FnOnce(Cow<'_, Block>) -> Result<T>,
+    ) -> Result<Option<T>> {
         let Some((sep, handle)) = self.partitions.get(part) else {
             return Ok(None);
         };
@@ -603,7 +692,7 @@ impl TableReader {
             }
             let block = match entry.validated_ref() {
                 Some((block, ValidatedKind::Index)) => {
-                    return Ok(Some(block.clone()));
+                    return visit(Cow::Borrowed(block)).map(Some);
                 }
                 Some((_, _)) => return Err(Error::corruption("SST block role mismatch")),
                 None => Block::new(entry.raw_arc().clone())?,
@@ -618,7 +707,7 @@ impl TableReader {
                     ValidatedKind::Index,
                 );
             }
-            return Ok(Some(block));
+            return visit(Cow::Owned(block)).map(Some);
         }
 
         if let Some(ref s) = self.stats
@@ -638,7 +727,7 @@ impl TableReader {
                 ValidatedKind::Index,
             );
         }
-        Ok(Some(block))
+        visit(Cow::Owned(block)).map(Some)
     }
 
     /// Binary-search a validated `restart_interval = 1` index leaf in place:
@@ -762,7 +851,7 @@ impl TableReader {
         fill_cache: bool,
     ) -> Result<Option<(Option<V>, SequenceNumber)>> {
         let mut probe = PointProbe::new(user_key, sequence);
-        self.point_value_with_probe(&mut probe, 0, fill_cache)
+        self.point_value_with_probe(&mut probe, 0, fill_cache, fill_cache)
     }
 
     pub(crate) fn point_value_with_probe<V: PointValue>(
@@ -770,6 +859,7 @@ impl TableReader {
         probe: &mut PointProbe<'_>,
         covering_tombstone_seq: SequenceNumber,
         fill_cache: bool,
+        fill_index_cache: bool,
     ) -> Result<Option<(Option<V>, SequenceNumber)>> {
         #[cfg(feature = "test-utils")]
         POINT_TABLE_PROBES.with(|count| count.set(count.get() + 1));
@@ -781,54 +871,252 @@ impl TableReader {
         let user_key = probe.user_key;
         let seek_key = probe.seek_key();
         let part = self.point_partition(seek_key);
-        let Some((sep, leaf_handle)) = self.partitions.get(part) else {
+        let mut first_key_buf = IndexBound::Empty;
+        let mut sep_buf = IndexBound::Empty;
+        let Some((handle, idx)) = self
+            .lookup_point_index_entry(
+                part,
+                seek_key,
+                fill_index_cache,
+                &mut first_key_buf,
+                &mut sep_buf,
+            )
+            .ctx()?
+        else {
             return Ok(None);
         };
-
-        // Fast path on warm index leaf: borrow `&Block` from `Arc<CachedBlock>`
-        // without touching the inner `Arc<Vec<u8>>` reference count.
-        if let Some(ref cache) = self.block_cache
-            && let Some(leaf_entry) = cache.get_cached_entry(self.file_number, leaf_handle.offset)
-        {
-            let cached_size = leaf_entry.compressed_size();
-            if cached_size != u64::MAX && cached_size != leaf_handle.size {
-                return Err(Error::corruption("SST index leaf block size mismatch")).ctx();
-            }
-            if let Some((leaf, ValidatedKind::Index)) = leaf_entry.validated_ref() {
-                if let Some(ref s) = self.stats {
-                    s.record_cache_hit();
-                }
-                let idx = Self::partition_point_index_leaf(leaf, seek_key);
-                if idx >= leaf.num_restarts() {
-                    return Err(Error::corruption("index leaf ends before its separator")).ctx();
-                }
-                let (separator, raw, _) = leaf.decode_restart_entry(idx)?;
-                let entry = decode_index_entry(raw).ctx()?;
-                return self.point_in_data_block(
-                    (entry.handle, entry.first_key),
-                    separator,
-                    (user_key, seek_key, covering_tombstone_seq),
-                    fill_cache,
-                );
-            }
-        }
-
-        let Some(index_block) = self.index_leaf_block(part, fill_cache).ctx()? else {
-            return Ok(None);
-        };
-        let idx = Self::partition_point_index_leaf(&index_block, seek_key);
-        if idx >= index_block.num_restarts() {
-            let _ = sep;
-            return Err(Error::corruption("index leaf ends before its separator")).ctx();
-        }
-        let (separator, raw, _) = index_block.decode_restart_entry(idx)?;
-        let entry = decode_index_entry(raw).ctx()?;
+        let slot_tag = u32::try_from(part)
+            .ok()
+            .map_or(0, |p| (1u64 << 63) | (u64::from(p) << 32) | u64::from(idx));
         self.point_in_data_block(
-            (entry.handle, entry.first_key),
-            separator,
+            (handle, first_key_buf.as_slice()),
+            sep_buf.as_slice(),
+            slot_tag,
             (user_key, seek_key, covering_tombstone_seq),
             fill_cache,
         )
+    }
+
+    pub(crate) fn visit_point_with_probe<R>(
+        &self,
+        probe: &mut PointProbe<'_>,
+        covering_tombstone_seq: SequenceNumber,
+        fill_cache: bool,
+        fill_index_cache: bool,
+        on_hit: impl FnOnce(Option<&[u8]>, SequenceNumber) -> R,
+    ) -> Result<ControlFlow<R>> {
+        #[cfg(feature = "test-utils")]
+        POINT_TABLE_PROBES.with(|count| count.set(count.get() + 1));
+        if let Some(ref filter) = self.filter_data
+            && !filter.may_match_hash(probe.bloom_hash())
+        {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let user_key = probe.user_key;
+        let seek_key = probe.seek_key();
+        let part = self.point_partition(seek_key);
+        let mut first_key_buf = IndexBound::Empty;
+        let mut sep_buf = IndexBound::Empty;
+        let Some((handle, idx)) = self
+            .lookup_point_index_entry(
+                part,
+                seek_key,
+                fill_index_cache,
+                &mut first_key_buf,
+                &mut sep_buf,
+            )
+            .ctx()?
+        else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        let slot_tag = u32::try_from(part)
+            .ok()
+            .map_or(0, |p| (1u64 << 63) | (u64::from(p) << 32) | u64::from(idx));
+        if let Some(res) = self.point_in_cached_or_admitted_data_block::<PinnedSlice>(
+            (&handle, first_key_buf.as_slice()),
+            sep_buf.as_slice(),
+            slot_tag,
+            (user_key, seek_key, covering_tombstone_seq),
+            fill_cache,
+        ) {
+            return match res? {
+                Some((value, seq)) => Ok(ControlFlow::Break(on_hit(value.as_deref(), seq))),
+                None => Ok(ControlFlow::Continue(())),
+            };
+        }
+        self.visit_uncached_data_block(
+            (&handle, first_key_buf.as_slice(), sep_buf.as_slice()),
+            (user_key, seek_key, covering_tombstone_seq),
+            on_hit,
+        )
+    }
+
+    /// Resolve `(data_handle, leaf_idx)` for `seek_key` in partition `part`,
+    /// borrowing warm cached index leaves in place without cloning `Arc<CachedBlock>`.
+    fn lookup_point_index_entry(
+        &self,
+        part: usize,
+        seek_key: &[u8],
+        fill_cache: bool,
+        first_key_out: &mut IndexBound,
+        sep_out: &mut IndexBound,
+    ) -> Result<Option<(BlockHandle, u32)>> {
+        let Some((sep, handle)) = self.partitions.get(part) else {
+            return Ok(None);
+        };
+        let extract = |leaf: &Block,
+                       first_key_out: &mut IndexBound,
+                       sep_out: &mut IndexBound|
+         -> Result<(BlockHandle, u32)> {
+            let idx = Self::partition_point_index_leaf(leaf, seek_key);
+            if idx == leaf.num_restarts() {
+                return Err(Error::corruption("index leaf ends before its separator"));
+            }
+            let (separator, raw, _) = leaf.decode_restart_entry(idx)?;
+            let entry = decode_index_entry(raw)?;
+            first_key_out.set_from_leaf(leaf, entry.first_key);
+            sep_out.set_from_leaf(leaf, separator);
+            Ok((entry.handle, idx))
+        };
+
+        enum LeafCacheHit {
+            Extracted(Result<(BlockHandle, u32)>),
+            RoleMismatch,
+            SizeMismatch,
+            Raw(Arc<Vec<u8>>),
+        }
+
+        if let Some(ref cache) = self.block_cache
+            && let Some(hit) = cache.with_cached_arc(self.file_number, handle.offset, |entry| {
+                let cached_size = entry.compressed_size();
+                if cached_size != u64::MAX && cached_size != handle.size {
+                    return LeafCacheHit::SizeMismatch;
+                }
+                match entry.validated_ref() {
+                    Some((block, ValidatedKind::Index)) => {
+                        LeafCacheHit::Extracted(extract(block, first_key_out, sep_out))
+                    }
+                    Some((_, _)) => LeafCacheHit::RoleMismatch,
+                    None => LeafCacheHit::Raw(entry.raw_arc().clone()),
+                }
+            })
+        {
+            return match hit {
+                LeafCacheHit::SizeMismatch => {
+                    Err(Error::corruption("SST index leaf block size mismatch"))
+                }
+                LeafCacheHit::RoleMismatch => {
+                    if let Some(ref s) = self.stats {
+                        s.record_cache_hit();
+                    }
+                    Err(Error::corruption("SST block role mismatch"))
+                }
+                LeafCacheHit::Extracted(res) => {
+                    if let Some(ref s) = self.stats {
+                        s.record_cache_hit();
+                    }
+                    res.map(Some)
+                }
+                LeafCacheHit::Raw(raw) => {
+                    if let Some(ref s) = self.stats {
+                        s.record_cache_hit();
+                    }
+                    let block = Block::new(raw)?;
+                    self.validate_index_leaf(part, sep, &block)?;
+                    if fill_cache {
+                        cache.insert_validated_block(
+                            self.file_number,
+                            handle.offset,
+                            handle.size,
+                            &block,
+                            ValidatedKind::Index,
+                        );
+                    }
+                    extract(&block, first_key_out, sep_out).map(Some)
+                }
+            };
+        }
+
+        if let Some(ref s) = self.stats
+            && self.block_cache.is_some()
+        {
+            s.record_cache_miss();
+        }
+        let data = Self::read_block_data(&self.file, handle).ctx()?;
+        let block = Block::from_vec(data)?;
+        self.validate_index_leaf(part, sep, &block)?;
+        if fill_cache && let Some(ref cache) = self.block_cache {
+            cache.insert_validated_block(
+                self.file_number,
+                handle.offset,
+                handle.size,
+                &block,
+                ValidatedKind::Index,
+            );
+        }
+        extract(&block, first_key_out, sep_out).map(Some)
+    }
+
+    #[inline]
+    fn project_cold_match<V>(
+        located: Option<ColdLocateMatch>,
+        covering_tombstone_seq: SequenceNumber,
+        project: impl FnOnce(Range<usize>) -> V,
+    ) -> Result<Option<(Option<V>, SequenceNumber)>> {
+        let Some(matched) = located else {
+            return Ok(None);
+        };
+        let value = match matched.value_type {
+            ValueType::Value if covering_tombstone_seq <= matched.entry_seq => Some(project(
+                matched.value_start..matched.value_start + matched.value_len,
+            )),
+            ValueType::Value | ValueType::Deletion => None,
+            ValueType::RangeDeletion => {
+                return Err(Error::corruption("range deletion in point data block"));
+            }
+        };
+        Ok(Some((value, matched.entry_seq)))
+    }
+
+    fn project_cached_match<V: PointValue>(
+        block: &Block,
+        located: Option<ColdLocateMatch>,
+        covering_tombstone_seq: SequenceNumber,
+    ) -> Result<Option<(Option<V>, SequenceNumber)>> {
+        Self::project_cold_match(located, covering_tombstone_seq, |range| {
+            V::project(&block.data()[range.clone()], || {
+                PinnedSlice::from_block(
+                    block.data_arc().clone(),
+                    range.start as u32,
+                    range.len() as u32,
+                )
+            })
+        })
+    }
+
+    #[inline]
+    fn verify_ordered_bounds(
+        entry: &CachedBlock,
+        block: &Block,
+        first_key: &[u8],
+        sep: &[u8],
+        slot_tag: u64,
+    ) -> Result<()> {
+        if slot_tag != 0 && entry.verified_slot() == slot_tag {
+            return Ok(());
+        }
+        let (k0, _, _) = block.decode_restart_entry(0).ctx()?;
+        let (kl, _, _) = block.decode_restart_entry(block.num_restarts() - 1).ctx()?;
+        if k0 != first_key || compare_internal_key(kl, sep).is_gt() {
+            return Err(Error::corruption(
+                "SST data block disagrees with index bounds",
+            ))
+            .ctx();
+        }
+        if slot_tag != 0 {
+            entry.set_verified_slot(slot_tag);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -836,37 +1124,292 @@ impl TableReader {
         &self,
         indexed: (BlockHandle, &[u8]),
         sep: &[u8],
+        slot_tag: u64,
         probe: (&[u8], &[u8], SequenceNumber),
         fill_cache: bool,
     ) -> Result<Option<(Option<V>, SequenceNumber)>> {
         let (ref handle, first_key) = indexed;
         let (user_key, seek_key, covering_tombstone_seq) = probe;
-        if let Some(ref cache) = self.block_cache
-            && let Some(data_entry) = cache.get_cached_entry(self.file_number, handle.offset)
-        {
-            let cached_size = data_entry.compressed_size();
-            if cached_size != u64::MAX && cached_size != handle.size {
-                return Err(Error::corruption("SST data block size mismatch")).ctx();
-            }
-            if let Some((block, ValidatedKind::DataOrdered)) = data_entry.validated_ref() {
-                if let Some(ref s) = self.stats {
-                    s.record_cache_hit();
-                }
-                let (k0, _, _) = block.decode_restart_entry(0).ctx()?;
-                let (kl, _, _) = block.decode_restart_entry(block.num_restarts() - 1).ctx()?;
-                if k0 != first_key || compare_internal_key(kl, sep).is_gt() {
-                    return Err(Error::corruption(
-                        "SST data block disagrees with index bounds",
-                    ))
-                    .ctx();
-                }
-                return Self::point_in_block(block, user_key, seek_key, covering_tombstone_seq);
-            }
+        if let Some(res) = self.point_in_cached_or_admitted_data_block(
+            (handle, first_key),
+            sep,
+            slot_tag,
+            probe,
+            fill_cache,
+        ) {
+            return res;
         }
-        let block = self
-            .read_data_block_ordered(handle, first_key, sep, fill_cache)
+        self.point_in_uncached_data_block(
+            handle,
+            first_key,
+            sep,
+            user_key,
+            seek_key,
+            covering_tombstone_seq,
+        )
+    }
+
+    #[inline]
+    fn point_in_cached_or_admitted_data_block<V: PointValue>(
+        &self,
+        indexed: (&BlockHandle, &[u8]),
+        sep: &[u8],
+        slot_tag: u64,
+        probe: (&[u8], &[u8], SequenceNumber),
+        fill_cache: bool,
+    ) -> Option<PointLookupOutcome<V>> {
+        let (handle, first_key) = indexed;
+        let (user_key, seek_key, covering_tombstone_seq) = probe;
+
+        enum DataCacheHit<T> {
+            Fast(PointLookupOutcome<T>),
+            SizeMismatch,
+            Slow(Arc<CachedBlock>),
+        }
+
+        if let Some(ref cache) = self.block_cache
+            && let Some(hit) = cache.with_cached_arc(self.file_number, handle.offset, |entry| {
+                let cached_size = entry.compressed_size();
+                if cached_size != u64::MAX && cached_size != handle.size {
+                    return DataCacheHit::SizeMismatch;
+                }
+                if let Some((block, ValidatedKind::DataOrdered)) = entry.validated_ref() {
+                    if let Err(err) =
+                        Self::verify_ordered_bounds(entry, block, first_key, sep, slot_tag)
+                    {
+                        return DataCacheHit::Fast(Err(err));
+                    }
+                    return DataCacheHit::Fast(Self::point_in_block(
+                        block,
+                        user_key,
+                        seek_key,
+                        covering_tombstone_seq,
+                    ));
+                }
+                DataCacheHit::Slow(entry.clone())
+            })
+        {
+            let data_entry = match hit {
+                DataCacheHit::SizeMismatch => {
+                    return Some(Err(Error::corruption("SST data block size mismatch")).ctx());
+                }
+                DataCacheHit::Fast(res) => {
+                    if let Some(ref s) = self.stats {
+                        s.record_cache_hit();
+                    }
+                    return Some(res);
+                }
+                DataCacheHit::Slow(entry) => entry,
+            };
+            if let Some(ref s) = self.stats {
+                s.record_cache_hit();
+            }
+            return Some(match data_entry.validated_ref() {
+                Some((block, ValidatedKind::DataOrdered)) => {
+                    match Self::verify_ordered_bounds(&data_entry, block, first_key, sep, slot_tag)
+                    {
+                        Ok(()) => {
+                            Self::point_in_block(block, user_key, seek_key, covering_tombstone_seq)
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+                Some((block, ValidatedKind::Data)) => validate_point_block_bytes_and_locate(
+                    block.data(),
+                    block.data_end_offset(),
+                    block.num_restarts(),
+                    first_key,
+                    sep,
+                    user_key,
+                    seek_key,
+                )
+                .ctx()
+                .and_then(|located| {
+                    if slot_tag != 0 {
+                        data_entry.set_verified_slot(slot_tag);
+                    }
+                    data_entry.mark_data_ordered();
+                    Self::project_cached_match(block, located, covering_tombstone_seq)
+                }),
+                Some((_, _)) => Err(Error::corruption("SST block role mismatch")).ctx(),
+                None => Block::new(data_entry.raw_arc().clone())
+                    .ctx()
+                    .and_then(|block| {
+                        let located = validate_point_block_bytes_and_locate(
+                            block.data(),
+                            block.data_end_offset(),
+                            block.num_restarts(),
+                            first_key,
+                            sep,
+                            user_key,
+                            seek_key,
+                        )
+                        .ctx()?;
+                        if fill_cache {
+                            cache.insert_validated_block(
+                                self.file_number,
+                                handle.offset,
+                                handle.size,
+                                &block,
+                                ValidatedKind::DataOrdered,
+                            );
+                        }
+                        Self::project_cached_match(&block, located, covering_tombstone_seq)
+                    }),
+            });
+        }
+
+        if let Some(ref s) = self.stats
+            && self.block_cache.is_some()
+        {
+            s.record_cache_miss();
+        }
+        let should_cache = fill_cache && self.block_cache.as_ref().is_some_and(|c| c.is_enabled());
+        if should_cache {
+            return Some((|| {
+                let data = Self::read_block_data(&self.file, handle).ctx()?;
+                let block = Block::from_vec(data).ctx()?;
+                let located = validate_point_block_bytes_and_locate(
+                    block.data(),
+                    block.data_end_offset(),
+                    block.num_restarts(),
+                    first_key,
+                    sep,
+                    user_key,
+                    seek_key,
+                )
+                .ctx()?;
+                if let Some(ref cache) = self.block_cache {
+                    cache.insert_validated_block(
+                        self.file_number,
+                        handle.offset,
+                        handle.size,
+                        &block,
+                        ValidatedKind::DataOrdered,
+                    );
+                }
+                Self::project_cached_match(&block, located, covering_tombstone_seq)
+            })());
+        }
+        None
+    }
+
+    fn point_in_uncached_data_block<V: PointValue>(
+        &self,
+        handle: &BlockHandle,
+        first_key: &[u8],
+        sep: &[u8],
+        user_key: &[u8],
+        seek_key: &[u8],
+        covering_tombstone_seq: SequenceNumber,
+    ) -> Result<Option<(Option<V>, SequenceNumber)>> {
+        let run = |raw_buf: &mut Vec<u8>| -> Result<Option<(Option<V>, SequenceNumber)>> {
+            let scratch = ScratchCapGuard(raw_buf);
+            let codec = Self::read_block_raw_and_verify(&self.file, handle, scratch.0).ctx()?;
+            let mut decompressed;
+            let bytes = match codec {
+                CompressionType::None => &mut *scratch.0,
+                _ => {
+                    decompressed = Self::decompress_block_slice(codec, scratch.0).ctx()?;
+                    &mut decompressed
+                }
+            };
+            let (restart_offset, num_restarts) = validate_block_restarts(bytes).ctx()?;
+            let located = validate_point_block_bytes_and_locate(
+                bytes,
+                restart_offset,
+                num_restarts,
+                first_key,
+                sep,
+                user_key,
+                seek_key,
+            )
             .ctx()?;
-        Self::point_in_block(&block, user_key, seek_key, covering_tombstone_seq)
+            Self::project_cold_match(located, covering_tombstone_seq, |range| {
+                // A large value may consume its disposable block. Bound the
+                // retained overhead even when a Vec has spare capacity.
+                let transfer = range.len() > COLD_SCRATCH_MAX_CAP
+                    && bytes.capacity() - range.len() <= COLD_SCRATCH_MAX_CAP;
+                V::project_uncached(bytes, range, transfer)
+            })
+        };
+
+        COLD_BLOCK_SCRATCH
+            .try_with(|cell| match cell.try_borrow_mut() {
+                Ok(mut scratch) => run(&mut scratch),
+                Err(_) => {
+                    let mut fallback = Vec::new();
+                    run(&mut fallback)
+                }
+            })
+            .unwrap_or_else(|_| {
+                let mut fallback = Vec::new();
+                run(&mut fallback)
+            })
+    }
+
+    fn visit_uncached_data_block<R>(
+        &self,
+        indexed: (&BlockHandle, &[u8], &[u8]),
+        probe: (&[u8], &[u8], SequenceNumber),
+        on_hit: impl FnOnce(Option<&[u8]>, SequenceNumber) -> R,
+    ) -> Result<ControlFlow<R>> {
+        let (handle, first_key, sep) = indexed;
+        let (user_key, seek_key, covering_tombstone_seq) = probe;
+        let mut on_hit = Some(on_hit);
+        let mut run = |raw_buf: &mut Vec<u8>| -> Result<ControlFlow<R>> {
+            let scratch = ScratchCapGuard(raw_buf);
+            let codec = Self::read_block_raw_and_verify(&self.file, handle, scratch.0).ctx()?;
+            let decompressed;
+            let bytes: &[u8] = match codec {
+                CompressionType::None => scratch.0.as_slice(),
+                _ => {
+                    decompressed = Self::decompress_block_slice(codec, scratch.0).ctx()?;
+                    decompressed.as_slice()
+                }
+            };
+            let (restart_offset, num_restarts) = validate_block_restarts(bytes).ctx()?;
+            let Some(matched) = validate_point_block_bytes_and_locate(
+                bytes,
+                restart_offset,
+                num_restarts,
+                first_key,
+                sep,
+                user_key,
+                seek_key,
+            )
+            .ctx()?
+            else {
+                return Ok(ControlFlow::Continue(()));
+            };
+            let cb = on_hit.take().expect("visitor invoked at most once");
+            match matched.value_type {
+                ValueType::Value if covering_tombstone_seq <= matched.entry_seq => {
+                    let slice =
+                        &bytes[matched.value_start..matched.value_start + matched.value_len];
+                    Ok(ControlFlow::Break(cb(Some(slice), matched.entry_seq)))
+                }
+                ValueType::Value | ValueType::Deletion => {
+                    Ok(ControlFlow::Break(cb(None, matched.entry_seq)))
+                }
+                ValueType::RangeDeletion => {
+                    Err(Error::corruption("range deletion in point data block"))
+                }
+            }
+        };
+
+        COLD_BLOCK_SCRATCH
+            .try_with(|cell| match cell.try_borrow_mut() {
+                Ok(mut scratch) => run(&mut scratch),
+                Err(_) => {
+                    let mut fallback = Vec::new();
+                    run(&mut fallback)
+                }
+            })
+            .unwrap_or_else(|_| {
+                let mut fallback = Vec::new();
+                run(&mut fallback)
+            })
     }
 
     pub(crate) fn grouped_point_value(
@@ -875,6 +1418,7 @@ impl TableReader {
         probe: &mut PointProbe<'_>,
         covering_tombstone_seq: SequenceNumber,
         fill_cache: bool,
+        fill_index_cache: bool,
         blocks: &mut GroupedPointBlocks,
     ) -> Result<Option<(Option<PinnedSlice>, SequenceNumber)>> {
         #[cfg(feature = "test-utils")]
@@ -892,7 +1436,7 @@ impl TableReader {
         }
         let blocks = blocks.for_file(file_number);
         if !matches!(blocks.leaf, Some((index, _)) if index == part) {
-            let Some(leaf) = self.index_leaf_block(part, fill_cache)? else {
+            let Some(leaf) = self.index_leaf_block(part, fill_index_cache)? else {
                 return Ok(None);
             };
             blocks.leaf = Some((part, leaf));
@@ -1422,7 +1966,11 @@ impl TableReader {
         Ok(result)
     }
 
-    fn read_block_data(file: &SstFile, handle: &BlockHandle) -> Result<Vec<u8>> {
+    fn read_block_raw_and_verify(
+        file: &SstFile,
+        handle: &BlockHandle,
+        raw_buf: &mut Vec<u8>,
+    ) -> Result<CompressionType> {
         const MAX_COMPRESSED_BLOCK_SIZE: u64 = 64 * 1024 * 1024;
         let file_size = file.size;
         let end = handle
@@ -1445,10 +1993,11 @@ impl TableReader {
         }
         // Read the block and its trailer in one positional read.
         let size = handle.size as usize;
-        let mut data = vec![0u8; size + BLOCK_TRAILER_SIZE];
-        file.read_exact_at(&mut data, handle.offset).ctx()?;
-        let trailer: [u8; BLOCK_TRAILER_SIZE] = data[size..].try_into().unwrap();
-        data.truncate(size);
+        raw_buf.clear();
+        raw_buf.resize(size + BLOCK_TRAILER_SIZE, 0);
+        file.read_exact_at(raw_buf, handle.offset).ctx()?;
+        let trailer: [u8; BLOCK_TRAILER_SIZE] = raw_buf[size..].try_into().unwrap();
+        raw_buf.truncate(size);
         #[cfg(test)]
         if let Some(hook) = AFTER_BLOCK_READ.with(|hook| hook.borrow_mut().take()) {
             hook();
@@ -1460,7 +2009,7 @@ impl TableReader {
 
         let stored_crc = u32::from_le_bytes(trailer[1..5].try_into().unwrap());
         let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&data);
+        hasher.update(raw_buf);
         hasher.update(&[trailer[0]]);
         let computed_crc = hasher.finalize();
 
@@ -1471,8 +2020,11 @@ impl TableReader {
             )));
         }
 
-        // Decompress if needed, enforcing MAX_DECOMPRESSED_BLOCK_SIZE.
-        let data = match compression_type {
+        Ok(compression_type)
+    }
+
+    fn decompress_block_slice(compression_type: CompressionType, data: &[u8]) -> Result<Vec<u8>> {
+        match compression_type {
             CompressionType::Lz4 => {
                 if data.len() < 4 {
                     return Err(Error::corruption(
@@ -1487,9 +2039,9 @@ impl TableReader {
                         uncompressed_size, MAX_DECOMPRESSED_BLOCK_SIZE
                     )));
                 }
-                lz4_flex::decompress_size_prepended(&data)
+                lz4_flex::decompress_size_prepended(data)
                     .map_err(|e| Error::corruption(format!("LZ4 decompression error: {}", e)))
-                    .ctx()?
+                    .ctx()
             }
             CompressionType::Zstd => {
                 // zstd::bulk::compress() embeds the frame's uncompressed content
@@ -1503,7 +2055,7 @@ impl TableReader {
                 // MAX_DECOMPRESSED_BLOCK_SIZE before use, exactly like the LZ4
                 // path above, since a damaged frame header could otherwise
                 // report an oversized length.
-                let capacity = match zstd::zstd_safe::get_frame_content_size(&data) {
+                let capacity = match zstd::zstd_safe::get_frame_content_size(data) {
                     Ok(Some(size)) => {
                         if size > MAX_DECOMPRESSED_BLOCK_SIZE as u64 {
                             return Err(Error::corruption(format!(
@@ -1520,14 +2072,21 @@ impl TableReader {
                         return Err(Error::corruption("malformed Zstd frame header"));
                     }
                 };
-                zstd::bulk::decompress(data.as_slice(), capacity)
+                zstd::bulk::decompress(data, capacity)
                     .map_err(|e| Error::corruption(format!("Zstd decompression error: {}", e)))
-                    .ctx()?
+                    .ctx()
             }
-            CompressionType::None => data,
-        };
+            CompressionType::None => Ok(data.to_vec()),
+        }
+    }
 
-        Ok(data)
+    fn read_block_data(file: &SstFile, handle: &BlockHandle) -> Result<Vec<u8>> {
+        let mut data = Vec::new();
+        let compression_type = Self::read_block_raw_and_verify(file, handle, &mut data)?;
+        match compression_type {
+            CompressionType::None => Ok(data),
+            _ => Self::decompress_block_slice(compression_type, &data),
+        }
     }
 
     fn read_metaindex(file: &SstFile, metaindex_handle: &BlockHandle) -> Result<MetaIndexData> {
@@ -2100,7 +2659,7 @@ mod tests {
         use crate::sst::table_builder::{TableBuildOptions, TableBuilder};
         use crate::stats::DbStats;
         use crate::types::{InternalKey, ValueType};
-        use std::sync::{Arc, atomic::Ordering};
+        use std::sync::Arc;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ranges.sst");
@@ -2136,12 +2695,12 @@ mod tests {
             (b"k080", 0, 0),
             (b"z", 1000, 0),
         ] {
-            let before = stats.block_cache_misses.load(Ordering::Relaxed);
+            let before = stats.block_cache_misses();
             assert_eq!(
                 reader.max_covering_tombstone_seq(key, snapshot).unwrap(),
                 expected
             );
-            assert!(stats.block_cache_misses.load(Ordering::Relaxed) - before <= 1);
+            assert!(stats.block_cache_misses() - before <= 1);
         }
         let triples = reader.get_range_tombstones().unwrap();
         let at_k080: Vec<_> = triples
@@ -2257,7 +2816,7 @@ mod tests {
                     let mut probe = super::PointProbe::new(user_key, seq);
                     assert_eq!(
                         reader
-                            .grouped_point_value(1, &mut probe, 0, false, &mut grouped)
+                            .grouped_point_value(1, &mut probe, 0, false, false, &mut grouped)
                             .unwrap()
                             .map(|(v, seq)| (v.map(crate::PinnedSlice::into_vec), seq)),
                         expected
@@ -2766,6 +3325,226 @@ mod tests {
                 iter.iter_error().map(|e| e.kind()),
                 Some(ErrorKind::Corruption)
             );
+        }
+    }
+
+    #[test]
+    fn cold_point_read_rejects_trailing_corruption_after_match_and_does_not_cache() {
+        use crate::ErrorKind;
+        use crate::cache::block_cache::BlockCache;
+        use crate::sst::block_builder::BlockBuilder;
+        use crate::sst::format::{
+            BlockHandle, CompressionType, encode_footer, encode_index_value_with_props,
+        };
+        use crate::types::{InternalKey, ValueType};
+        use std::fs;
+        use std::sync::Arc;
+
+        let rechecksum = |raw: &[u8]| -> Vec<u8> {
+            let mut hasher = crc32fast::Hasher::new();
+            hasher.update(raw);
+            hasher.update(&[CompressionType::None as u8]);
+            let crc = hasher.finalize();
+            let mut out = raw.to_vec();
+            out.push(CompressionType::None as u8);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trailing_corrupt.sst");
+
+        let k0 = InternalKey::new(b"a_first", 10, ValueType::Value);
+        let k1 = InternalKey::new(b"z_middle", 10, ValueType::Value);
+        let k2_unordered = InternalKey::new(b"m_unordered", 10, ValueType::Value);
+        let mut data_b = BlockBuilder::new(16);
+        data_b.add(k0.as_bytes(), &[0xAB; 280]);
+        data_b.add(k1.as_bytes(), &[0xCD; 280]);
+        data_b.add(k2_unordered.as_bytes(), &[0xEF; 280]);
+        let raw_data = data_b.finish();
+        let framed_data = rechecksum(&raw_data);
+
+        let mut idx_leaf = BlockBuilder::new(1);
+        let data_h = BlockHandle::new(0, raw_data.len() as u64);
+        let idx_val = encode_index_value_with_props(&data_h, k0.as_bytes(), &[]).unwrap();
+        idx_leaf.add(k1.as_bytes(), &idx_val);
+        let raw_leaf = idx_leaf.finish();
+        let framed_leaf = rechecksum(&raw_leaf);
+
+        let mut meta_b = BlockBuilder::new(1);
+        meta_b.add(b"props.none", b"");
+        let raw_meta = meta_b.finish();
+        let framed_meta = rechecksum(&raw_meta);
+
+        let mut dir_b = BlockBuilder::new(1);
+        let leaf_h = BlockHandle::new(framed_data.len() as u64, raw_leaf.len() as u64);
+        dir_b.add(k1.as_bytes(), &leaf_h.encode());
+        let mut raw_dir = dir_b.finish();
+        raw_dir.extend_from_slice(&BlockHandle::default().encode());
+        let framed_dir = rechecksum(&raw_dir);
+
+        let meta_h = BlockHandle::new(
+            (framed_data.len() + framed_leaf.len()) as u64,
+            raw_meta.len() as u64,
+        );
+        let dir_h = BlockHandle::new(
+            (framed_data.len() + framed_leaf.len() + framed_meta.len()) as u64,
+            raw_dir.len() as u64,
+        );
+        let mut image = Vec::new();
+        image.extend_from_slice(&framed_data);
+        image.extend_from_slice(&framed_leaf);
+        image.extend_from_slice(&framed_meta);
+        image.extend_from_slice(&framed_dir);
+        image.extend_from_slice(&encode_footer(&meta_h, &dir_h));
+        fs::write(&path, &image).unwrap();
+
+        let cache = Arc::new(BlockCache::new(4 << 20));
+        let reader = TableReader::open_with_all(&path, 1, Some(Arc::clone(&cache)), None).unwrap();
+
+        // Reading the valid FIRST key must still detect trailing corruption
+        // on both uncached (scratch) and cached paths, and must never admit the
+        // corrupt data block into the block cache.
+        for fill_cache in [false, true] {
+            let err = reader
+                .get_internal_with_seq(b"a_first", 10, fill_cache)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Corruption);
+            assert!(
+                cache.get_cached_entry(1, data_h.offset).is_none(),
+                "corrupt block must not be cached"
+            );
+        }
+    }
+
+    #[test]
+    fn cold_uncached_scalar_point_read_handles_compression_large_cap_and_data_upgrade() {
+        use crate::PinnedSlice;
+        use crate::cache::block_cache::BlockCache;
+        use crate::sst::format::CompressionType;
+        use crate::sst::table_builder::{TableBuildOptions, TableBuilder};
+        use crate::types::{InternalKey, ValueType};
+        use std::sync::Arc;
+
+        for compression in [
+            CompressionType::None,
+            CompressionType::Lz4,
+            CompressionType::Zstd,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("cold.sst");
+            let mut builder = TableBuilder::new(
+                &path,
+                TableBuildOptions {
+                    block_size: 4096,
+                    compression,
+                    bloom_bits_per_key: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let v_small = vec![0x11u8; 280];
+            let v_huge = vec![0x77u8; 96 * 1024]; // > COLD_SCRATCH_MAX_CAP (64 KiB)
+            builder
+                .add(
+                    InternalKey::new(b"k_empty", 5, ValueType::Value).as_bytes(),
+                    b"",
+                )
+                .unwrap();
+            builder
+                .add(
+                    InternalKey::new(b"k_huge", 5, ValueType::Value).as_bytes(),
+                    &v_huge,
+                )
+                .unwrap();
+            builder
+                .add(
+                    InternalKey::new(b"k_small", 5, ValueType::Value).as_bytes(),
+                    &v_small,
+                )
+                .unwrap();
+            builder.finish().unwrap();
+
+            let cache = Arc::new(BlockCache::new(4 << 20));
+            let reader =
+                TableReader::open_with_all(&path, 7, Some(Arc::clone(&cache)), None).unwrap();
+
+            // Uncached reads exercise the thread-local scratch path.
+            let got_empty = reader
+                .point_value::<PinnedSlice>(b"k_empty", 5, false)
+                .unwrap()
+                .unwrap()
+                .0
+                .unwrap();
+            assert!(got_empty.is_empty());
+
+            let got_small = reader
+                .point_value::<PinnedSlice>(b"k_small", 5, false)
+                .unwrap()
+                .unwrap()
+                .0
+                .unwrap();
+            assert_eq!(got_small.as_ref(), v_small.as_slice());
+
+            let got_huge = reader
+                .point_value::<PinnedSlice>(b"k_huge", 5, false)
+                .unwrap()
+                .unwrap()
+                .0
+                .unwrap();
+            assert_eq!(got_huge.as_ref(), v_huge.as_slice());
+
+            // Oversized block must have been released from the thread-local scratch buffer.
+            super::COLD_BLOCK_SCRATCH.with(|cell| {
+                assert!(
+                    cell.borrow().capacity() <= super::COLD_SCRATCH_MAX_CAP,
+                    "scratch buffer retained capacity above cap"
+                );
+            });
+
+            // Cached read after an unbounded block load populates ValidatedKind::Data
+            // exercises fused Data -> DataOrdered upgrade in point_in_data_block.
+            let reader2 =
+                TableReader::open_with_all(&path, 8, Some(Arc::clone(&cache)), None).unwrap();
+            let (leaf, _) = reader2
+                .read_block_cached_block(&reader2.partitions[0].1, None, false)
+                .unwrap();
+            let (_, idx_val, _) = leaf.decode_restart_entry(0).unwrap();
+            let data_h0 = super::BlockHandle::decode(idx_val).unwrap();
+            let _ = reader2
+                .read_block_cached_block(&data_h0, None, true)
+                .unwrap();
+            let before = cache
+                .get_cached_entry(8, data_h0.offset)
+                .expect("unbounded read must have cached block 0");
+            assert_eq!(
+                before.validated_ref().map(|(_, k)| k),
+                Some(crate::cache::block_cache::ValidatedKind::Data),
+                "unbounded read must populate ValidatedKind::Data before point upgrade"
+            );
+            drop(before);
+            let upgraded = reader2
+                .point_value::<PinnedSlice>(b"k_empty", 5, true)
+                .unwrap()
+                .unwrap()
+                .0
+                .unwrap();
+            assert!(upgraded.is_empty());
+            let after = cache
+                .get_cached_entry(8, data_h0.offset)
+                .expect("block 0 must remain cached after upgrade");
+            assert_eq!(
+                after.validated_ref().map(|(_, k)| k),
+                Some(crate::cache::block_cache::ValidatedKind::DataOrdered),
+                "point read must upgrade ValidatedKind::Data to DataOrdered in place"
+            );
+            let upgraded_small = reader2
+                .point_value::<PinnedSlice>(b"k_small", 5, true)
+                .unwrap()
+                .unwrap()
+                .0
+                .unwrap();
+            assert_eq!(upgraded_small.as_ref(), v_small.as_slice());
         }
     }
 }

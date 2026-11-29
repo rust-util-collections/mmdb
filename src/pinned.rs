@@ -1,21 +1,29 @@
 //! Retained view of a point-read value.
 
 use crate::{memtable::MemTablePin, types::LazyValue};
-use std::{ops::Deref, sync::Arc};
+use std::{
+    ops::{Deref, Range},
+    sync::Arc,
+};
 
 /// Immutable bytes returned by [`crate::DB::get_pinned`] or by an occupied
 /// result slot in [`crate::DB::get_many_pinned`].
 ///
-/// A nonempty pin keeps its entire SST block (up to 64 MiB) or memtable arena alive,
-/// including after eviction, compaction, and database close. Those retained
-/// bytes are outside the cache and write-buffer budgets. Use [`Self::into_vec`]
-/// to retain just the value.
+/// A nonempty pin normally keeps its entire SST block (up to 64 MiB) or
+/// memtable arena alive, including after eviction, compaction, and database
+/// close. Uncached scalar SST point reads may instead return an inline copy of
+/// the value bytes rather than retaining the full block. Those retained bytes
+/// are outside the cache and write-buffer budgets. Use [`Self::into_vec`] to
+/// retain just the value.
 pub struct PinnedSlice(LazyValue);
 
 /// Projection at a visible point entry. Existence and owned-byte reads avoid
 /// constructing a pin or touching its backing owner's reference count.
 pub(crate) trait PointValue: Sized {
     fn project(value: &[u8], pin: impl FnOnce() -> PinnedSlice) -> Self;
+    /// Project a validated value from a cache miss. When the block is disposable
+    /// and its excess capacity is bounded, the result can take the allocation.
+    fn project_uncached(data: &mut Vec<u8>, range: Range<usize>, transfer: bool) -> Self;
     fn byte_len(&self) -> usize;
 }
 
@@ -23,6 +31,10 @@ impl PointValue for usize {
     #[inline]
     fn project(value: &[u8], _pin: impl FnOnce() -> PinnedSlice) -> Self {
         value.len()
+    }
+    #[inline]
+    fn project_uncached(_: &mut Vec<u8>, range: Range<usize>, _: bool) -> Self {
+        range.len()
     }
     #[inline]
     fn byte_len(&self) -> usize {
@@ -34,6 +46,18 @@ impl PointValue for Vec<u8> {
     #[inline]
     fn project(value: &[u8], _pin: impl FnOnce() -> PinnedSlice) -> Self {
         value.to_vec()
+    }
+    #[inline]
+    fn project_uncached(data: &mut Vec<u8>, range: Range<usize>, transfer: bool) -> Self {
+        if transfer {
+            let mut owned = std::mem::take(data);
+            let len = range.len();
+            owned.copy_within(range, 0);
+            owned.truncate(len);
+            owned
+        } else {
+            data[range].to_vec()
+        }
     }
     #[inline]
     fn byte_len(&self) -> usize {
@@ -51,6 +75,18 @@ impl PointValue for PinnedSlice {
         }
     }
     #[inline]
+    fn project_uncached(data: &mut Vec<u8>, range: Range<usize>, transfer: bool) -> Self {
+        if transfer {
+            Self::from_block(
+                Arc::new(std::mem::take(data)),
+                range.start as u32,
+                range.len() as u32,
+            )
+        } else {
+            Self::from_inline(data[range].to_vec())
+        }
+    }
+    #[inline]
     fn byte_len(&self) -> usize {
         self.len()
     }
@@ -59,6 +95,10 @@ impl PointValue for PinnedSlice {
 impl PinnedSlice {
     pub(crate) fn from_block(data: Arc<Vec<u8>>, offset: u32, len: u32) -> Self {
         Self(LazyValue::BlockRef { data, offset, len })
+    }
+
+    pub(crate) fn from_inline(data: Vec<u8>) -> Self {
+        Self(LazyValue::Inline(data))
     }
 
     pub(crate) fn from_memtable(pin: MemTablePin) -> Self {
@@ -76,6 +116,9 @@ impl PinnedSlice {
     pub fn sst_backing_charge(&self) -> Option<(usize, usize)> {
         match &self.0 {
             LazyValue::BlockRef { data, .. } => Some((Arc::as_ptr(data) as usize, data.capacity())),
+            LazyValue::Inline(data) if !data.is_empty() => {
+                Some((data.as_ptr() as usize, data.capacity()))
+            }
             _ => None,
         }
     }

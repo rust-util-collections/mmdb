@@ -1,20 +1,19 @@
-//! SST block caches backed by moka. A [`BlockCachePool`] shares weighted
-//! storage across DBs. Each [`BlockCache`] member has a distinct cache-key
-//! namespace and its own L0 block pins. [`BlockCache::new`] creates a
-//! private pool with a single member.
+//! SST block caches backed by a sharded Clock pool. A [`BlockCachePool`]
+//! shares weighted storage across DBs. Each [`BlockCache`] member has a
+//! distinct cache-key namespace and its own L0 block pins. [`BlockCache::new`]
+//! creates a private pool with a single member.
 
 use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasher, Hasher},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
 use arc_swap::ArcSwap;
-use moka::notification::RemovalCause;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use crate::sst::block::Block;
 
@@ -81,6 +80,8 @@ pub(crate) struct CachedBlock {
     kind: Option<ValidatedKind>,
     /// Upgrades `ValidatedKind::Data` to `DataOrdered` in place with zero allocations.
     data_ordered: AtomicBool,
+    /// Memoized `(partition, leaf_idx)` tag confirming `DataOrdered` index bounds.
+    verified_slot: AtomicU64,
 }
 
 impl CachedBlock {
@@ -112,9 +113,19 @@ impl CachedBlock {
     pub(crate) fn mark_data_ordered(&self) {
         self.data_ordered.store(true, Ordering::Release);
     }
+
+    #[inline]
+    pub(crate) fn verified_slot(&self) -> u64 {
+        self.verified_slot.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_verified_slot(&self, slot: u64) {
+        self.verified_slot.store(slot, Ordering::Release);
+    }
 }
 
-/// Cached block handle cloned on moka / pin-map lookups with a single atomic RMW.
+/// Cached block handle cloned on pin-map or owned lookups with a single atomic RMW.
 #[derive(Clone)]
 struct CacheValue(Arc<CachedBlock>);
 
@@ -125,6 +136,7 @@ impl CacheValue {
             compressed_size: u64::MAX,
             kind: None,
             data_ordered: AtomicBool::new(false),
+            verified_slot: AtomicU64::new(0),
         }))
     }
 
@@ -135,6 +147,7 @@ impl CacheValue {
             compressed_size,
             kind: Some(kind),
             data_ordered: AtomicBool::new(ordered),
+            verified_slot: AtomicU64::new(0),
         }))
     }
 }
@@ -155,9 +168,174 @@ const FO_SHARDS: usize = 16;
 
 #[cfg(test)]
 thread_local! {
+    static CACHE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MAINTAIN_AFTER_INSERT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BEFORE_TAKE_FILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_TAKE_FILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn hash_cache_key(key: &CacheKey) -> u64 {
+    FastBuildHasher.hash_one(key)
+}
+
+#[inline]
+fn pin_bit(file_number: u64, block_offset: u64) -> u64 {
+    let mixed = file_number
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(block_offset.rotate_left(23));
+    1u64 << (((mixed >> 58) ^ mixed) & 63)
+}
+
+fn compute_pin_mask(entries: &HashMap<(u64, u64), CacheValue, FastBuildHasher>) -> u64 {
+    entries
+        .keys()
+        .fold(0u64, |acc, &(file, offset)| acc | pin_bit(file, offset))
+}
+
+struct ClockSlot {
+    key: CacheKey,
+    value: CacheValue,
+    charge: u64,
+    referenced: AtomicBool,
+}
+
+struct ClockShard {
+    index: HashMap<CacheKey, usize, FastBuildHasher>,
+    slots: Vec<ClockSlot>,
+    hand: usize,
+    bytes: u64,
+    limit: u64,
+}
+
+impl ClockShard {
+    fn new(limit: u64) -> Self {
+        Self {
+            index: HashMap::with_hasher(FastBuildHasher),
+            slots: Vec::new(),
+            hand: 0,
+            bytes: 0,
+            limit,
+        }
+    }
+
+    #[inline]
+    fn get_arc(&self, key: &CacheKey) -> Option<&Arc<CachedBlock>> {
+        let &idx = self.index.get(key)?;
+        let slot = &self.slots[idx];
+        // Check-before-store avoids dirtying the slot cache line on repeated hot hits.
+        if !slot.referenced.load(Ordering::Relaxed) {
+            slot.referenced.store(true, Ordering::Relaxed);
+        }
+        Some(&slot.value.0)
+    }
+
+    fn remove_key(&mut self, key: &CacheKey) -> bool {
+        let Some(idx) = self.index.remove(key) else {
+            return false;
+        };
+        let removed = self.slots.swap_remove(idx);
+        self.bytes -= removed.charge;
+        if idx < self.slots.len() {
+            let moved_key = self.slots[idx].key;
+            *self
+                .index
+                .get_mut(&moved_key)
+                .expect("moved clock slot indexed") = idx;
+        }
+        if self.hand >= self.slots.len() {
+            self.hand = 0;
+        }
+        true
+    }
+
+    fn evict_one(&mut self, reverse_index: &FileOffsetsIndex) -> Option<CacheKey> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        loop {
+            if self.hand >= self.slots.len() {
+                self.hand = 0;
+            }
+            if self.slots[self.hand]
+                .referenced
+                .swap(false, Ordering::Relaxed)
+            {
+                self.hand += 1;
+                continue;
+            }
+            let victim = self.hand;
+            let removed = self.slots.swap_remove(victim);
+            self.index.remove(&removed.key);
+            self.bytes -= removed.charge;
+            if victim < self.slots.len() {
+                let moved_key = self.slots[victim].key;
+                *self
+                    .index
+                    .get_mut(&moved_key)
+                    .expect("moved clock slot indexed") = victim;
+            }
+            if self.hand >= self.slots.len() {
+                self.hand = 0;
+            }
+            reverse_index.remove(&removed.key);
+            return Some(removed.key);
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: CacheKey,
+        value: CacheValue,
+        charge: u64,
+        reverse_index: &FileOffsetsIndex,
+        cross_tier_removed: bool,
+    ) {
+        let replaced = self.remove_key(&key) || cross_tier_removed;
+        if charge > self.limit {
+            if replaced {
+                reverse_index.remove(&key);
+            }
+            return;
+        }
+        while self.bytes.saturating_add(charge) > self.limit {
+            if self.evict_one(reverse_index).is_none() {
+                if replaced {
+                    reverse_index.remove(&key);
+                }
+                return;
+            }
+        }
+        if !replaced {
+            reverse_index.add(key.0, key.1, key.2);
+        }
+        let idx = self.slots.len();
+        self.index.insert(key, idx);
+        self.slots.push(ClockSlot {
+            key,
+            value,
+            charge,
+            referenced: AtomicBool::new(true),
+        });
+        self.bytes += charge;
+    }
+}
+
+#[repr(align(128))]
+struct PaddedShard {
+    shard: RwLock<ClockShard>,
+    overflow_entries: AtomicUsize,
+}
+
+impl PaddedShard {
+    fn new(limit: u64) -> Self {
+        Self {
+            shard: RwLock::new(ClockShard::new(limit)),
+            overflow_entries: AtomicUsize::new(0),
+        }
+    }
 }
 
 /// Maximum number of internal segments in the pool's LRU store.
@@ -223,12 +401,8 @@ impl FileOffsetsIndex {
             .insert(block_offset);
     }
 
-    /// Prune the offset when its cache entry leaves the store. Moka also
-    /// notifies on replacement, which leaves the new value at the same key.
-    fn on_removal(&self, &(member, file_number, block_offset): &CacheKey, cause: RemovalCause) {
-        if cause == RemovalCause::Replaced {
-            return;
-        }
+    /// Prune the offset when its cache entry leaves the store.
+    fn remove(&self, &(member, file_number, block_offset): &CacheKey) {
         let mut map = self.shards[Self::shard_for(member, file_number)].lock();
         if let Some(set) = map.get_mut(&(member, file_number)) {
             set.remove(&block_offset);
@@ -244,9 +418,14 @@ impl FileOffsetsIndex {
         if let Some(hook) = BEFORE_TAKE_FILE.with(|cell| cell.borrow_mut().take()) {
             hook();
         }
-        self.shards[Self::shard_for(member, file_number)]
+        let taken = self.shards[Self::shard_for(member, file_number)]
             .lock()
-            .remove(&(member, file_number))
+            .remove(&(member, file_number));
+        #[cfg(test)]
+        if let Some(hook) = AFTER_TAKE_FILE.with(|cell| cell.borrow_mut().take()) {
+            hook();
+        }
+        taken
     }
 
     /// Remove and return every tracked (file, offsets) of one member —
@@ -271,11 +450,13 @@ impl FileOffsetsIndex {
     }
 }
 
-/// Capacity and approximate evictable charge of a whole [`BlockCachePool`].
+/// Capacity and evictable charge of a whole [`BlockCachePool`].
 ///
 /// Each store charges the capacity of an admitted block's byte buffer, with a
-/// minimum charge of one byte. Cache maintenance updates the charged totals
-/// asynchronously. Member-local L0 pins are accounted for by
+/// minimum charge of one byte. Insertion, eviction, and invalidation update
+/// each shard's byte charge synchronously under its write lock; sampling
+/// [`BlockCachePool::usage`] under concurrent traffic observes shards at
+/// slightly different instants. Member-local L0 pins are accounted for by
 /// [`DB::memory_usage`](crate::DB::memory_usage).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -301,14 +482,16 @@ pub struct BlockCachePoolUsage {
 /// Supply the same `Arc<BlockCachePool>` to multiple DBs through
 /// [`DbOptions::block_cache`](crate::DbOptions::block_cache) to share these stores.
 pub struct BlockCachePool {
-    inner: moka::sync::SegmentedCache<CacheKey, CacheValue, FastBuildHasher>,
+    inner: Box<[PaddedShard]>,
     /// Unsegmented fallback for valid blocks whose weight exceeds a single
     /// segment's share and fit within `capacity_bytes`.
-    overflow: moka::sync::Cache<CacheKey, CacheValue, FastBuildHasher>,
-    has_overflow: AtomicBool,
+    overflow: PaddedShard,
+    overflow_entries: AtomicUsize,
     capacity_bytes: u64,
     segment_capacity: u64,
     /// Track which offsets belong to each (member, file) for bulk invalidation.
+    /// Lock order: `PaddedShard` -> `FileOffsetsIndex` (invalidation/detach take
+    /// offsets from `FileOffsetsIndex` and release its lock before touching shards).
     index: Arc<FileOffsetsIndex>,
     /// Member-id allocator for [`attach`](Self::attach).
     next_member: AtomicU64,
@@ -323,40 +506,94 @@ impl BlockCachePool {
     pub fn new(capacity_bytes: u64) -> Self {
         let index = Arc::new(FileOffsetsIndex::new());
         let segments = lru_segments(capacity_bytes);
+        debug_assert!(segments.is_power_of_two());
         let segment_capacity = capacity_bytes / segments as u64;
-        let listener_index = index.clone();
-        let inner = moka::sync::SegmentedCache::builder(segments)
-            .max_capacity(capacity_bytes)
-            .weigher(|_key: &CacheKey, value: &CacheValue| -> u32 {
-                value.0.raw_arc().capacity().max(1) as u32
-            })
-            .eviction_listener(
-                move |key: Arc<CacheKey>, _value: CacheValue, cause: RemovalCause| {
-                    listener_index.on_removal(&key, cause);
-                },
-            )
-            .build_with_hasher(FastBuildHasher);
-        let overflow_index = index.clone();
-        let overflow = moka::sync::Cache::builder()
-            .max_capacity(capacity_bytes)
-            .weigher(|_key: &CacheKey, value: &CacheValue| -> u32 {
-                value.0.raw_arc().capacity().max(1) as u32
-            })
-            .eviction_listener(
-                move |key: Arc<CacheKey>, _value: CacheValue, cause: RemovalCause| {
-                    overflow_index.on_removal(&key, cause);
-                },
-            )
-            .build_with_hasher(FastBuildHasher);
+        let remainder = capacity_bytes % segments as u64;
+        let inner: Box<[PaddedShard]> = (0..segments)
+            .map(|i| PaddedShard::new(segment_capacity + u64::from((i as u64) < remainder)))
+            .collect();
+        let overflow = PaddedShard::new(capacity_bytes);
         Self {
             inner,
             overflow,
-            has_overflow: AtomicBool::new(false),
+            overflow_entries: AtomicUsize::new(0),
             capacity_bytes,
             segment_capacity,
             index,
             next_member: AtomicU64::new(0),
             disabled: capacity_bytes == 0,
+        }
+    }
+
+    #[inline]
+    fn segment_for_hash(&self, hash: u64) -> &PaddedShard {
+        let idx = ((hash >> 32) as usize) & (self.inner.len() - 1);
+        &self.inner[idx]
+    }
+
+    fn insert_into_overflow(
+        &self,
+        overflow: &mut ClockShard,
+        seg_padded: &PaddedShard,
+        key: CacheKey,
+        value: CacheValue,
+        charge: u64,
+        seg_removed: bool,
+    ) {
+        let ov_replaced = overflow.remove_key(&key);
+        if ov_replaced {
+            seg_padded.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+            self.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+        }
+        let replaced = seg_removed || ov_replaced;
+        if charge > overflow.limit {
+            if replaced {
+                self.index.remove(&key);
+            }
+            return;
+        }
+        while overflow.bytes.saturating_add(charge) > overflow.limit {
+            let Some(evicted_key) = overflow.evict_one(&self.index) else {
+                if replaced {
+                    self.index.remove(&key);
+                }
+                return;
+            };
+            let victim_seg = self.segment_for_hash(hash_cache_key(&evicted_key));
+            victim_seg.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+            self.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+        }
+        if !replaced {
+            self.index.add(key.0, key.1, key.2);
+        }
+        let idx = overflow.slots.len();
+        overflow.index.insert(key, idx);
+        overflow.slots.push(ClockSlot {
+            key,
+            value,
+            charge,
+            referenced: AtomicBool::new(true),
+        });
+        overflow.bytes += charge;
+        seg_padded.overflow_entries.fetch_add(1, Ordering::AcqRel);
+        self.overflow_entries.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn invalidate_key(&self, key: &CacheKey) {
+        let hash = hash_cache_key(key);
+        let seg_padded = self.segment_for_hash(hash);
+        let mut seg = seg_padded.shard.write();
+        let mut removed = seg.remove_key(key);
+        if seg_padded.overflow_entries.load(Ordering::Acquire) != 0 {
+            let mut overflow = self.overflow.shard.write();
+            if overflow.remove_key(key) {
+                seg_padded.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+                self.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+                removed = true;
+            }
+        }
+        if removed {
+            self.index.remove(key);
         }
     }
 
@@ -368,7 +605,7 @@ impl BlockCachePool {
             pool: self.clone(),
             member: self.next_member.fetch_add(1, Ordering::Relaxed),
             detached: AtomicBool::new(false),
-            has_pins: AtomicBool::new(false),
+            pinned_mask: AtomicU64::new(0),
             pinned: ArcSwap::from_pointee(PinnedBlocks::default()),
             pin_updates: Mutex::new(()),
         }
@@ -376,34 +613,40 @@ impl BlockCachePool {
 
     /// Approximate entry count across both stores and all members, excluding pins.
     pub fn entry_count(&self) -> u64 {
-        let extra = if self.has_overflow.load(Ordering::Acquire) {
-            self.overflow.entry_count()
+        let main: u64 = self
+            .inner
+            .iter()
+            .map(|seg| seg.shard.read().slots.len() as u64)
+            .sum();
+        let extra = if self.overflow_entries.load(Ordering::Acquire) != 0 {
+            self.overflow.shard.read().slots.len() as u64
         } else {
             0
         };
-        self.inner.entry_count() + extra
+        main + extra
     }
 
     /// Sample both evictable stores across every member. Count each pool once
     /// when accounting for a group of DB handles sharing it.
     pub fn usage(&self) -> BlockCachePoolUsage {
+        let segmented_weighted_bytes: u64 =
+            self.inner.iter().map(|seg| seg.shard.read().bytes).sum();
+        let overflow_weighted_bytes = if self.overflow_entries.load(Ordering::Acquire) != 0 {
+            self.overflow.shard.read().bytes
+        } else {
+            0
+        };
         BlockCachePoolUsage {
             segmented_capacity_bytes: self.capacity_bytes,
             overflow_capacity_bytes: self.capacity_bytes,
-            segmented_weighted_bytes: self.inner.weighted_size(),
-            overflow_weighted_bytes: self.overflow.weighted_size(),
+            segmented_weighted_bytes,
+            overflow_weighted_bytes,
         }
     }
 
-    /// Test-only: drain moka's pending maintenance so [`entry_count`](Self::entry_count)
-    /// reflects inserts made earlier in the same thread.
+    /// Test-only hook retained for compatibility; Clock eviction is synchronous.
     #[cfg(any(test, feature = "test-utils"))]
-    pub fn run_pending_tasks(&self) {
-        self.inner.run_pending_tasks();
-        if self.has_overflow.load(Ordering::Acquire) {
-            self.overflow.run_pending_tasks();
-        }
-    }
+    pub fn run_pending_tasks(&self) {}
 }
 
 /// One DB's view of a [`BlockCachePool`]. Cache keys include the member ID.
@@ -415,15 +658,15 @@ pub struct BlockCache {
     /// Set once by [`detach`](Self::detach); afterwards the view is a
     /// cache-bypass (misses on read, caches nothing on write). This is
     /// a cutoff, not a barrier: an in-flight *unpinned* insert racing
-    /// the detach sweep may leave a transient orphan entry, which LRU
+    /// the detach sweep may leave a transient orphan entry, which Clock
     /// reclaims like any cold block (its member id is retired, so it
     /// can never be read again). Pinned inserts cannot race the sweep:
     /// both sides serialize on the `pin_updates` mutex.
     detached: AtomicBool,
-    /// True while `pinned` contains at least one entry, letting empty-pin
-    /// members skip the `ArcSwap` guard and `HashMap` probe on every lookup.
-    has_pins: AtomicBool,
-    /// Pinned entries — never evicted by LRU. **Member-local** (keyed
+    /// 64-bit signature of pinned `(file_number, block_offset)` keys (`0` when
+    /// empty), skipping `ArcSwap` + `HashMap` probes on unpinned block lookups.
+    pinned_mask: AtomicU64,
+    /// Pinned entries — never evicted by Clock. **Member-local** (keyed
     /// `(file_number, block_offset)`): pins are never shared, never
     /// weighed against the pool's capacity, and keeping them here means
     /// one member's pins add zero lock traffic to other members' `get`
@@ -448,87 +691,109 @@ impl BlockCache {
         Arc::new(BlockCachePool::new(capacity_bytes)).attach()
     }
 
+    /// Borrow a cached block without touching `Arc<CachedBlock>`'s reference
+    /// count on shared pool hits. `visit` must not insert into or invalidate
+    /// `BlockCache` on the same thread.
+    #[inline]
+    pub(crate) fn with_cached_arc<R>(
+        &self,
+        file_number: u64,
+        block_offset: u64,
+        visit: impl FnOnce(&Arc<CachedBlock>) -> R,
+    ) -> Option<R> {
+        #[cfg(test)]
+        CACHE_PROBES.set(CACHE_PROBES.get() + 1);
+        if !self.is_enabled() {
+            return None;
+        }
+        let mask = self.pinned_mask.load(Ordering::Acquire);
+        if mask != 0
+            && (mask & pin_bit(file_number, block_offset)) != 0
+            && let Some(v) = self.pinned.load().entries.get(&(file_number, block_offset))
+        {
+            return Some(visit(&v.0));
+        }
+        let key = (self.member, file_number, block_offset);
+        let hash = hash_cache_key(&key);
+        let seg_padded = self.pool.segment_for_hash(hash);
+        {
+            let shard = seg_padded.shard.read();
+            if let Some(arc) = shard.get_arc(&key) {
+                return Some(visit(arc));
+            }
+        }
+        if seg_padded.overflow_entries.load(Ordering::Acquire) != 0 {
+            let overflow = self.pool.overflow.shard.read();
+            if let Some(arc) = overflow.get_arc(&key) {
+                return Some(visit(arc));
+            }
+        }
+        None
+    }
+
     #[inline]
     pub(crate) fn get_cached_entry(
         &self,
         file_number: u64,
         block_offset: u64,
     ) -> Option<Arc<CachedBlock>> {
-        if !self.is_enabled() {
-            return None;
-        }
-        // The snapshot load never acquires the pin-update mutex, and is
-        // skipped completely when this member holds no pins.
-        if self.has_pins.load(Ordering::Acquire)
-            && let Some(v) = self.pinned.load().entries.get(&(file_number, block_offset))
-        {
-            return Some(v.0.clone());
-        }
-        let key = (self.member, file_number, block_offset);
-        if let Some(v) = self.pool.inner.get(&key) {
-            return Some(v.0);
-        }
-        if self.pool.has_overflow.load(Ordering::Acquire) {
-            return self.pool.overflow.get(&key).map(|v| v.0);
-        }
-        None
+        self.with_cached_arc(file_number, block_offset, Arc::clone)
     }
 
     /// Look up a cached block. Pinned entries are checked first.
     pub fn get(&self, file_number: u64, block_offset: u64) -> Option<Arc<Vec<u8>>> {
-        self.get_cached_entry(file_number, block_offset)
-            .map(|entry| entry.raw_arc().clone())
+        self.with_cached_arc(file_number, block_offset, |entry| entry.raw_arc().clone())
     }
 
     fn insert_entry(&self, file_number: u64, block_offset: u64, value: CacheValue) {
         if !self.is_enabled() {
             return;
         }
+        #[cfg(test)]
+        let _ = MAINTAIN_AFTER_INSERT.replace(false);
         let key = (self.member, file_number, block_offset);
-        // Moka weights are u32. A larger allocation cannot be charged in
+        // Block weights fit in u32. A larger allocation cannot be charged in
         // full, and a replacement must retire any older cached value.
+        // Lock hierarchy: `segment[i]` -> `overflow` -> `FileOffsetsIndex`.
         let Ok(weight) = u32::try_from(value.0.raw_arc().capacity().max(1)) else {
-            self.pool.inner.invalidate(&key);
-            if self.pool.has_overflow.load(Ordering::Acquire) {
-                self.pool.overflow.invalidate(&key);
-            }
+            self.pool.invalidate_key(&key);
             return;
         };
         let weight_u64 = weight as u64;
-        if weight_u64 > self.pool.segment_capacity && weight_u64 <= self.pool.capacity_bytes {
-            self.pool.has_overflow.store(true, Ordering::Release);
-            self.pool.inner.invalidate(&key);
-            self.pool.index.add(self.member, file_number, block_offset);
-            self.pool.overflow.insert(key, value);
-            #[cfg(test)]
-            if MAINTAIN_AFTER_INSERT.replace(false) {
-                self.pool.overflow.run_pending_tasks();
-            }
+        if weight_u64 > self.pool.capacity_bytes {
+            self.pool.invalidate_key(&key);
             return;
         }
-        if self.pool.has_overflow.load(Ordering::Acquire) {
-            self.pool.overflow.invalidate(&key);
+        let hash = hash_cache_key(&key);
+        let seg_padded = self.pool.segment_for_hash(hash);
+        if weight_u64 > self.pool.segment_capacity {
+            let mut seg = seg_padded.shard.write();
+            let mut overflow = self.pool.overflow.shard.write();
+            let seg_removed = seg.remove_key(&key);
+            self.pool.insert_into_overflow(
+                &mut overflow,
+                seg_padded,
+                key,
+                value,
+                weight_u64,
+                seg_removed,
+            );
+            return;
         }
-        self.pool.index.add(self.member, file_number, block_offset);
-        self.pool.inner.insert(key, value);
-        #[cfg(test)]
-        if MAINTAIN_AFTER_INSERT.replace(false) {
-            self.pool.inner.run_pending_tasks();
+        let mut shard = seg_padded.shard.write();
+        let mut ov_removed = false;
+        if seg_padded.overflow_entries.load(Ordering::Acquire) != 0 {
+            let mut overflow = self.pool.overflow.shard.write();
+            if overflow.remove_key(&key) {
+                seg_padded.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+                self.pool.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+                ov_removed = true;
+            }
         }
+        shard.insert(key, value, weight_u64, &self.pool.index, ov_removed);
     }
 
     /// Insert a block into the cache.
-    ///
-    /// Register the offset before moka can evict it, so eviction cannot
-    /// leave bookkeeping behind after the cached block is gone.
-    ///
-    /// Registration and insertion are not atomic: `invalidate_file()` can
-    /// clear the index and invalidate the key before insertion completes.
-    /// A concurrent eviction can also race a fresh insertion at the same
-    /// offset. The remaining cache bytes are bounded by LRU capacity
-    /// and cannot alias another file because SST file numbers are never
-    /// reused. As with detach, invalidation is a cutoff rather than a
-    /// barrier against concurrent insertion.
     pub fn insert(&self, file_number: u64, block_offset: u64, data: Vec<u8>) -> Arc<Vec<u8>> {
         let arc = Arc::new(data);
         self.insert_entry(file_number, block_offset, CacheValue::raw(arc.clone()));
@@ -567,11 +832,12 @@ impl BlockCache {
             pinned.bytes -= old.0.raw_arc().len() as u64;
         }
         pinned.bytes += len;
+        let mask = compute_pin_mask(&pinned.entries);
         self.pinned.store(Arc::new(pinned));
-        self.has_pins.store(true, Ordering::Release);
+        self.pinned_mask.store(mask, Ordering::Release);
     }
 
-    /// Insert a pinned block — never evicted by LRU.
+    /// Insert a pinned block — never evicted by Clock.
     /// Used to pin the first data block (smallest key) of an L0 file, so the
     /// merging iterator's initial `peek()` is always a cache hit. Index leaves use ordinary cache admission.
     /// Filter lines and partition directories are retained by the table reader.
@@ -622,36 +888,23 @@ impl BlockCache {
             }
         });
         pinned.bytes -= removed_bytes;
-        let has_any = !pinned.entries.is_empty();
+        let mask = compute_pin_mask(&pinned.entries);
         self.pinned.store(Arc::new(pinned));
-        self.has_pins.store(has_any, Ordering::Release);
+        self.pinned_mask.store(mask, Ordering::Release);
     }
 
     /// Invalidate all cached blocks this member holds for a specific file.
     /// Called after compaction removes an SST file. Other members'
     /// same-numbered files (unrelated DBs) are untouched.
-    ///
-    /// Reads-and-clears the reverse index (`take_file`) and invalidates
-    /// only the offsets that snapshot contains — see `insert()`'s doc for
-    /// races where concurrent insertion can outlive this invalidation.
-    /// Accepted as a bounded, benign tradeoff rather than fixed.
     pub fn invalidate_file(&self, file_number: u64) {
         if self.detached.load(Ordering::Relaxed) {
             return;
         }
         self.unpin_file(file_number);
         if let Some(offsets) = self.pool.index.take_file(self.member, file_number) {
-            let has_overflow = self.pool.has_overflow.load(Ordering::Acquire);
             for offset in offsets {
                 let key = (self.member, file_number, offset);
-                self.pool.inner.invalidate(&key);
-                if has_overflow {
-                    self.pool.overflow.invalidate(&key);
-                }
-            }
-            self.pool.inner.run_pending_tasks();
-            if has_overflow {
-                self.pool.overflow.run_pending_tasks();
+                self.pool.invalidate_key(&key);
             }
         }
     }
@@ -661,7 +914,7 @@ impl BlockCache {
     /// Idempotent; called eagerly from `DB::close`, `DB::drop`, and failed
     /// `DB::open` paths, and automatically when `BlockCache` is dropped. For
     /// a private cache this is a fast cleanup; for a shared pool it releases
-    /// the member's capacity promptly instead of waiting for LRU pressure.
+    /// the member's capacity promptly instead of waiting for eviction pressure.
     pub fn detach(&self) {
         if self.detached.swap(true, Ordering::SeqCst) {
             return;
@@ -671,28 +924,13 @@ impl BlockCache {
         {
             let _update = self.pin_updates.lock();
             self.pinned.store(Arc::new(PinnedBlocks::default()));
-            self.has_pins.store(false, Ordering::Release);
+            self.pinned_mask.store(0, Ordering::Release);
         }
-        // Unpinned sweep: batch every invalidation, then run the pool's
-        // maintenance ONCE (per-file `run_pending_tasks` would drain the
-        // whole pool's queue repeatedly).
         let files = self.pool.index.take_member(self.member);
-        let has_overflow = self.pool.has_overflow.load(Ordering::Acquire);
-        let mut any = false;
         for (file_number, offsets) in files {
             for offset in offsets {
                 let key = (self.member, file_number, offset);
-                self.pool.inner.invalidate(&key);
-                if has_overflow {
-                    self.pool.overflow.invalidate(&key);
-                }
-                any = true;
-            }
-        }
-        if any {
-            self.pool.inner.run_pending_tasks();
-            if has_overflow {
-                self.pool.overflow.run_pending_tasks();
+                self.pool.invalidate_key(&key);
             }
         }
     }
@@ -724,13 +962,29 @@ mod tests {
     use std::thread;
 
     #[test]
+    fn scalar_sst_read_probes_each_cache_key_once() {
+        use crate::{DB, DbOptions, ReadOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        db.ingest_sorted([(b"k", b"value")]).unwrap();
+        for admit in [false, false, true, true] {
+            let opts = ReadOptions::default().with_fill_cache(admit);
+            CACHE_PROBES.set(0);
+            let value = db.get_pinned_with_options(&opts, b"k").unwrap().unwrap();
+            assert_eq!(value.as_ref(), b"value");
+            assert_eq!(CACHE_PROBES.get(), 2, "one index and one data lookup");
+        }
+    }
+
+    #[test]
     fn empty_blocks_and_spare_capacity_count_toward_the_limit() {
         let cache = BlockCache::new(1);
         for offset in 0..16 {
             cache.insert(1, offset, Vec::new());
         }
         cache.insert(2, 0, Vec::with_capacity(4096));
-        cache.pool.inner.run_pending_tasks();
+        cache.pool.run_pending_tasks();
         assert!(cache.entry_count() <= 1);
         assert!(cache.get(2, 0).is_none());
         let tracked: usize = cache
@@ -752,7 +1006,7 @@ mod tests {
             MAINTAIN_AFTER_INSERT.set(true);
             cache.insert(1, offset, vec![7; 2]);
         }
-        cache.pool.inner.run_pending_tasks();
+        cache.pool.run_pending_tasks();
         assert_eq!(cache.entry_count(), 0);
         for shard in &cache.pool.index.shards {
             assert!(shard.lock().is_empty());
@@ -784,7 +1038,7 @@ mod tests {
     fn test_cache_capacity_of_one_block_admits_that_block() {
         let cache = BlockCache::new(4096);
         cache.insert(1, 0, vec![0xAB; 4096]);
-        cache.pool.inner.run_pending_tasks();
+        cache.pool.run_pending_tasks();
 
         assert_eq!(*cache.get(1, 0).unwrap(), vec![0xAB; 4096]);
     }
@@ -1086,5 +1340,114 @@ mod tests {
         );
         assert_eq!(pool.entry_count(), 0);
         assert_eq!(pool.usage().overflow_weighted_bytes, 0);
+    }
+
+    #[test]
+    fn clock_eviction_retains_referenced_blocks_and_borrows_in_place() {
+        // Single-segment pool (300 bytes) holding at most three 100-byte blocks.
+        let cache = BlockCache::new(300);
+        for offset in 0..3u64 {
+            cache.insert(1, offset, vec![offset as u8; 100]);
+        }
+        assert_eq!(cache.entry_count(), 3);
+
+        // Clear all reference bits via one sweep, then touch offset 0 via `with_cached_arc`.
+        {
+            let shard = cache.pool.inner[0].shard.read();
+            for slot in &shard.slots {
+                slot.referenced.store(false, Ordering::Relaxed);
+            }
+        }
+        let strong_during_borrow = cache
+            .with_cached_arc(1, 0, Arc::strong_count)
+            .expect("offset 0 cached");
+        assert_eq!(
+            strong_during_borrow, 1,
+            "with_cached_arc must borrow without cloning Arc<CachedBlock>"
+        );
+
+        // Admitting offset 3 must evict an unreferenced block (offset 1) and keep offset 0.
+        cache.insert(1, 3, vec![3; 100]);
+        assert_eq!(cache.entry_count(), 3);
+        assert!(cache.get(1, 0).is_some());
+        assert!(cache.get(1, 3).is_some());
+        assert!(cache.get(1, 1).is_none());
+    }
+
+    #[test]
+    fn cross_tier_and_oversized_replacements_keep_file_index_consistent() {
+        let pool = Arc::new(BlockCachePool::new(64 * 1024 * 1024));
+        let cache = Arc::new(pool.attach());
+
+        // Transition same key main -> overflow -> main -> over-capacity -> main,
+        // including concurrent threads racing across tiers.
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let c = Arc::clone(&cache);
+                thread::spawn(move || {
+                    for step in 0..32u32 {
+                        let size = match (t + step) % 3 {
+                            0 => 1024,
+                            1 => 2 * 1024 * 1024,
+                            _ => 70 * 1024 * 1024,
+                        };
+                        c.insert(1, 0, vec![step as u8; size]);
+                    }
+                })
+            })
+            .collect();
+        for handle in threads {
+            handle.join().unwrap();
+        }
+
+        // Ensure a valid entry is resident, then verify `invalidate_file` and `detach`
+        // sweep both tiers cleanly with zero stranded entries.
+        cache.insert(1, 0, vec![0x5A; 2 * 1024 * 1024]);
+        cache.insert(1, 0, vec![0xA5; 512]);
+        assert_eq!(pool.entry_count(), 1);
+        cache.invalidate_file(1);
+        assert!(cache.get(1, 0).is_none());
+        assert_eq!(pool.entry_count(), 0);
+
+        cache.insert(2, 0, vec![0xCC; 2 * 1024 * 1024]);
+        assert_eq!(pool.entry_count(), 1);
+        cache.detach();
+        assert_eq!(pool.entry_count(), 0);
+        assert_eq!(pool.usage().segmented_weighted_bytes, 0);
+        assert_eq!(pool.usage().overflow_weighted_bytes, 0);
+        assert_eq!(pool.overflow_entries.load(Ordering::Acquire), 0);
+        assert!(
+            pool.inner
+                .iter()
+                .all(|seg| seg.overflow_entries.load(Ordering::Acquire) == 0)
+        );
+    }
+
+    #[test]
+    fn overflow_replacement_after_take_file_prunes_reverse_index_and_overflow_count() {
+        let pool = Arc::new(BlockCachePool::new(64 * 1024 * 1024));
+        let cache = Arc::new(pool.attach());
+        cache.insert(7, 0, vec![0x11; 512]);
+
+        let cache_for_hook = Arc::clone(&cache);
+        AFTER_TAKE_FILE.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                // Re-adds `(member, 7, 0)` into `FileOffsetsIndex` via overflow
+                // after `take_file` already drained the previous offset set.
+                cache_for_hook.insert(7, 0, vec![0x22; 2 * 1024 * 1024]);
+            }));
+        });
+
+        cache.invalidate_file(7);
+        assert!(cache.get(7, 0).is_none());
+        assert_eq!(pool.entry_count(), 0);
+        assert_eq!(pool.usage().overflow_weighted_bytes, 0);
+        assert_eq!(pool.overflow_entries.load(Ordering::Acquire), 0);
+        for shard in &pool.index.shards {
+            assert!(
+                shard.lock().is_empty(),
+                "reverse index leaked retired offset after take_file race"
+            );
+        }
     }
 }

@@ -6,6 +6,7 @@
 
 | Crate version | Changes |
 |---|---|
+| 6.0.6 | A shared Clock block cache speeds up concurrent point reads. Scans can keep index blocks cached while skipping data-block admission. New APIs borrow values, reuse grouped-read output slots, and return a snapshot at a batch’s committed sequence. WAL replay tracks record offsets without seeking after each record. [Usage guide](docs/usage.md) |
 | 6.0.5 | The crate archive ships the library, runnable examples, README, and license alongside Cargo metadata. Benchmark archives and integration-test fixtures stay in the repository. |
 | 6.0.4 | New SSTs record their maximum sequence to speed reopen. File bounds use the range fragments actually emitted. Fatal worker and write-stall compactions publish the error before releasing claimed inputs. [Reopen checks](docs/architecture/recovery.md#validate-the-manifest-and-live-ssts) · [Compaction installation](docs/architecture/compaction.md#install-and-retire-files) |
 | 6.0.3 | Reopen checks the MANIFEST against interior SST sequences and rejects an incorrect smallest file key. A point-block checksum failure can surface when the block is read. [SST validation](docs/architecture/recovery.md#validate-the-manifest-and-live-ssts) |

@@ -1,12 +1,14 @@
 //! SST table builder: constructs a complete SST file from sorted key-value pairs.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     fs::File,
     io::{BufWriter, Write},
     path::Path,
     sync::Arc,
 };
+
+use smallvec::SmallVec;
 
 use crate::error::{Error, Result, ResultExt};
 use crate::sst::{
@@ -281,8 +283,10 @@ pub struct TableBuilder {
     smallest_key: Option<Vec<u8>>,
     max_sequence: SequenceNumber,
 
-    // Prefix bloom: collected unique prefixes
-    prefix_set: HashSet<Vec<u8>>,
+    // Sorted input makes equal fixed-length prefixes contiguous: hash each
+    // distinct prefix once in place without a HashSet or post-pass sort.
+    prefix_hashes: Vec<u64>,
+    last_prefix: Option<SmallVec<[u8; 32]>>,
 
     // Whether any RangeDeletion entry was added
     has_range_deletions: bool,
@@ -331,7 +335,8 @@ impl TableBuilder {
             last_key: Vec::new(),
             smallest_key: None,
             max_sequence: 0,
-            prefix_set: HashSet::new(),
+            prefix_hashes: Vec::new(),
+            last_prefix: None,
             has_range_deletions: false,
 
             range_del_entries: Vec::new(),
@@ -378,10 +383,10 @@ impl TableBuilder {
 
     fn projected_prefix_filter_size(&self) -> usize {
         let prefix_bits = self.prefix_bloom_bits();
-        if self.options.prefix_len == 0 || prefix_bits == 0 || self.prefix_set.is_empty() {
+        if self.options.prefix_len == 0 || prefix_bits == 0 || self.prefix_hashes.is_empty() {
             return 0;
         }
-        BloomFilter::projected_size(self.prefix_set.len(), prefix_bits)
+        BloomFilter::projected_size(self.prefix_hashes.len(), prefix_bits)
     }
 
     fn next_filter_exceeds_hard_limit(&self) -> bool {
@@ -397,8 +402,8 @@ impl TableBuilder {
         let prefix_bits = self.prefix_bloom_bits();
         self.options.prefix_len > 0
             && prefix_bits > 0
-            && !self.prefix_set.is_empty()
-            && BloomFilter::projected_size(self.prefix_set.len().saturating_add(1), prefix_bits)
+            && !self.prefix_hashes.is_empty()
+            && BloomFilter::projected_size(self.prefix_hashes.len().saturating_add(1), prefix_bits)
                 > META_BLOCK_HARD_LIMIT
     }
 
@@ -503,13 +508,16 @@ impl TableBuilder {
             && user_key_for_bloom.len() >= self.options.prefix_len
         {
             let prefix = &user_key_for_bloom[..self.options.prefix_len];
-            if !self.prefix_set.contains(prefix) {
+            if self.last_prefix.as_deref() != Some(prefix) {
                 BloomFilter::checked_size(
                     "prefix bloom filter",
-                    self.prefix_set.len().saturating_add(1),
+                    self.prefix_hashes.len().saturating_add(1),
                     prefix_bits,
                 )?;
-                self.prefix_set.insert(prefix.to_vec());
+                self.prefix_hashes.push(bloom_hash(prefix));
+                let saved = self.last_prefix.get_or_insert_with(SmallVec::new);
+                saved.clear();
+                saved.extend_from_slice(prefix);
             }
         }
 
@@ -746,16 +754,13 @@ impl TableBuilder {
 
     fn write_prefix_filter_block(&mut self) -> Result<BlockHandle> {
         let prefix_bits = self.prefix_bloom_bits();
-        if self.options.prefix_len == 0 || prefix_bits == 0 || self.prefix_set.is_empty() {
+        if self.options.prefix_len == 0 || prefix_bits == 0 || self.prefix_hashes.is_empty() {
             return Ok(BlockHandle::default());
         }
 
-        BloomFilter::checked_size("prefix bloom filter", self.prefix_set.len(), prefix_bits)?;
-        let mut prefixes: Vec<&[u8]> = self.prefix_set.iter().map(|p| p.as_slice()).collect();
-        prefixes.sort();
-
+        BloomFilter::checked_size("prefix bloom filter", self.prefix_hashes.len(), prefix_bits)?;
         let bf = BloomFilter::new(prefix_bits);
-        let filter_data = bf.create_filter(&prefixes).ctx()?;
+        let filter_data = bf.create_filter_from_hashes(&self.prefix_hashes).ctx()?;
 
         self.write_raw_block(&filter_data).ctx()
     }
@@ -1637,7 +1642,7 @@ mod tests {
             },
         )
         .unwrap();
-        builder.prefix_set.insert(b"k".to_vec());
+        builder.prefix_hashes.push(bloom_hash(b"k"));
 
         let err = builder.write_prefix_filter_block().unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidArgument);
@@ -1660,8 +1665,8 @@ mod tests {
         builder.add_point(b"aakey", b"v1").unwrap();
         builder.add_point(b"bbkey", b"v2").unwrap();
         assert!(
-            builder.prefix_set.is_empty(),
-            "prefix_set must stay empty when bloom is disabled"
+            builder.prefix_hashes.is_empty(),
+            "prefix_hashes must stay empty when bloom is disabled"
         );
         builder.finish().unwrap();
     }

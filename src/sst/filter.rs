@@ -80,6 +80,7 @@ impl BloomFilter {
         Self { bits_per_key }
     }
 
+    #[cfg(test)]
     pub fn create_filter(&self, keys: &[&[u8]]) -> Result<Vec<u8>> {
         self.create_filter_from_hashes(&keys.iter().map(|k| bloom_hash(k)).collect::<Vec<_>>())
     }

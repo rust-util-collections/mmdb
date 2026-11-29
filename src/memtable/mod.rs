@@ -252,6 +252,8 @@ pub struct MemTable {
     approximate_size: AtomicUsize,
     /// Net structural heap bytes owned by the active or frozen range-tombstone index.
     tombstone_index_bytes: AtomicUsize,
+    /// Whether this memtable contains any non-RangeDeletion point entries (`Value` or `Deletion`).
+    has_point_entries: AtomicBool,
     /// Whether this memtable contains any RangeDeletion entries.
     /// Used to skip range tombstone checks when false.
     has_range_deletions: AtomicBool,
@@ -319,6 +321,7 @@ impl MemTable {
             max_metadata_bucket: AtomicUsize::new(0),
             approximate_size: AtomicUsize::new(0),
             tombstone_index_bytes: AtomicUsize::new(0),
+            has_point_entries: AtomicBool::new(false),
             has_range_deletions: AtomicBool::new(false),
             range_tombstones: RwLock::new(Vec::new()),
             active_tombstones: ArcSwapOption::const_empty(),
@@ -368,6 +371,8 @@ impl MemTable {
                 + key.len()
                 + value.len();
             self.has_range_deletions.store(true, Ordering::Release);
+        } else if !self.has_point_entries.load(Ordering::Relaxed) {
+            self.has_point_entries.store(true, Ordering::Release);
         }
         let value = if value_type == ValueType::Deletion {
             &[]
@@ -446,6 +451,8 @@ impl MemTable {
                     self.has_range_deletions.store(true, Ordering::Release);
                 }
                 arena_guard = Some(self.inner.lock_arena());
+            } else if !self.has_point_entries.load(Ordering::Relaxed) {
+                self.has_point_entries.store(true, Ordering::Release);
             }
 
             let value = if value_type == ValueType::Deletion {
@@ -516,6 +523,21 @@ impl MemTable {
 
     pub(crate) fn same_key_metadata(&self, key: &[u8]) -> usize {
         self.inner.same_key_metadata(key)
+    }
+
+    pub(crate) fn borrow_point_value<'a>(
+        &'a self,
+        key: &[u8],
+        sequence: SequenceNumber,
+        covering_tombstone_seq: SequenceNumber,
+    ) -> Option<(Option<&'a [u8]>, SequenceNumber)> {
+        let (value, seq) = self.inner.get_ref_with_seq(key, sequence)?;
+        let visible = if covering_tombstone_seq > seq {
+            None
+        } else {
+            value
+        };
+        Some((visible, seq))
     }
 
     pub(crate) fn point_value<V: crate::pinned::PointValue>(
@@ -656,6 +678,34 @@ impl MemTable {
     /// Return true if empty.
     pub fn is_empty(&self) -> bool {
         self.approximate_size.load(Ordering::Relaxed) == 0
+    }
+
+    /// Return `true` if this memtable contains any point `Value` or `Deletion` entry.
+    #[inline]
+    pub(crate) fn has_points(&self) -> bool {
+        self.has_point_entries.load(Ordering::Acquire)
+    }
+
+    /// Return `true` if any point entry in this memtable falls within the
+    /// half-open user-key interval `[lower, upper)`.
+    pub(crate) fn has_points_in_half_open_range(
+        &self,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> bool {
+        if !self.has_points() {
+            return false;
+        }
+        let tag = (!crate::types::pack_sequence_and_type(
+            crate::types::MAX_SEQUENCE_NUMBER,
+            ValueType::RangeDeletion,
+        ))
+        .to_be_bytes();
+        let min_key = lower.unwrap_or(&[]);
+        if let Some((encoded, _)) = self.inner.lower_bound(min_key, &tag) {
+            return upper.is_none_or(|hi| crate::types::user_key(encoded) < hi);
+        }
+        false
     }
 
     /// Return `true` if any point entry or range tombstone in this memtable

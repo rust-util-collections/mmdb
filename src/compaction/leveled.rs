@@ -115,6 +115,20 @@ pub struct PostCompactionCleanup {
     pub installed: bool,
 }
 
+// Stop scanning each level as soon as every input expected there has matched.
+fn all_inputs_match<'a>(
+    files: impl Iterator<Item = &'a FileMetaData>,
+    level: u32,
+    inputs: &HashMap<u64, (u32, &FileMetaData)>,
+    count: usize,
+) -> bool {
+    files
+        .filter(|file| inputs.get(&file.number) == Some(&(level, *file)))
+        .take(count)
+        .count()
+        == count
+}
+
 impl CompactionTask {}
 
 pub struct LeveledCompaction;
@@ -1644,16 +1658,21 @@ impl LeveledCompaction {
         // it at the source level, and deleting it would permanently destroy
         // data the MANIFEST points at. Normal outputs use freshly allocated
         // numbers that can never collide with an input's.
-        let input_numbers: HashSet<u64> = output
-            .input_files
-            .iter()
-            .map(|(_, meta)| meta.number)
-            .collect();
+        let mut input_counts = smallvec::SmallVec::<[(u32, usize); 2]>::new();
+        let mut inputs = HashMap::with_capacity(output.input_files.len());
+        for (level, meta) in &output.input_files {
+            if let Some((_, count)) = input_counts.iter_mut().find(|(l, _)| l == level) {
+                *count += 1;
+            } else {
+                input_counts.push((*level, 1));
+            }
+            inputs.insert(meta.number, (*level, meta));
+        }
         let created_files: Vec<(u32, FileMetaData)> = output
             .edit
             .new_files
             .iter()
-            .filter(|(_, meta)| !input_numbers.contains(&meta.number))
+            .filter(|(_, meta)| !inputs.contains_key(&meta.number))
             .cloned()
             .collect();
 
@@ -1672,13 +1691,10 @@ impl LeveledCompaction {
         }
         let discard = {
             let version = versions.current();
-            let stale = output.input_files.iter().any(|(level, expected)| {
-                let level = *level as usize;
-                level >= version.num_levels
-                    || !version
-                        .level_files(level)
-                        .iter()
-                        .any(|tf| tf.meta == *expected)
+            let stale = input_counts.into_iter().any(|(level, count)| {
+                version.files.get(level as usize).is_none_or(|files| {
+                    !all_inputs_match(files.iter().map(|file| &file.meta), level, &inputs, count)
+                })
             });
             snapshot_raced
                 || stale
@@ -1743,48 +1759,61 @@ impl LeveledCompaction {
         version: &Version,
     ) -> bool {
         let deleted: HashSet<(u32, u64)> = output.edit.deleted_files.iter().copied().collect();
-        for (level, meta) in &output.edit.new_files {
-            let level_idx = *level as usize;
+        for outputs in output.edit.new_files.chunk_by(|a, b| a.0 == b.0) {
+            let level = outputs[0].0;
+            let level_idx = level as usize;
             if level_idx == 0 || level_idx >= version.num_levels {
                 continue;
             }
-
-            let mut extents = Vec::new();
-            if !meta.smallest_key.is_empty() && !meta.largest_key.is_empty() {
-                extents.push(UserKeyRange::File {
-                    smallest: user_key(&meta.smallest_key).to_vec(),
-                    largest: user_key(&meta.largest_key).to_vec(),
-                });
-            }
-            if let Some(tombstones) = output.output_tombstones.get(&meta.number) {
-                extents.extend(
-                    tombstones
-                        .iter()
-                        .map(|(begin, end)| UserKeyRange::Tombstone {
-                            begin: begin.clone(),
-                            end: end.clone(),
-                        }),
-                );
-            }
-            if extents.is_empty() {
+            let current_files = version.level_files(level_idx);
+            // A full-level rewrite can have many outputs and no surviving SST
+            // against which any of their point or tombstone ranges could race.
+            if outputs.len() > 1
+                && current_files
+                    .iter()
+                    .all(|f| deleted.contains(&(level, f.meta.number)))
+            {
                 continue;
             }
 
-            for current in version.level_files(level_idx) {
-                if deleted.contains(&(*level, current.meta.number)) {
+            for (_, meta) in outputs {
+                let mut extents = Vec::new();
+                if !meta.smallest_key.is_empty() && !meta.largest_key.is_empty() {
+                    extents.push(UserKeyRange::File {
+                        smallest: user_key(&meta.smallest_key).to_vec(),
+                        largest: user_key(&meta.largest_key).to_vec(),
+                    });
+                }
+                if let Some(tombstones) = output.output_tombstones.get(&meta.number) {
+                    extents.extend(
+                        tombstones
+                            .iter()
+                            .map(|(begin, end)| UserKeyRange::Tombstone {
+                                begin: begin.clone(),
+                                end: end.clone(),
+                            }),
+                    );
+                }
+                if extents.is_empty() {
                     continue;
                 }
-                if extents
-                    .iter()
-                    .any(|extent| file_overlaps_extent(current, extent))
-                {
-                    tracing::warn!(
-                        "discarding stale compaction output {:06}: overlaps current L{} file {:06}",
-                        meta.number,
-                        level_idx,
-                        current.meta.number
-                    );
-                    return true;
+
+                for current in current_files {
+                    if deleted.contains(&(level, current.meta.number)) {
+                        continue;
+                    }
+                    if extents
+                        .iter()
+                        .any(|extent| file_overlaps_extent(current, extent))
+                    {
+                        tracing::warn!(
+                            "discarding stale compaction output {:06}: overlaps current L{} file {:06}",
+                            meta.number,
+                            level_idx,
+                            current.meta.number
+                        );
+                        return true;
+                    }
                 }
             }
         }
@@ -1910,6 +1939,38 @@ mod tests {
     use super::FileNumbers;
     use crate::db::DB;
     use crate::options::DbOptions;
+
+    #[test]
+    fn install_scans_each_level_once_and_stops_after_the_last_input_matches() {
+        use super::{FileMetaData, HashMap, all_inputs_match};
+        let files: Vec<_> = (0..256u64)
+            .map(|number| FileMetaData {
+                number,
+                file_size: 100,
+                smallest_key: number.to_be_bytes().to_vec(),
+                largest_key: number.to_be_bytes().to_vec(),
+                has_range_deletions: false,
+            })
+            .collect();
+        for (expected, visit_count) in
+            [(&files[..1], 1), (&files[..], 256), (&files[128..160], 160)]
+        {
+            let inputs = expected.iter().map(|f| (f.number, (1, f))).collect();
+            let mut visits = 0;
+            assert!(all_inputs_match(
+                files.iter().inspect(|_| visits += 1),
+                1,
+                &inputs,
+                expected.len()
+            ));
+            assert_eq!(visits, visit_count);
+            assert!(!all_inputs_match(files.iter(), 0, &inputs, expected.len()));
+        }
+        let mut changed = files[0].clone();
+        changed.file_size += 1;
+        let inputs = HashMap::from([(changed.number, (1, &changed))]);
+        assert!(!all_inputs_match(files.iter(), 1, &inputs, 1));
+    }
 
     #[test]
     fn compact_keeps_range_endpoints_shared_across_snapshot_stripes() {

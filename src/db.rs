@@ -23,7 +23,7 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwap;
@@ -206,7 +206,10 @@ impl SnapshotList {
 
     fn release(&self, seq: SequenceNumber) {
         let mut v = self.snapshots.lock();
-        if let Some(pos) = v.iter().position(|&s| s == seq) {
+        if v.last() == Some(&seq) {
+            v.pop();
+            self.count.store(v.len(), Ordering::Relaxed);
+        } else if let Some(pos) = v.iter().rposition(|&s| s == seq) {
             v.swap_remove(pos);
             self.count.store(v.len(), Ordering::Relaxed);
         }
@@ -233,14 +236,53 @@ const STATE_DONE: u8 = 1 << 3;
 
 type WriteGroup = smallvec::SmallVec<[*mut WriteRequest; 16]>;
 
+/// Group-commit identity and stage timings for an opt-in reported write.
+///
+/// Returned by [`DB::write_with_report`] and [`DB::write_and_snapshot_with_report`].
+/// Ordinary writes do not sample wall-clock timers unless at least one batch
+/// in the group requested a report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteReport {
+    /// Non-zero monotonically increasing identifier shared by all batches
+    /// committed in the same write group, or `0` for an empty no-op batch.
+    pub group_id: u64,
+    /// Number of batches admitted and applied in this write group (`0` for an empty batch).
+    pub group_size: usize,
+    /// `true` when this caller drove the group commit (or is the sole admitted
+    /// batch representative when a `WalFence` drove the group; `false` for
+    /// followers and empty no-op batches). When only a subset of writers opt
+    /// into [`DB::write_with_report`], deduplicate shared `wal_sync` timings by
+    /// `group_id` rather than relying on `is_leader` alone.
+    pub is_leader: bool,
+    /// Highest sequence number assigned to this caller's batch, or the
+    /// current committed sequence for an empty batch.
+    pub sequence: SequenceNumber,
+    /// Time spent waiting in the group-commit queue before completion or
+    /// promotion to leader.
+    pub queue_wait: Duration,
+    /// Leader time spent encoding and buffering WAL records (plus OS-buffer
+    /// flush when `WalSync` is not used) for this group.
+    pub wal_append: Duration,
+    /// Leader time spent inside `WalWriter::sync_data` (flushing buffered WAL
+    /// bytes and calling `fdatasync`) when the group requested durable WAL sync,
+    /// or [`Duration::ZERO`] otherwise.
+    pub wal_sync: Duration,
+    /// Leader time spent applying the group's batches to the active memtable.
+    pub memtable_apply: Duration,
+}
+
 /// A pending write request for group commit.
 struct WriteRequest {
     batch: WriteBatch,
     kind: WriteRequestKind,
     no_slowdown: bool,
     durability: DurabilityMode,
+    wants_snapshot: bool,
+    wants_report: bool,
     waiter: Option<thread::Thread>,
     result: Option<Result<()>>,
+    snapshot: Option<ArcSnapshot>,
+    report: Option<WriteReport>,
     state: AtomicU8,
 }
 
@@ -864,6 +906,7 @@ pub struct DB {
     /// Write queue and condvar for group commit.
     write_queue: Mutex<WriteQueueState>,
     write_cv: Condvar,
+    next_write_group_id: AtomicU64,
     flush_queue: Arc<FlushQueue>,
     flush_worker: Mutex<Option<JoinHandle<()>>>,
     synced_wal_seq: AtomicU64,
@@ -1121,7 +1164,9 @@ impl DB {
             requested_path.clone()
         };
 
+        let existing_db = path.join("CURRENT").try_exists().ctx()?;
         if !read_only
+            && !(options.adopt_manifest_geometry && existing_db)
             && (!(2..=16).contains(&options.num_levels)
                 || u32::try_from(options.prefix_len).is_err())
         {
@@ -1175,7 +1220,7 @@ impl DB {
             options.create_if_missing = false;
             options.error_if_exists = false;
         }
-        if !path.join("CURRENT").try_exists().ctx()? {
+        if !existing_db {
             if !options.create_if_missing {
                 return Err(Error::invalid_argument(format!(
                     "DB does not exist: {}",
@@ -1186,14 +1231,11 @@ impl DB {
                 .with_ctx(|| format!("preparing database directory {}", path.display()))?;
         }
 
-        if !read_only && options.error_if_exists {
-            let current = path.join("CURRENT");
-            if current.try_exists().ctx()? {
-                return Err(Error::invalid_argument(format!(
-                    "DB already exists: {}",
-                    path.display()
-                )));
-            }
+        if existing_db && options.error_if_exists {
+            return Err(Error::invalid_argument(format!(
+                "DB already exists: {}",
+                path.display()
+            )));
         }
 
         // Keep every later flush, compaction and cleanup in the directory
@@ -1297,14 +1339,28 @@ impl DB {
                     path.display()
                 )));
             }
-            VersionSet::recover_db_with_cache(
-                &path,
-                options.num_levels,
-                options.prefix_len,
-                Some(table_cache.clone()),
-            )
-            .ctx()?
+            if options.adopt_manifest_geometry {
+                VersionSet::recover_db_adopting_geometry_with_cache(
+                    &path,
+                    Some(table_cache.clone()),
+                )
+                .ctx()?
+            } else {
+                VersionSet::recover_db_with_cache(
+                    &path,
+                    options.num_levels,
+                    options.prefix_len,
+                    Some(table_cache.clone()),
+                )
+                .ctx()?
+            }
         } else if options.create_if_missing {
+            if !(2..=16).contains(&options.num_levels) || u32::try_from(options.prefix_len).is_err()
+            {
+                return Err(Error::invalid_argument(
+                    "num_levels must be in 2..=16 and prefix_len must fit u32",
+                ));
+            }
             VersionSet::create_db_with_cache(
                 &path,
                 options.num_levels,
@@ -2169,7 +2225,6 @@ impl DB {
                 compaction_notify,
                 super_version,
                 read_compaction_hints,
-                read_counter: AtomicU64::new(0),
             }),
             path: requested_path,
             storage_path: path,
@@ -2183,6 +2238,7 @@ impl DB {
                 leader_active: false,
             }),
             write_cv: Condvar::new(),
+            next_write_group_id: AtomicU64::new(1),
             flush_queue: flush_queue.clone(),
             flush_worker: Mutex::new(None),
             synced_wal_seq: AtomicU64::new(max_sequence),
@@ -2300,12 +2356,85 @@ impl DB {
         self.write_batch_inner(batch, write_options)
     }
 
+    /// Apply `batch` with `write_options` and return group-commit identity and timings.
+    pub fn write_with_report(
+        &self,
+        write_options: &WriteOptions,
+        batch: WriteBatch,
+    ) -> Result<WriteReport> {
+        self.check_writable().ctx()?;
+        batch.check_valid().ctx()?;
+        if batch.is_empty() {
+            return Ok(WriteReport {
+                sequence: self.read.current_sequence(),
+                ..WriteReport::default()
+            });
+        }
+        let (_, report) = self.write_batch_full(batch, write_options, false, true)?;
+        Ok(report.expect("reported write populates WriteReport"))
+    }
+
+    /// Apply `batch` and atomically register an [`ArcSnapshot`] at the batch's
+    /// committed sequence under the same write-lock acquisition (or at the
+    /// current committed sequence when `batch` is empty).
+    pub fn write_and_snapshot(
+        &self,
+        write_options: &WriteOptions,
+        batch: WriteBatch,
+    ) -> Result<ArcSnapshot> {
+        self.check_writable().ctx()?;
+        batch.check_valid().ctx()?;
+        if batch.is_empty() {
+            return Ok(self.arc_snapshot());
+        }
+        let (snapshot, _) = self.write_batch_full(batch, write_options, true, false)?;
+        Ok(snapshot.expect("snapshot write populates ArcSnapshot"))
+    }
+
+    /// Apply `batch`, register an [`ArcSnapshot`] at its committed sequence,
+    /// and return the group-commit report from one write-lock acquisition.
+    pub fn write_and_snapshot_with_report(
+        &self,
+        write_options: &WriteOptions,
+        batch: WriteBatch,
+    ) -> Result<(ArcSnapshot, WriteReport)> {
+        self.check_writable().ctx()?;
+        batch.check_valid().ctx()?;
+        if batch.is_empty() {
+            let snapshot = self.arc_snapshot();
+            let sequence = snapshot.sequence();
+            return Ok((
+                snapshot,
+                WriteReport {
+                    sequence,
+                    ..WriteReport::default()
+                },
+            ));
+        }
+        let (snapshot, report) = self.write_batch_full(batch, write_options, true, true)?;
+        Ok((
+            snapshot.expect("snapshot write populates ArcSnapshot"),
+            report.expect("reported write populates WriteReport"),
+        ))
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get_with_options(&ReadOptions::default(), key)
     }
 
     pub fn get_with_options(&self, options: &ReadOptions, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.read.point_lookup(options, key)
+    }
+
+    /// Borrow the visible value bytes for `key` inside `f` without copying uncached
+    /// uncompressed SST blocks or retaining a [`PinnedSlice`] after `f` returns.
+    pub fn with_value<R>(
+        &self,
+        options: &ReadOptions<'_>,
+        key: &[u8],
+        f: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> Result<R> {
+        self.read.with_value(options, key, f)
     }
 
     /// Look up a visible value and retain its backing memory.
@@ -2363,6 +2492,19 @@ impl DB {
         keys: &[&[u8]],
     ) -> Result<Vec<Option<PinnedSlice>>> {
         self.read.grouped_point_lookup(options, keys)
+    }
+
+    /// Read up to [`MAX_GROUPED_READ_KEYS`](crate::MAX_GROUPED_READ_KEYS) keys
+    /// at one sequence into caller-provided `out` slots without allocating a
+    /// result vector. `out.len()` must equal `keys.len()`. On error, every
+    /// slot in `out` is cleared to `None`.
+    pub fn get_many_pinned_into(
+        &self,
+        options: &ReadOptions<'_>,
+        keys: &[&[u8]],
+        out: &mut [Option<PinnedSlice>],
+    ) -> Result<()> {
+        self.read.grouped_point_lookup_into(options, keys, out)
     }
 
     /// Create a forward iterator over the entire database.
@@ -2536,13 +2678,7 @@ impl DB {
                     .load(Ordering::Relaxed)
                     .to_string(),
             ),
-            "stats.bytes_read" => Some(
-                self.read
-                    .stats
-                    .bytes_read
-                    .load(Ordering::Relaxed)
-                    .to_string(),
-            ),
+            "stats.bytes_read" => Some(self.read.stats.bytes_read().to_string()),
             "stats.compactions_completed" => Some(
                 self.read
                     .stats
@@ -2564,23 +2700,11 @@ impl DB {
                     .load(Ordering::Relaxed)
                     .to_string(),
             ),
-            "stats.block_cache_hits" => Some(
-                self.read
-                    .stats
-                    .block_cache_hits
-                    .load(Ordering::Relaxed)
-                    .to_string(),
-            ),
-            "stats.block_cache_misses" => Some(
-                self.read
-                    .stats
-                    .block_cache_misses
-                    .load(Ordering::Relaxed)
-                    .to_string(),
-            ),
+            "stats.block_cache_hits" => Some(self.read.stats.block_cache_hits().to_string()),
+            "stats.block_cache_misses" => Some(self.read.stats.block_cache_misses().to_string()),
             "stats.cache_hit_rate" => {
-                let hits = self.read.stats.block_cache_hits.load(Ordering::Relaxed) as f64;
-                let misses = self.read.stats.block_cache_misses.load(Ordering::Relaxed) as f64;
+                let hits = self.read.stats.block_cache_hits() as f64;
+                let misses = self.read.stats.block_cache_misses() as f64;
                 let total = hits + misses;
                 if total > 0.0 {
                     Some(format!("{:.4}", hits / total))
@@ -3394,9 +3518,27 @@ impl DB {
     }
 
     fn write_batch_inner(&self, batch: WriteBatch, write_options: &WriteOptions) -> Result<()> {
+        self.write_batch_full(batch, write_options, false, false)
+            .map(|_| ())
+    }
+
+    fn write_batch_full(
+        &self,
+        batch: WriteBatch,
+        write_options: &WriteOptions,
+        wants_snapshot: bool,
+        wants_report: bool,
+    ) -> Result<(Option<ArcSnapshot>, Option<WriteReport>)> {
         batch.check_valid().ctx()?;
         if batch.is_empty() {
-            return Ok(());
+            let snapshot = wants_snapshot.then(|| self.arc_snapshot());
+            let report = wants_report.then(|| WriteReport {
+                sequence: snapshot
+                    .as_ref()
+                    .map_or_else(|| self.read.current_sequence(), ArcSnapshot::sequence),
+                ..WriteReport::default()
+            });
+            return Ok((snapshot, report));
         }
 
         self.flush_queue.check_capacity(
@@ -3414,8 +3556,12 @@ impl DB {
             kind: WriteRequestKind::Batch,
             no_slowdown: write_options.no_slowdown,
             durability: write_options.durability,
+            wants_snapshot,
+            wants_report,
             waiter: None,
             result: None,
+            snapshot: None,
+            report: None,
             state: AtomicU8::new(REQ_QUEUED),
         })
     }
@@ -3432,10 +3578,15 @@ impl DB {
             no_slowdown: false,
             batch: WriteBatch::new(),
             durability: DurabilityMode::DisableWal,
+            wants_snapshot: false,
+            wants_report: false,
             waiter: None,
             result: None,
+            snapshot: None,
+            report: None,
             state: AtomicU8::new(REQ_QUEUED),
         })
+        .map(|_| ())
     }
 
     fn complete_write_group(
@@ -3468,7 +3619,10 @@ impl DB {
         }
     }
 
-    fn enqueue_write(&self, mut req: WriteRequest) -> Result<()> {
+    fn enqueue_write(
+        &self,
+        mut req: WriteRequest,
+    ) -> Result<(Option<ArcSnapshot>, Option<WriteReport>)> {
         let spin_limit: u32 = if req.durability == DurabilityMode::WalSync
             || matches!(req.kind, WriteRequestKind::WalFence { .. })
         {
@@ -3476,6 +3630,7 @@ impl DB {
         } else {
             384
         };
+        let wants_report = req.wants_report;
         let payload_len = req.batch.payload.len();
         let req_ptr = &raw mut req;
 
@@ -3485,6 +3640,7 @@ impl DB {
         // queue plus `req_ptr` fits within the group byte cap). Otherwise register
         // our `Thread` handle, enqueue, and wait without re-locking on completion.
         let mut wake_head: Option<thread::Thread> = None;
+        let mut wait_start: Option<Instant> = None;
         let initial_group = {
             let mut wq = self.write_queue.lock();
             if !wq.leader_active
@@ -3495,6 +3651,9 @@ impl DB {
                 wq.queue.push_back(req_ptr);
                 Some(wq.drain_group(self.options.write_buffer_size))
             } else {
+                if wants_report {
+                    wait_start = Some(Instant::now());
+                }
                 // SAFETY: `req` has not been shared yet; we hold `wq` before pushing `req_ptr`.
                 unsafe {
                     (*req_ptr).waiter = Some(thread::current());
@@ -3510,6 +3669,7 @@ impl DB {
             t.unpark();
         }
 
+        let mut queue_wait = Duration::ZERO;
         let batch_group = match initial_group {
             Some(group) => group,
             None => {
@@ -3573,8 +3733,16 @@ impl DB {
                         crate::profile::timed!(queue_wait_ns, queue_wakeups, thread::park());
                     }
                 }
+                if let Some(start) = wait_start {
+                    queue_wait = start.elapsed();
+                }
                 if completed {
-                    return req.result.take().unwrap_or(Ok(()));
+                    req.result.take().unwrap_or(Ok(()))?;
+                    let mut report = req.report.take();
+                    if let Some(ref mut r) = report {
+                        r.queue_wait = queue_wait;
+                    }
+                    return Ok((req.snapshot.take(), report));
                 }
                 promoted_group.expect("woken non-completed follower must hold promoted group")
             }
@@ -3599,14 +3767,23 @@ impl DB {
             self.prune_settled_dead_keys(Some(DEAD_KEY_PRUNE_PER_FLUSH), None, None);
         }
 
-        req.result.take().unwrap_or(Ok(()))
+        req.result.take().unwrap_or(Ok(()))?;
+        let mut report = req.report.take();
+        if let Some(ref mut r) = report {
+            r.queue_wait = queue_wait;
+        }
+        Ok((req.snapshot.take(), report))
     }
 
     // Snapshot registration and group publication both hold inner. At the last
     // range write covering any elementary interval, one sequence can be needed
     // per distinct snapshot plus the group's newest visible sequence. Snapshots
-    // taken later all see that same latest range unless another write covers it.
-    fn admit_range_stripes(&self, requests: &mut WriteGroup) {
+    // taken later all see that same latest range unless another write covers it,
+    // including snapshots acquired via `wants_snapshot` earlier in this group.
+    // Evaluate range-stripe and same-key partition-index admission in one FIFO
+    // pass so a request rejected by either rule never consumes peer same-key
+    // metadata budget or registers a simulated intra-group snapshot sequence.
+    fn admit_group_budgets(&self, memtable: &MemTable, requests: &mut WriteGroup) {
         #[cfg(not(test))]
         let limit = MAX_RANGE_STRIPES;
         #[cfg(test)]
@@ -3614,74 +3791,98 @@ impl DB {
             .snapshot_list
             .range_stripe_limit
             .load(Ordering::Relaxed);
-        if self.snapshot_list.count.load(Ordering::Relaxed) < limit {
-            return;
-        }
-        let mut full = None;
-        requests.retain(|&mut ptr| {
-            // SAFETY: the leader has exclusive access to result, and batch is
-            // immutable until completion.
-            let batch = unsafe { &(*ptr).batch };
-            if batch
-                .entries()
-                .any(|entry| entry.value_type == ValueType::RangeDeletion)
-                && *full.get_or_insert_with(|| self.snapshot_list.as_sorted_vec().len() >= limit)
-            {
-                // SAFETY: only the active leader writes `result` before `STATE_DONE`.
-                unsafe {
-                    (*ptr).result = Some(Err(Error::invalid_argument(
-                        "too many distinct live snapshot sequences for a range-deletion SST leaf",
-                    )))
-                };
-                return false;
-            }
-            true
-        });
-    }
+        let group_snapshots = requests
+            .iter()
+            .filter(|&&ptr| {
+                // SAFETY: `wants_snapshot` is immutable while the owner waits.
+                unsafe { (*ptr).wants_snapshot }
+            })
+            .count();
+        let need_range_check = self
+            .snapshot_list
+            .count
+            .load(Ordering::Relaxed)
+            .saturating_add(group_snapshots)
+            >= limit;
 
-    // SST files split between user keys. Bound the root-index footprint of
-    // a single unsplittable run before assigning sequences or appending WAL.
-    fn admit_same_key_runs(memtable: &MemTable, requests: &mut WriteGroup) {
         let group_bound = requests.iter().fold(0usize, |sum, &ptr| {
             // SAFETY: queued batches are immutable until completion.
             let batch = unsafe { &(*ptr).batch };
             sum.saturating_add(batch.payload.len())
                 .saturating_add(batch.len().saturating_mul(40))
         });
-        if memtable.max_metadata_charge().saturating_add(group_bound) <= META_BLOCK_SPLIT_THRESHOLD
-        {
+        let need_same_key_check =
+            memtable.max_metadata_charge().saturating_add(group_bound) > META_BLOCK_SPLIT_THRESHOLD;
+
+        if !need_range_check && !need_same_key_check {
             return;
         }
 
+        let mut sim_next_seq = self.sequence.load(Ordering::Acquire);
+        let current_seq = sim_next_seq.saturating_sub(1);
+        let mut distinct: Option<Vec<u64>> = None;
         let mut charges = std::collections::HashMap::<&[u8], usize>::new();
+
         requests.retain(|&mut ptr| {
-            // SAFETY: the owner's frame stays live until this group completes.
-            let batch = unsafe { &(*ptr).batch };
-            let suspect = |entry: &types::BatchEntry<'_>| {
-                memtable
-                    .metadata_charge_bound(entry.key)
-                    .saturating_add(group_bound)
-                    > META_BLOCK_SPLIT_THRESHOLD
-            };
-            for (index, entry) in batch.entries().filter(suspect).enumerate() {
-                let total = charges
-                    .entry(entry.key)
-                    .or_insert_with(|| memtable.same_key_metadata(entry.key));
-                if total.saturating_add(entry.metadata_charge()) > META_BLOCK_SPLIT_THRESHOLD {
-                    // Roll back only this rejected batch so peer requests
-                    // still see every previously admitted operation.
-                    for applied in batch.entries().filter(suspect).take(index) {
-                        *charges.get_mut(applied.key).unwrap() -= applied.metadata_charge();
-                    }
+            // SAFETY: the leader has exclusive access to `result`, and `batch`
+            // and `wants_snapshot` are immutable on the owner's stack until completion.
+            let (batch, wants_snapshot) = unsafe { (&(*ptr).batch, (*ptr).wants_snapshot) };
+            if need_range_check
+                && batch
+                    .entries()
+                    .any(|entry| entry.value_type == ValueType::RangeDeletion)
+            {
+                let snaps = distinct.get_or_insert_with(|| self.snapshot_list.as_sorted_vec());
+                if snaps.len() >= limit {
                     // SAFETY: only the active leader writes `result` before `STATE_DONE`.
                     unsafe {
                         (*ptr).result = Some(Err(Error::invalid_argument(
-                            "same-key metadata exceeds SST partition index budget",
+                            "too many distinct live snapshot sequences for a range-deletion SST leaf",
                         )))
                     };
                     return false;
                 }
-                *total += entry.metadata_charge();
+            }
+            if need_same_key_check {
+                let suspect = |entry: &types::BatchEntry<'_>| {
+                    memtable
+                        .metadata_charge_bound(entry.key)
+                        .saturating_add(group_bound)
+                        > META_BLOCK_SPLIT_THRESHOLD
+                };
+                for (index, entry) in batch.entries().filter(suspect).enumerate() {
+                    let total = charges
+                        .entry(entry.key)
+                        .or_insert_with(|| memtable.same_key_metadata(entry.key));
+                    if total.saturating_add(entry.metadata_charge()) > META_BLOCK_SPLIT_THRESHOLD {
+                        for applied in batch.entries().filter(suspect).take(index) {
+                            *charges.get_mut(applied.key).unwrap() -= applied.metadata_charge();
+                        }
+                        // SAFETY: only the active leader writes `result` before `STATE_DONE`.
+                        unsafe {
+                            (*ptr).result = Some(Err(Error::invalid_argument(
+                                "same-key metadata exceeds SST partition index budget",
+                            )))
+                        };
+                        return false;
+                    }
+                    *total += entry.metadata_charge();
+                }
+            }
+            if need_range_check {
+                let batch_len = batch.len() as u64;
+                let req_seq = if batch_len == 0 {
+                    current_seq
+                } else {
+                    sim_next_seq.saturating_add(batch_len) - 1
+                };
+                sim_next_seq = sim_next_seq.saturating_add(batch_len);
+                if wants_snapshot {
+                    let snaps = distinct.get_or_insert_with(|| self.snapshot_list.as_sorted_vec());
+                    if let Err(pos) = snaps.binary_search(&req_seq) {
+                        snaps.insert(pos, req_seq);
+                    }
+                }
             }
             true
         });
@@ -3746,8 +3947,7 @@ impl DB {
                 true
             });
         }
-        self.admit_range_stripes(&mut group);
-        Self::admit_same_key_runs(&inner.active_memtable, &mut group);
+        self.admit_group_budgets(&inner.active_memtable, &mut group);
         let batch_group = group.as_slice();
         let total_ops: u64 = batch_group
             .iter()
@@ -3787,10 +3987,17 @@ impl DB {
         }
         self.sequence.store(last_group_seq + 1, Ordering::Release);
 
+        let track_report = batch_group.iter().any(|&ptr| {
+            // SAFETY: request pointers remain valid and `wants_report` is immutable.
+            unsafe { (*ptr).wants_report }
+        });
+        let mut wal_append_dur = Duration::ZERO;
+        let mut wal_sync_dur = Duration::ZERO;
         let mut assigned =
             smallvec::SmallVec::<[(*mut WriteRequest, u64); 16]>::with_capacity(batch_group.len());
         let mut append_error: Option<Error> = None;
         let mut next_seq = first_group_seq;
+        let append_start = track_report.then(Instant::now);
 
         for &req_ptr in batch_group {
             // SAFETY: request pointers are owned by waiting writer stack frames
@@ -3815,6 +4022,9 @@ impl DB {
             assigned.push((req_ptr, first_seq));
             need_sync |= durability == DurabilityMode::WalSync;
         }
+        if let Some(start) = append_start {
+            wal_append_dur += start.elapsed();
+        }
 
         // Single fsync for all batches
         let any_wal = assigned.iter().any(|&(p, _)| {
@@ -3825,10 +4035,20 @@ impl DB {
             match inner.wal_writer {
                 Some(ref mut wal) => {
                     let r = if need_sync {
-                        crate::profile::timed!(wal_sync_ns, wal_syncs, wal.sync_data())
+                        let sync_start = track_report.then(Instant::now);
+                        let res = crate::profile::timed!(wal_sync_ns, wal_syncs, wal.sync_data());
+                        if let Some(start) = sync_start {
+                            wal_sync_dur += start.elapsed();
+                        }
+                        res
                     } else {
-                        crate::profile::timed!(wal_flush_ns, wal_flushes, wal.flush())
-                            .inspect(|_| wal.writeback_hint(self.options.wal_bytes_per_sync))
+                        let flush_start = track_report.then(Instant::now);
+                        let res = crate::profile::timed!(wal_flush_ns, wal_flushes, wal.flush())
+                            .inspect(|_| wal.writeback_hint(self.options.wal_bytes_per_sync));
+                        if let Some(start) = flush_start {
+                            wal_append_dur += start.elapsed();
+                        }
+                        res
                     };
                     r.err()
                 }
@@ -3846,8 +4066,10 @@ impl DB {
             return Err(e);
         }
 
+        let mut memtable_apply_dur = Duration::ZERO;
         {
             crate::profile::time_scope!(apply_ns);
+            let apply_start = track_report.then(Instant::now);
             let mut applied_last_seq = None;
             let mut group_bytes = 0u64;
             for &(req_ptr, first_seq) in &assigned {
@@ -3858,6 +4080,9 @@ impl DB {
                     applied_last_seq = Some(first_seq + batch.len() as u64 - 1);
                 }
             }
+            if let Some(start) = apply_start {
+                memtable_apply_dur = start.elapsed();
+            }
             if group_bytes != 0 {
                 self.read.stats.record_write(group_bytes);
             }
@@ -3867,6 +4092,62 @@ impl DB {
                     .store(last_seq, Ordering::Release);
                 if need_sync {
                     self.synced_wal_seq.store(last_seq, Ordering::Release);
+                }
+            }
+        }
+
+        let group_size = assigned
+            .iter()
+            .filter(|&&(p, _)| {
+                // SAFETY: request pointers remain owned by this leader until `STATE_DONE`.
+                matches!(unsafe { (*p).kind }, WriteRequestKind::Batch)
+            })
+            .count();
+        let self_is_admitted_batch = assigned.iter().any(|&(p, _)| {
+            // SAFETY: as above.
+            p == self_ptr && matches!(unsafe { (*p).kind }, WriteRequestKind::Batch)
+        });
+        let report_leader_ptr = if self_is_admitted_batch {
+            self_ptr
+        } else {
+            assigned
+                .iter()
+                .map(|&(p, _)| p)
+                .find(|&p| {
+                    // SAFETY: as above.
+                    matches!(unsafe { (*p).kind }, WriteRequestKind::Batch)
+                })
+                .unwrap_or(self_ptr)
+        };
+        let group_id = if track_report && group_size > 0 {
+            self.next_write_group_id.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
+        for &(req_ptr, first_seq) in &assigned {
+            // SAFETY: request pointers remain owned by this leader until `STATE_DONE`.
+            unsafe {
+                let batch_len = (*req_ptr).batch.len() as u64;
+                let req_seq = if batch_len == 0 {
+                    self.read.current_sequence()
+                } else {
+                    first_seq + batch_len - 1
+                };
+                if (*req_ptr).wants_snapshot {
+                    self.snapshot_list.acquire(req_seq);
+                    (*req_ptr).snapshot = Some(ArcSnapshot::from_registered_seq(self, req_seq));
+                }
+                if (*req_ptr).wants_report {
+                    (*req_ptr).report = Some(WriteReport {
+                        group_id,
+                        group_size,
+                        is_leader: req_ptr == report_leader_ptr,
+                        sequence: req_seq,
+                        queue_wait: Duration::ZERO,
+                        wal_append: wal_append_dur,
+                        wal_sync: wal_sync_dur,
+                        memtable_apply: memtable_apply_dur,
+                    });
                 }
             }
         }
@@ -4853,7 +5134,7 @@ mod tests {
         );
         assert_eq!(db.get(b"p:2").unwrap(), None);
 
-        let misses = db.read.stats.block_cache_misses.load(Ordering::Relaxed);
+        let misses = db.read.stats.block_cache_misses();
         for (prefix, lower, upper) in [
             (b"p:".as_slice(), b"z".as_slice(), b"zz".as_slice()),
             (b"p:", b"", b"a"),
@@ -4878,10 +5159,7 @@ mod tests {
             assert!(!iter.valid());
             assert!(iter.error().is_none());
         }
-        assert_eq!(
-            db.read.stats.block_cache_misses.load(Ordering::Relaxed),
-            misses
-        );
+        assert_eq!(db.read.stats.block_cache_misses(), misses);
     }
 
     #[test]
@@ -4920,8 +5198,12 @@ mod tests {
             kind: WriteRequestKind::Batch,
             no_slowdown: false,
             durability: DurabilityMode::WalAsync,
+            wants_snapshot: false,
+            wants_report: false,
             waiter: None,
             result: None,
+            snapshot: None,
+            report: None,
             state: AtomicU8::new(REQ_QUEUED),
         });
         let mut completed = false;
@@ -4996,8 +5278,12 @@ mod tests {
                 kind: WriteRequestKind::Batch,
                 no_slowdown: false,
                 durability: DurabilityMode::WalAsync,
+                wants_snapshot: false,
+                wants_report: false,
                 waiter: None,
                 result: None,
+                snapshot: None,
+                report: None,
                 state: AtomicU8::new(REQ_QUEUED),
             }
         });
@@ -8897,5 +9183,217 @@ mod tests {
             wait_until_settled(&db, "dead_key_sweep move_l0");
             db.close().unwrap();
         }
+    }
+
+    #[test]
+    fn write_and_snapshot_intra_group_registrations_respect_range_stripe_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_test_db(dir.path());
+        db.snapshot_list
+            .range_stripe_limit
+            .store(3, Ordering::Relaxed);
+
+        let mut requests = [0, 1, 2, 3].map(|_| {
+            let mut batch = WriteBatch::new();
+            batch.delete_range(b"a", b"z");
+            WriteRequest {
+                batch,
+                kind: WriteRequestKind::Batch,
+                no_slowdown: false,
+                durability: DurabilityMode::WalAsync,
+                wants_snapshot: true,
+                wants_report: false,
+                waiter: None,
+                result: None,
+                snapshot: None,
+                report: None,
+                state: AtomicU8::new(REQ_QUEUED),
+            }
+        });
+        let mut completed = false;
+        db.write_batch_group(
+            &requests.each_mut().map(std::ptr::from_mut),
+            std::ptr::null_mut(),
+            &mut completed,
+        )
+        .unwrap();
+
+        let mut kept_snapshots = Vec::new();
+        for req in &mut requests[..3] {
+            assert!(req.result.is_none());
+            kept_snapshots.push(req.snapshot.take().expect("admitted snapshot"));
+        }
+        assert_eq!(
+            requests[3].result.take().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert!(requests[3].snapshot.is_none());
+        assert_eq!(db.read.current_sequence(), 3);
+
+        db.flush().unwrap();
+        let version = db.inner.lock().versions.current();
+        let ranges = version.level_files(0)[0]
+            .reader
+            .get_range_tombstones()
+            .unwrap();
+        let mut seqs: Vec<_> = ranges.into_iter().map(|(_, _, s)| s).collect();
+        seqs.sort_unstable();
+        assert_eq!(seqs, vec![1, 2, 3]);
+        drop(kept_snapshots);
+    }
+
+    #[test]
+    fn write_report_excludes_wal_fence_from_group_size_and_leader_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_test_db(dir.path());
+        db.write_with_options(
+            &WriteOptions::default().with_durability(DurabilityMode::WalAsync),
+            {
+                let mut b = WriteBatch::new();
+                b.put(b"seed", b"0");
+                b
+            },
+        )
+        .unwrap();
+        let target_seq = db.read.current_sequence();
+        assert!(db.synced_wal_seq.load(Ordering::Acquire) < target_seq);
+
+        let mut fence = WriteRequest {
+            kind: WriteRequestKind::WalFence { target_seq },
+            no_slowdown: false,
+            batch: WriteBatch::new(),
+            durability: DurabilityMode::DisableWal,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+        let mut batch_req = {
+            let mut b = WriteBatch::new();
+            b.put(b"k1", b"v1");
+            WriteRequest {
+                kind: WriteRequestKind::Batch,
+                no_slowdown: false,
+                batch: b,
+                durability: DurabilityMode::WalSync,
+                wants_snapshot: false,
+                wants_report: true,
+                waiter: None,
+                result: None,
+                snapshot: None,
+                report: None,
+                state: AtomicU8::new(REQ_QUEUED),
+            }
+        };
+        let fence_ptr = std::ptr::from_mut(&mut fence);
+        let batch_ptr = std::ptr::from_mut(&mut batch_req);
+        let mut completed = false;
+        db.write_batch_group(&[fence_ptr, batch_ptr], fence_ptr, &mut completed)
+            .unwrap();
+
+        let report = batch_req.report.take().expect("batch report");
+        assert_eq!(report.group_size, 1);
+        assert!(report.is_leader);
+        assert_eq!(report.sequence, target_seq + 1);
+    }
+
+    #[test]
+    fn range_rejected_request_does_not_exhaust_same_key_budget_for_peer_and_driver_is_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_test_db(dir.path());
+        db.snapshot_list
+            .range_stripe_limit
+            .store(2, Ordering::Relaxed);
+
+        let hot_key = vec![b'k'; 1024 * 1024];
+        let mut snaps = Vec::new();
+        // Preload 30 versions of `hot_key` (~30 MiB metadata charge, below 32 MiB limit)
+        // and retain 2 distinct snapshots so the next range deletion hits `range_stripe_limit = 2`.
+        for i in 0..30u8 {
+            db.put(&hot_key, &[i]).unwrap();
+            if i < 2 {
+                snaps.push(db.snapshot());
+            }
+        }
+
+        // Request A: `put(hot_key)` + `delete_range("r0", "r1")` -> rejected by range stripes.
+        let mut batch_a = WriteBatch::new();
+        batch_a.put(&hot_key, b"from_a");
+        batch_a.delete_range(b"r0", b"r1");
+        let mut req_a = WriteRequest {
+            kind: WriteRequestKind::Batch,
+            no_slowdown: false,
+            batch: batch_a,
+            durability: DurabilityMode::WalSync,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+
+        // Request B (the group driver): `put(hot_key)` (version 31 <= 31 max, valid!)
+        let mut batch_b = WriteBatch::new();
+        batch_b.put(&hot_key, b"from_b");
+        let mut req_b = WriteRequest {
+            kind: WriteRequestKind::Batch,
+            no_slowdown: false,
+            batch: batch_b,
+            durability: DurabilityMode::WalSync,
+            wants_snapshot: false,
+            wants_report: true,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+
+        // Also test `[admitted_unreported, driver_reported]` so `self_ptr` gets `is_leader == true`.
+        let mut batch_c = WriteBatch::new();
+        batch_c.put(b"other", b"ok");
+        let mut req_c = WriteRequest {
+            kind: WriteRequestKind::Batch,
+            no_slowdown: false,
+            batch: batch_c,
+            durability: DurabilityMode::WalSync,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+
+        let ptr_a = std::ptr::from_mut(&mut req_a);
+        let ptr_c = std::ptr::from_mut(&mut req_c);
+        let ptr_b = std::ptr::from_mut(&mut req_b);
+        let mut completed = false;
+        db.write_batch_group(&[ptr_a, ptr_c, ptr_b], ptr_b, &mut completed)
+            .unwrap();
+
+        assert_eq!(
+            req_a.result.take().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert!(req_c.result.is_none(), "req_c succeeded via default_result");
+        assert!(req_b.result.is_none(), "req_b succeeded via default_result");
+        let rep_b = req_b.report.take().expect("driver report");
+        assert_eq!(rep_b.group_size, 2);
+        assert!(
+            rep_b.is_leader,
+            "driving batch caller must be marked is_leader even when queued behind an earlier batch"
+        );
+        assert_eq!(
+            db.get(&hot_key).unwrap().as_deref(),
+            Some(b"from_b".as_slice())
+        );
+        drop(snaps);
     }
 }
