@@ -438,10 +438,10 @@ fn test_crash_partial_wal_record() {
         let wal_files = sorted_wal_paths(&path);
         assert!(!wal_files.is_empty(), "expected at least one WAL file");
         let wal_path = wal_files.last().unwrap();
-        let len = fs::metadata(&wal_path).unwrap().len();
+        let len = fs::metadata(wal_path).unwrap().len();
         // Truncate off the last 4 bytes to corrupt the tail record
         assert!(len > 4, "WAL too small to truncate");
-        let file = fs::OpenOptions::new().write(true).open(&wal_path).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(wal_path).unwrap();
         file.set_len(len - 4).unwrap();
     }
 
