@@ -1177,7 +1177,7 @@ impl DB {
             options.create_if_missing = false;
             options.error_if_exists = false;
         }
-        if !path.join("CURRENT").try_exists().ctx()? {
+        if !existing_db {
             if !options.create_if_missing {
                 return Err(Error::invalid_argument(format!(
                     "DB does not exist: {}",
@@ -1188,14 +1188,11 @@ impl DB {
                 .with_ctx(|| format!("preparing database directory {}", path.display()))?;
         }
 
-        if !read_only && options.error_if_exists {
-            let current = path.join("CURRENT");
-            if current.try_exists().ctx()? {
-                return Err(Error::invalid_argument(format!(
-                    "DB already exists: {}",
-                    path.display()
-                )));
-            }
+        if existing_db && options.error_if_exists {
+            return Err(Error::invalid_argument(format!(
+                "DB already exists: {}",
+                path.display()
+            )));
         }
 
         // Keep every later flush, compaction and cleanup in the directory

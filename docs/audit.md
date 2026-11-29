@@ -10,7 +10,7 @@
 >
 > Do not reclassify an entry just to empty Open. No dates.
 
-The [mqlite read and replay proposal](proposals/mqlite-point-reads-and-replay.md) records three resolved performance findings and their regression evidence.
+The [mqlite read and replay proposal](proposals/mqlite-point-reads-and-replay.md) records resolved performance findings and their regression evidence.
 
 ## Open
 

@@ -1,7 +1,6 @@
 # Scalar SST reads and recovery replay for mqlite
 
-This proposal implements three changes to MMDB's existing point-read and
-log-reader paths. The control is MMDB PR #4 at `e31658c`. mqlite requests
+This proposal covers mqlite's native point reads, store open and log replay. The control is MMDB PR #4 at `e31658c`. mqlite requests
 pinned bytes for rows missing from its SQL cache. It also reopens stores
 whose WALs and MANIFEST may contain many small records. [mqlite storage adapter](https://github.com/rust-util-collections/mqlite/blob/3c7efecfa640e4679fd98e587f968b7cfd3fddbe/src/storage/mmdb_store.rs)
 
@@ -31,6 +30,14 @@ A pin uses the value's original byte range. An owned result moves the range
 to the start of the same buffer. Other values keep only their own bytes.
 The allocation test also covers LZ4 and Zstd, pin survival after close and a
 block shared by two 1 MiB values. [Read tests](../../src/db/read.rs) · [Value ownership](../../src/pinned.rs)
+
+## Reuse the pre-lock existence check
+
+Store open checked `CURRENT` twice before the directory lock, and a third
+time for create-only opens. One pre-lock check now handles geometry,
+directory creation and create-only errors. Writable open still checks
+`CURRENT` again under the lock, covering a competing creator that finished
+during preflight. [Open and create-only race regression](../../src/db.rs)
 
 ## Track the validated replay position
 
