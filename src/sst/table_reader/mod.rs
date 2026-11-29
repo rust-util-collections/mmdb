@@ -39,6 +39,9 @@ use crate::types::{
 /// A range tombstone: (begin_key, end_key, sequence_number).
 type RangeTombstoneEntry = (Vec<u8>, Vec<u8>, SequenceNumber);
 
+/// Outcome of a point lookup inside one SST file or data block.
+type PointLookupOutcome<V> = Result<Option<(Option<V>, SequenceNumber)>>;
+
 /// Maximum allowed decompressed block size. Used by readers to cap
 /// block buffer allocations from damaged length headers and by compaction to
 /// reserve enough output file numbers when compacting compressed inputs.
@@ -1112,12 +1115,12 @@ impl TableReader {
         slot_tag: u64,
         probe: (&[u8], &[u8], SequenceNumber),
         fill_cache: bool,
-    ) -> Option<Result<Option<(Option<V>, SequenceNumber)>>> {
+    ) -> Option<PointLookupOutcome<V>> {
         let (handle, first_key) = indexed;
         let (user_key, seek_key, covering_tombstone_seq) = probe;
 
         enum DataCacheHit<T> {
-            Fast(Result<Option<(Option<T>, SequenceNumber)>>),
+            Fast(PointLookupOutcome<T>),
             SizeMismatch,
             Slow(Arc<CachedBlock>),
         }

@@ -5,7 +5,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    hash::{BuildHasher, Hash, Hasher},
+    hash::{BuildHasher, Hasher},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -176,9 +176,7 @@ thread_local! {
 
 #[inline]
 fn hash_cache_key(key: &CacheKey) -> u64 {
-    let mut hasher = FastBuildHasher.build_hasher();
-    key.hash(&mut hasher);
-    hasher.finish()
+    FastBuildHasher.hash_one(key)
 }
 
 #[inline]
@@ -1286,7 +1284,7 @@ mod tests {
             }
         }
         let strong_during_borrow = cache
-            .with_cached_arc(1, 0, |arc| Arc::strong_count(arc))
+            .with_cached_arc(1, 0, Arc::strong_count)
             .expect("offset 0 cached");
         assert_eq!(
             strong_during_borrow, 1,

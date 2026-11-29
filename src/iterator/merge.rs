@@ -225,6 +225,7 @@ impl<C: KeyComparator> MergingIterator<C> {
         if self.single_source {
             if !self.initialized {
                 self.initialized = true;
+                self.sources[0].prefetch_hint();
                 let _ = self.sources[0].peek_key_only();
             }
             let entry = self.sources[0].take_peeked();
@@ -553,6 +554,7 @@ impl<C: KeyComparator> MergingIterator<C> {
         if self.single_source {
             if !self.initialized {
                 self.initialized = true;
+                self.sources[0].prefetch_hint();
             }
             if self.sources[0].peek_key_only().is_none() {
                 self.latch_source_error(0);
