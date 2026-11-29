@@ -285,12 +285,16 @@ fn bench_readrandom(c: &mut Criterion) {
 
 // ── readseq (scan): warm vs small cache ────────────────────────────────
 
-fn bench_readseq(c: &mut Criterion) {
-    let mut group = c.benchmark_group("readseq");
+fn register_seq_scan_group(
+    c: &mut Criterion,
+    group_name: &str,
+    value_len: usize,
+    warm_entries: u64,
+    small_cache_entries: u64,
+) {
+    let mut group = c.benchmark_group(group_name);
+    let value = make_value(value_len);
 
-    let value = make_value(100);
-
-    // Warm: 10K entries, large cache, data mostly in memtable/cache
     for &scan_count in &[100usize, 1_000, 10_000] {
         group.throughput(Throughput::Elements(scan_count as u64));
         group.bench_with_input(
@@ -301,11 +305,11 @@ fn bench_readseq(c: &mut Criterion) {
                     || {
                         let dir = tempfile::tempdir().unwrap();
                         let db = open_warm(dir.path());
-                        for i in 0..10_000u64 {
+                        for i in 0..warm_entries {
                             db.put(&make_key(i), &value).unwrap();
                         }
                         db.flush().unwrap();
-                        assert_eq!(db.iter().unwrap().count(), 10_000);
+                        assert_eq!(db.iter().unwrap().count() as u64, warm_entries);
                         (dir, db)
                     },
                     |(dir, db)| {
@@ -318,7 +322,6 @@ fn bench_readseq(c: &mut Criterion) {
         );
     }
 
-    // Small cache: 5K entries (smaller to stay fast), multi-level SST
     for &scan_count in &[100usize, 1_000] {
         group.throughput(Throughput::Elements(scan_count as u64));
         group.bench_with_input(
@@ -329,7 +332,7 @@ fn bench_readseq(c: &mut Criterion) {
                     || {
                         let dir = tempfile::tempdir().unwrap();
                         let db = open_small_cache(dir.path());
-                        for i in 0..5_000u64 {
+                        for i in 0..small_cache_entries {
                             db.put(&make_key(i), &value).unwrap();
                         }
                         db.flush().unwrap();
@@ -347,6 +350,11 @@ fn bench_readseq(c: &mut Criterion) {
     }
 
     group.finish();
+}
+
+fn bench_readseq(c: &mut Criterion) {
+    // Warm: 10K entries, large cache; small cache: 5K entries, multi-level SST.
+    register_seq_scan_group(c, "readseq", 100, 10_000, 5_000);
 }
 
 // ── prefix scan: warm vs small cache ───────────────────────────────────
@@ -597,67 +605,8 @@ fn bench_compression(c: &mut Criterion) {
 // ── large scan: warm vs small cache ────────────────────────────────────
 
 fn bench_scan_large(c: &mut Criterion) {
-    let mut group = c.benchmark_group("scan_large");
-
-    let value = make_value(128);
-
-    // Warm: 100K entries, large cache
-    for &scan_count in &[100usize, 1_000, 10_000] {
-        group.throughput(Throughput::Elements(scan_count as u64));
-        group.bench_with_input(
-            BenchmarkId::new("warm", scan_count),
-            &scan_count,
-            |b, &scan_count| {
-                b.iter_with_setup(
-                    || {
-                        let dir = tempfile::tempdir().unwrap();
-                        let db = open_warm(dir.path());
-                        for i in 0..100_000u64 {
-                            db.put(&make_key(i), &value).unwrap();
-                        }
-                        db.flush().unwrap();
-                        assert_eq!(db.iter().unwrap().count(), 100_000);
-                        (dir, db)
-                    },
-                    |(dir, db)| {
-                        let n = db.iter().unwrap().take(scan_count).count();
-                        assert!(n > 0);
-                        (db, dir)
-                    },
-                );
-            },
-        );
-    }
-
-    // Small cache: 10K entries, multi-level SST
-    for &scan_count in &[100usize, 1_000] {
-        group.throughput(Throughput::Elements(scan_count as u64));
-        group.bench_with_input(
-            BenchmarkId::new("small_cache", scan_count),
-            &scan_count,
-            |b, &scan_count| {
-                b.iter_with_setup(
-                    || {
-                        let dir = tempfile::tempdir().unwrap();
-                        let db = open_small_cache(dir.path());
-                        for i in 0..10_000u64 {
-                            db.put(&make_key(i), &value).unwrap();
-                        }
-                        db.flush().unwrap();
-                        db.compact().unwrap();
-                        (dir, db)
-                    },
-                    |(dir, db)| {
-                        let n = db.iter().unwrap().take(scan_count).count();
-                        assert!(n > 0);
-                        (db, dir)
-                    },
-                );
-            },
-        );
-    }
-
-    group.finish();
+    // Warm: 100K entries, large cache; small cache: 10K entries, multi-level SST.
+    register_seq_scan_group(c, "scan_large", 128, 100_000, 10_000);
 }
 
 // ── mixed workload ──────────────────────────────────────────────────────

@@ -3,7 +3,10 @@
 //! Simulates crash scenarios by abruptly closing the DB
 //! and verifying data integrity on reopen.
 
-use std::fs;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use mmdb::CompressionType;
 use mmdb::{DB, DbOptions, WriteBatch, WriteOptions};
@@ -12,6 +15,17 @@ fn make_opts() -> DbOptions {
     DbOptions::default()
         .with_create_if_missing(true)
         .with_write_buffer_size(64 * 1024)
+}
+
+fn sorted_wal_paths(dir: &Path) -> Vec<PathBuf> {
+    let mut wal_files: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "wal"))
+        .collect();
+    wal_files.sort();
+    wal_files
 }
 
 #[test]
@@ -421,14 +435,9 @@ fn test_crash_partial_wal_record() {
 
     // Truncate the WAL file mid-record: find the WAL, chop off some bytes
     {
-        let mut wal_files: Vec<_> = fs::read_dir(&path)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().is_some_and(|ext| ext == "wal"))
-            .collect();
-        wal_files.sort_by_key(|e| e.path());
+        let wal_files = sorted_wal_paths(&path);
         assert!(!wal_files.is_empty(), "expected at least one WAL file");
-        let wal_path = wal_files.last().unwrap().path();
+        let wal_path = wal_files.last().unwrap();
         let len = fs::metadata(&wal_path).unwrap().len();
         // Truncate off the last 4 bytes to corrupt the tail record
         assert!(len > 4, "WAL too small to truncate");
@@ -473,14 +482,7 @@ fn test_torn_wal_tail_ignores_empty_higher_recovery_orphan() {
         db.simulate_crash();
     }
 
-    let mut wal_files: Vec<_> = fs::read_dir(&path)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "wal"))
-        .collect();
-    wal_files.sort();
-    let active_wal = wal_files.last().unwrap().clone();
+    let active_wal = sorted_wal_paths(&path).pop().unwrap();
     let active_num = active_wal
         .file_stem()
         .and_then(|s| s.to_str())
@@ -525,16 +527,7 @@ fn test_crash_midlog_wal_corruption_fails_open() {
     // Corrupt the FIRST record's payload in place (header/length intact, so
     // the records for mid_key1/mid_key2 still follow it — this is mid-log
     // corruption, not a torn tail).
-    let wal_path = {
-        let mut wal_files: Vec<_> = fs::read_dir(&path)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "wal"))
-            .collect();
-        wal_files.sort();
-        wal_files.into_iter().next().unwrap()
-    };
+    let wal_path = sorted_wal_paths(&path).into_iter().next().unwrap();
     {
         use std::io::{Seek, SeekFrom, Write};
         let mut file = fs::OpenOptions::new().write(true).open(&wal_path).unwrap();
@@ -641,16 +634,7 @@ fn test_zero_type_on_synced_zero_fragment_fails_open() {
         db.simulate_crash();
     }
 
-    let wal_path = {
-        let mut wal_files: Vec<_> = fs::read_dir(&path)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "wal"))
-            .collect();
-        wal_files.sort();
-        wal_files.pop().unwrap()
-    };
+    let wal_path = sorted_wal_paths(&path).pop().unwrap();
     let mut bytes = fs::read(&wal_path).unwrap();
     let last = WAL_BLOCK_SIZE;
     assert_eq!(bytes[last + 6], 4, "expected the record's Last fragment");
@@ -689,16 +673,7 @@ fn test_crash_zeroed_midlog_wal_fragment_fails_open() {
         db.simulate_crash();
     }
 
-    let wal_path = {
-        let mut wal_files: Vec<_> = fs::read_dir(&path)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "wal"))
-            .collect();
-        wal_files.sort();
-        wal_files.into_iter().next().unwrap()
-    };
+    let wal_path = sorted_wal_paths(&path).into_iter().next().unwrap();
 
     let mut bytes = fs::read(&wal_path).unwrap();
     let physical_record_len = |offset: usize| {
@@ -754,16 +729,7 @@ fn test_enlarged_middle_wal_length_fails_open() {
         db.simulate_crash();
     }
 
-    let wal_path = {
-        let mut wal_files: Vec<_> = fs::read_dir(&path)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "wal"))
-            .collect();
-        wal_files.sort();
-        wal_files.into_iter().next().unwrap()
-    };
+    let wal_path = sorted_wal_paths(&path).into_iter().next().unwrap();
 
     let mut bytes = fs::read(&wal_path).unwrap();
     let physical_len = |offset: usize| {
@@ -811,13 +777,7 @@ fn test_earlier_wal_corrupt_tail_fails_open_when_newer_wal_exists() {
         db.simulate_crash();
     }
 
-    let mut wal_files: Vec<_> = fs::read_dir(&path)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|ext| ext == "wal"))
-        .collect();
-    wal_files.sort();
+    let wal_files = sorted_wal_paths(&path);
     assert_eq!(wal_files.len(), 1, "test setup should leave one active WAL");
     let earlier_wal = wal_files[0].clone();
     let earlier_num = earlier_wal
