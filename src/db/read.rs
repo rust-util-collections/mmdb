@@ -570,6 +570,51 @@ mod tests {
     }
 
     #[test]
+    fn uncached_large_reads_allocate_one_value_sized_buffer() {
+        use crate::{CompressionType, test_alloc::count_allocated};
+
+        let payload = vec![0x73; 1 << 20];
+        for codec in [
+            CompressionType::None,
+            CompressionType::Lz4,
+            CompressionType::Zstd,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = DB::open(DbOptions::default().with_compression(codec), dir.path()).unwrap();
+            db.ingest_sorted([(b"blob", &payload)]).unwrap();
+            let opts = ReadOptions::default().with_fill_cache(false);
+            let (value, allocated) =
+                count_allocated(|| db.get_pinned_with_options(&opts, b"blob").unwrap().unwrap());
+            assert!(
+                allocated < payload.len() + (64 << 10),
+                "{codec:?}: {allocated} bytes"
+            );
+            let (owned, owned_bytes) =
+                count_allocated(|| db.get_with_options(&opts, b"blob").unwrap().unwrap());
+            assert!(
+                owned_bytes < payload.len() + (64 << 10),
+                "{codec:?}: {owned_bytes} bytes"
+            );
+            db.close().unwrap();
+            assert_eq!(value.as_ref(), payload);
+            assert_eq!(owned, payload);
+        }
+    }
+
+    #[test]
+    fn uncached_pin_for_one_of_two_wide_rows_keeps_only_its_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(DbOptions::default().with_block_size(4 << 20), dir.path()).unwrap();
+        let payload = vec![0x65; 1 << 20];
+        db.ingest_sorted([(b"a", &payload), (b"b", &payload)])
+            .unwrap();
+        let options = ReadOptions::default().with_fill_cache(false);
+        let pin = db.get_pinned_with_options(&options, b"a").unwrap().unwrap();
+        assert_eq!(pin.sst_backing_charge().unwrap().1, payload.len());
+        assert_eq!(pin.as_ref(), payload);
+    }
+
+    #[test]
     fn warm_point_reads_do_not_allocate_the_result_value() {
         let dir = tempfile::tempdir().unwrap();
         let db = DB::open(DbOptions::default(), dir.path()).unwrap();

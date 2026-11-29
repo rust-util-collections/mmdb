@@ -2,7 +2,7 @@
 mod iterator;
 pub use iterator::TableIterator;
 
-use std::{borrow::Cow, cmp::Ordering, fs::File, io, ops::Deref, path::Path, sync::Arc};
+use std::{borrow::Cow, cmp::Ordering, fs::File, io, ops::Range, path::Path, sync::Arc};
 
 #[cfg(not(unix))]
 use parking_lot::Mutex;
@@ -108,23 +108,6 @@ impl Drop for ScratchCapGuard<'_> {
     fn drop(&mut self) {
         if self.0.capacity() > COLD_SCRATCH_MAX_CAP {
             *self.0 = Vec::new();
-        }
-    }
-}
-
-enum ColdBlockBytes<'a> {
-    Borrowed(&'a [u8]),
-    Owned(Vec<u8>),
-}
-
-impl Deref for ColdBlockBytes<'_> {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(bytes) => bytes,
-            Self::Owned(bytes) => bytes,
         }
     }
 }
@@ -853,29 +836,40 @@ impl TableReader {
     }
 
     #[inline]
-    fn project_cold_match<V: PointValue>(
-        data: &[u8],
-        matched: ColdLocateMatch,
+    fn project_cold_match<V>(
+        located: Option<ColdLocateMatch>,
         covering_tombstone_seq: SequenceNumber,
-        pin: impl FnOnce() -> PinnedSlice,
+        project: impl FnOnce(Range<usize>) -> V,
     ) -> Result<Option<(Option<V>, SequenceNumber)>> {
-        let value = &data[matched.value_start..matched.value_start + matched.value_len];
-        Ok(Some((
-            match matched.value_type {
-                ValueType::Value => {
-                    if covering_tombstone_seq > matched.entry_seq {
-                        None
-                    } else {
-                        Some(V::project(value, pin))
-                    }
-                }
-                ValueType::Deletion => None,
-                ValueType::RangeDeletion => {
-                    return Err(Error::corruption("range deletion in point data block"));
-                }
-            },
-            matched.entry_seq,
-        )))
+        let Some(matched) = located else {
+            return Ok(None);
+        };
+        let value = match matched.value_type {
+            ValueType::Value if covering_tombstone_seq <= matched.entry_seq => Some(project(
+                matched.value_start..matched.value_start + matched.value_len,
+            )),
+            ValueType::Value | ValueType::Deletion => None,
+            ValueType::RangeDeletion => {
+                return Err(Error::corruption("range deletion in point data block"));
+            }
+        };
+        Ok(Some((value, matched.entry_seq)))
+    }
+
+    fn project_cached_match<V: PointValue>(
+        block: &Block,
+        located: Option<ColdLocateMatch>,
+        covering_tombstone_seq: SequenceNumber,
+    ) -> Result<Option<(Option<V>, SequenceNumber)>> {
+        Self::project_cold_match(located, covering_tombstone_seq, |range| {
+            V::project(&block.data()[range.clone()], || {
+                PinnedSlice::from_block(
+                    block.data_arc().clone(),
+                    range.start as u32,
+                    range.len() as u32,
+                )
+            })
+        })
     }
 
     #[inline]
@@ -922,21 +916,7 @@ impl TableReader {
                     )
                     .ctx()?;
                     data_entry.mark_data_ordered();
-                    return match located {
-                        Some(m) => Self::project_cold_match(
-                            block.data(),
-                            m,
-                            covering_tombstone_seq,
-                            || {
-                                PinnedSlice::from_block(
-                                    block.data_arc().clone(),
-                                    m.value_start as u32,
-                                    m.value_len as u32,
-                                )
-                            },
-                        ),
-                        None => Ok(None),
-                    };
+                    return Self::project_cached_match(block, located, covering_tombstone_seq);
                 }
                 Some((_, _)) => {
                     return Err(Error::corruption("SST block role mismatch")).ctx();
@@ -962,21 +942,7 @@ impl TableReader {
                             ValidatedKind::DataOrdered,
                         );
                     }
-                    return match located {
-                        Some(m) => Self::project_cold_match(
-                            block.data(),
-                            m,
-                            covering_tombstone_seq,
-                            || {
-                                PinnedSlice::from_block(
-                                    block.data_arc().clone(),
-                                    m.value_start as u32,
-                                    m.value_len as u32,
-                                )
-                            },
-                        ),
-                        None => Ok(None),
-                    };
+                    return Self::project_cached_match(&block, located, covering_tombstone_seq);
                 }
             }
         }
@@ -1009,18 +975,7 @@ impl TableReader {
                     ValidatedKind::DataOrdered,
                 );
             }
-            return match located {
-                Some(m) => {
-                    Self::project_cold_match(block.data(), m, covering_tombstone_seq, || {
-                        PinnedSlice::from_block(
-                            block.data_arc().clone(),
-                            m.value_start as u32,
-                            m.value_len as u32,
-                        )
-                    })
-                }
-                None => Ok(None),
-            };
+            return Self::project_cached_match(&block, located, covering_tombstone_seq);
         }
 
         self.point_in_uncached_data_block(
@@ -1043,11 +998,19 @@ impl TableReader {
         covering_tombstone_seq: SequenceNumber,
     ) -> Result<Option<(Option<V>, SequenceNumber)>> {
         let run = |raw_buf: &mut Vec<u8>| -> Result<Option<(Option<V>, SequenceNumber)>> {
-            let _cap_guard = ScratchCapGuard(raw_buf);
-            let bytes = Self::read_block_data_into(&self.file, handle, _cap_guard.0).ctx()?;
-            let (restart_offset, num_restarts) = validate_block_restarts(&bytes).ctx()?;
+            let scratch = ScratchCapGuard(raw_buf);
+            let codec = Self::read_block_raw_and_verify(&self.file, handle, scratch.0).ctx()?;
+            let mut decompressed;
+            let bytes = match codec {
+                CompressionType::None => &mut *scratch.0,
+                _ => {
+                    decompressed = Self::decompress_block_slice(codec, scratch.0).ctx()?;
+                    &mut decompressed
+                }
+            };
+            let (restart_offset, num_restarts) = validate_block_restarts(bytes).ctx()?;
             let located = validate_point_block_bytes_and_locate(
-                &bytes,
+                bytes,
                 restart_offset,
                 num_restarts,
                 first_key,
@@ -1056,14 +1019,13 @@ impl TableReader {
                 seek_key,
             )
             .ctx()?;
-            match located {
-                Some(m) => Self::project_cold_match(&bytes, m, covering_tombstone_seq, || {
-                    PinnedSlice::from_inline(
-                        bytes[m.value_start..m.value_start + m.value_len].to_vec(),
-                    )
-                }),
-                None => Ok(None),
-            }
+            Self::project_cold_match(located, covering_tombstone_seq, |range| {
+                // A large value may consume its disposable block. Bound the
+                // retained overhead even when a Vec has spare capacity.
+                let transfer = range.len() > COLD_SCRATCH_MAX_CAP
+                    && bytes.capacity() - range.len() <= COLD_SCRATCH_MAX_CAP;
+                V::project_uncached(bytes, range, transfer)
+            })
         };
 
         COLD_BLOCK_SCRATCH
@@ -1745,18 +1707,6 @@ impl TableReader {
                     .ctx()
             }
             CompressionType::None => Ok(data.to_vec()),
-        }
-    }
-
-    fn read_block_data_into<'a>(
-        file: &SstFile,
-        handle: &BlockHandle,
-        raw_buf: &'a mut Vec<u8>,
-    ) -> Result<ColdBlockBytes<'a>> {
-        let compression_type = Self::read_block_raw_and_verify(file, handle, raw_buf)?;
-        match compression_type {
-            CompressionType::None => Ok(ColdBlockBytes::Borrowed(raw_buf.as_slice())),
-            _ => Self::decompress_block_slice(compression_type, raw_buf).map(ColdBlockBytes::Owned),
         }
     }
 
