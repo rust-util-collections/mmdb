@@ -46,8 +46,9 @@ by this invocation.
      recorded inputs or focused tests, checking operation counts and controls.
    - single subsystem → targeted `--lib <filter>` plus the integration binary
      covering any public behavior change (`integration`, `read_only`,
-     `shared_cache`, `grouped_reads`, `lazy_delete`, `bidi_debug`, `e2e_scenarios`, or
-     `proptest_db`). Confirm a named filter ran the intended test;
+     `shared_cache`, `grouped_reads`, `lazy_delete`, `bidi_debug`,
+     `e2e_scenarios`, `proptest_db`, or `cold_read_and_options`). Confirm a
+     named filter ran the intended test;
    - WAL / MANIFEST / flush / interrupted-write recovery →
      `cargo +stable test --test crash_recovery`;
    - `src/memtable/` arena or skiplist `unsafe` → when `cargo +nightly miri` is
@@ -119,6 +120,7 @@ cargo +stable test --test lazy_delete
 cargo +stable test --test shared_cache
 cargo +stable test --test grouped_reads
 cargo +stable test --test read_only
+cargo +stable test --test cold_read_and_options
 ```
 
 Notes on gate execution:
