@@ -87,7 +87,12 @@ db.put_with_options(&options, b"draft", b"hello")?;
 ```
 
 Pass the same options to `db.write_with_options(&options, batch)` for an
-atomic batch. Use `close()` to receive shutdown errors. `Drop` attempts a
+atomic batch. `db.write_and_snapshot(&options, batch)` registers an
+`ArcSnapshot` at the batch's committed sequence in the same lock acquisition,
+and `db.write_with_report(&options, batch)` (or
+`db.write_and_snapshot_with_report`) returns a `WriteReport` with the shared
+`group_id`, `is_leader` flag, queue wait, and leader WAL/memtable durations.
+Use `close()` to receive shutdown errors. `Drop` attempts a
 WAL sync and cannot report failure. [Write and flush implementation](architecture/writes.md)
 
 ### Batch limits
@@ -116,8 +121,9 @@ returns zero on a usable writable handle. [Ingestion and snapshot visibility](ar
 |---|---|
 | Own a copy of a value | `get` returns `Option<Vec<u8>>`. A missing or deleted key yields `None`. |
 | Test whether a key is visible | `contains_key` checks existence without copying the value. |
+| Borrow stored bytes for one callback | `with_value` passes `Option<&[u8]>` to a closure without copying uncached uncompressed SST blocks or retaining a pin afterward. |
 | Borrow stored bytes beyond the read call | `get_pinned` returns `Option<PinnedSlice>`. A nonempty pin can retain a whole SST block or memtable through eviction, flush, and close. `into_vec()` lets the caller keep only the value bytes. |
-| Read several keys at one sequence | `get_many_pinned` returns one slot per input key in input order. Duplicates occupy separate slots. Any lookup error fails the call. |
+| Read several keys at one sequence | `get_many_pinned` (or `get_many_pinned_into` for caller-provided slots) returns one slot per input key in input order. Duplicates occupy separate slots. Any lookup error fails the call. |
 
 ### Snapshots and grouped reads
 

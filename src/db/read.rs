@@ -8,6 +8,7 @@ use crate::{
     types::MAX_GROUPED_READ_KEYS,
 };
 use smallvec::SmallVec;
+use std::ops::ControlFlow;
 
 pub(super) struct ReadState {
     /// Whether this handle was opened without write capability.
@@ -65,6 +66,98 @@ impl ReadState {
         Ok(value)
     }
 
+    pub(super) fn with_value<R>(
+        &self,
+        options: &ReadOptions<'_>,
+        key: &[u8],
+        f: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> Result<R> {
+        let sv = self.get_super_version();
+        self.check_usable().ctx()?;
+        let sequence = self.resolve_read_sequence(&sv, options.snapshot)?;
+        let mut tomb_seq = self.max_covering_tombstone_seq(
+            key,
+            sequence,
+            &sv.active_memtable,
+            &sv.immutable_memtables,
+        );
+
+        for mem in std::iter::once(&sv.active_memtable).chain(&sv.immutable_memtables) {
+            if !mem.is_empty()
+                && let Some((value, _seq)) = mem.borrow_point_value(key, sequence, tomb_seq)
+            {
+                if let Some(bytes) = value {
+                    self.stats.record_read((key.len() + bytes.len()) as u64);
+                }
+                return Ok(f(value));
+            }
+        }
+        if tomb_seq > 0 {
+            return Ok(f(None));
+        }
+
+        let fill_index_cache = options.effective_fill_index_cache();
+        let mut probe = PointProbe::new(key, sequence);
+        let mut visitor = Some(f);
+        let version = &sv.version;
+        for level in 0..version.num_levels {
+            let files = version.level_files(level);
+            for reader in version.range_readers(level) {
+                if !reader
+                    .range_deletion_bounds()
+                    .is_some_and(|(begin, end)| begin <= key && key < end)
+                {
+                    continue;
+                }
+                #[cfg(test)]
+                tests::RANGE_DIRECTORY_SEARCHES.with(|n| n.set(n.get() + 1));
+                tomb_seq = tomb_seq.max(
+                    reader
+                        .covering_sequence(key, sequence, options.fill_cache)
+                        .ctx()?,
+                );
+            }
+            let candidates = if level == 0 {
+                files
+            } else {
+                let end = files.partition_point(|f| types::user_key(&f.meta.smallest_key) <= key);
+                &files[end.saturating_sub(1)..end]
+            };
+            for file in candidates {
+                if key < types::user_key(&file.meta.smallest_key)
+                    || key > types::user_key(&file.meta.largest_key)
+                {
+                    continue;
+                }
+                if let ControlFlow::Break(out) = file
+                    .reader
+                    .visit_point_with_probe(
+                        &mut probe,
+                        tomb_seq,
+                        options.fill_cache,
+                        fill_index_cache,
+                        |value, _seq| {
+                            if level >= 2
+                                && self.stats.record_l2_read_sample(level)
+                                && !self.read_only
+                            {
+                                self.check_read_compaction();
+                            }
+                            if let Some(bytes) = value {
+                                self.stats.record_read((key.len() + bytes.len()) as u64);
+                            }
+                            visitor.take().expect("visitor invoked once")(value)
+                        },
+                    )
+                    .ctx()?
+                {
+                    return Ok(out);
+                }
+            }
+        }
+        Ok(visitor.take().expect("visitor not yet invoked")(None))
+    }
+
     pub(super) fn grouped_point_lookup(
         &self,
         options: &ReadOptions<'_>,
@@ -73,8 +166,37 @@ impl ReadState {
         if let [key] = keys {
             return Ok(vec![self.point_lookup(options, key)?]);
         }
+        self.check_usable().ctx()?;
+        if keys.len() > MAX_GROUPED_READ_KEYS {
+            return Err(Error::invalid_argument(format!(
+                "grouped reads support at most {MAX_GROUPED_READ_KEYS} keys"
+            )));
+        }
+        let mut values: Vec<_> = (0..keys.len()).map(|_| None).collect();
+        self.grouped_point_lookup_into(options, keys, &mut values)?;
+        Ok(values)
+    }
+
+    pub(super) fn grouped_point_lookup_into(
+        &self,
+        options: &ReadOptions<'_>,
+        keys: &[&[u8]],
+        out: &mut [Option<PinnedSlice>],
+    ) -> Result<()> {
+        out.fill_with(|| None);
+        if let ([key], [slot]) = (keys, &mut *out) {
+            *slot = self.point_lookup(options, key)?;
+            return Ok(());
+        }
         let view = self.get_super_version();
         self.check_usable().ctx()?;
+        if out.len() != keys.len() {
+            return Err(Error::invalid_argument(format!(
+                "grouped output slice length ({}) does not match keys length ({})",
+                out.len(),
+                keys.len()
+            )));
+        }
         if keys.len() > MAX_GROUPED_READ_KEYS {
             return Err(Error::invalid_argument(format!(
                 "grouped reads support at most {MAX_GROUPED_READ_KEYS} keys"
@@ -85,14 +207,13 @@ impl ReadState {
         let mut slots: SmallVec<[usize; MAX_GROUPED_READ_KEYS]> = (0..keys.len()).collect();
         slots.sort_unstable_by_key(|&slot| keys[slot]);
         let mut blocks = GroupedPointBlocks::default();
-        let mut values: Vec<_> = (0..keys.len()).map(|_| None).collect();
         let mut returned_bytes = 0;
         for run in slots.chunk_by(|&a, &b| keys[a] == keys[b]) {
             let (&first, duplicates) = run.split_first().expect("nonempty key run");
             let key = keys[first];
             let mut probe = PointProbe::new(key, sequence);
             let value =
-                self.point_lookup_in_view(&view, options, key, sequence, |file, tomb_seq| {
+                match self.point_lookup_in_view(&view, options, key, sequence, |file, tomb_seq| {
                     file.reader.grouped_point_value(
                         file.meta.number,
                         &mut probe,
@@ -101,19 +222,25 @@ impl ReadState {
                         fill_index_cache,
                         &mut blocks,
                     )
-                })?;
+                }) {
+                    Ok(value) => value,
+                    Err(err) => {
+                        out.fill_with(|| None);
+                        return Err(err);
+                    }
+                };
             if let Some(pin) = &value {
                 returned_bytes += ((key.len() + pin.len()) * run.len()) as u64;
                 for &slot in duplicates {
-                    values[slot] = Some(pin.repin());
+                    out[slot] = Some(pin.repin());
                 }
             }
-            values[first] = value;
+            out[first] = value;
         }
         if returned_bytes != 0 {
             self.stats.record_read(returned_bytes);
         }
-        Ok(values)
+        Ok(())
     }
 
     fn point_lookup_in_view<V: PointValue>(
@@ -788,5 +915,152 @@ mod tests {
             allocated, 0,
             "steady-state step_prev allocated {allocated} bytes"
         );
+    }
+
+    #[test]
+    fn with_value_borrows_without_allocating_and_supports_reentrant_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        let payload = vec![0x5au8; 2048];
+        db.put(b"mem_key", &payload).unwrap();
+        // Prime the current thread's ArcSwap debt slot once before counting.
+        assert_eq!(
+            db.with_value(&ReadOptions::default(), b"mem_key", |v| v.unwrap().len())
+                .unwrap(),
+            payload.len()
+        );
+
+        let (len, mem_alloc) = crate::test_alloc::count_allocated(|| {
+            db.with_value(&ReadOptions::default(), b"mem_key", |v| v.unwrap().len())
+                .unwrap()
+        });
+        assert_eq!(len, payload.len());
+        assert_eq!(
+            mem_alloc, 0,
+            "memtable with_value allocated {mem_alloc} bytes"
+        );
+
+        db.ingest_sorted([
+            (b"sst_a".as_slice(), payload.as_slice()),
+            (b"sst_b", b"two"),
+        ])
+        .unwrap();
+        let cold_opts = ReadOptions::default()
+            .with_fill_cache(false)
+            .with_fill_index_cache(true);
+        // Prime index leaf + thread-local cold scratch once.
+        assert_eq!(
+            db.with_value(&cold_opts, b"sst_a", |v| v.unwrap().len())
+                .unwrap(),
+            payload.len()
+        );
+        let (cold_len, cold_alloc) = crate::test_alloc::count_allocated(|| {
+            db.with_value(&cold_opts, b"sst_a", |v| v.unwrap().len())
+                .unwrap()
+        });
+        assert_eq!(cold_len, payload.len());
+        assert_eq!(
+            cold_alloc, 0,
+            "cold SST with_value allocated {cold_alloc} bytes"
+        );
+
+        // Re-entrant cold and warm reads inside the visitor closure must neither
+        // panic on COLD_BLOCK_SCRATCH nor deadlock on BlockCache shard locks.
+        let nested_cold = db
+            .with_value(&cold_opts, b"sst_a", |outer| {
+                let inner = db
+                    .with_value(&cold_opts, b"sst_b", |v| v.unwrap().to_vec())
+                    .unwrap();
+                (outer.unwrap().len(), inner)
+            })
+            .unwrap();
+        assert_eq!(nested_cold, (payload.len(), b"two".to_vec()));
+
+        // Warm the block cache, verify 0-byte allocation and re-entrant miss/insert.
+        assert_eq!(
+            db.with_value(&ReadOptions::default(), b"sst_a", |v| v.unwrap().len())
+                .unwrap(),
+            payload.len()
+        );
+        let (warm_len, warm_alloc) = crate::test_alloc::count_allocated(|| {
+            db.with_value(&ReadOptions::default(), b"sst_a", |v| v.unwrap().len())
+                .unwrap()
+        });
+        assert_eq!(warm_len, payload.len());
+        assert_eq!(
+            warm_alloc, 0,
+            "warm SST with_value allocated {warm_alloc} bytes"
+        );
+        let nested_warm = db
+            .with_value(&ReadOptions::default(), b"sst_a", |outer| {
+                let inner = db.get(b"sst_b").unwrap().unwrap();
+                (outer.unwrap()[0], inner)
+            })
+            .unwrap();
+        assert_eq!(nested_warm, (0x5a, b"two".to_vec()));
+    }
+
+    #[test]
+    fn write_and_snapshot_and_report_capture_atomic_view_and_group_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(DB::open(DbOptions::default(), dir.path()).unwrap());
+        let sync_opts = WriteOptions::default().with_durability(DurabilityMode::WalSync);
+
+        let (empty_snap, empty_rep) = db
+            .write_and_snapshot_with_report(&sync_opts, WriteBatch::new())
+            .unwrap();
+        assert_eq!(empty_rep.group_id, 0);
+        assert_eq!(empty_rep.group_size, 0);
+        assert!(!empty_rep.is_leader);
+        assert_eq!(empty_snap.sequence(), 0);
+
+        let mut b1 = WriteBatch::new();
+        b1.put(b"k", b"v1");
+        let (snap1, rep1) = db.write_and_snapshot_with_report(&sync_opts, b1).unwrap();
+        assert!(rep1.group_id >= 1);
+        assert_eq!(rep1.group_size, 1);
+        assert!(rep1.is_leader);
+        assert_eq!(rep1.sequence, snap1.sequence());
+        assert!(rep1.wal_sync > Duration::ZERO);
+
+        db.put(b"k", b"v2").unwrap();
+        db.flush().unwrap();
+        db.compact().unwrap();
+        assert_eq!(snap1.get(b"k").unwrap().as_deref(), Some(b"v1".as_slice()));
+        assert_eq!(db.get(b"k").unwrap().as_deref(), Some(b"v2".as_slice()));
+        drop(snap1);
+
+        // Concurrent writers must attribute shared groups consistently:
+        // every group_id has exactly one leader and matching group_size.
+        let threads = 8usize;
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let sync_opts_ref = &sync_opts;
+        let reports: Vec<WriteReport> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..threads)
+                .map(|i| {
+                    let db = Arc::clone(&db);
+                    let barrier = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        let mut batch = WriteBatch::new();
+                        batch.put(format!(" concurrent_{i}").as_bytes(), b"val");
+                        barrier.wait();
+                        db.write_with_report(sync_opts_ref, batch).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let mut by_group = std::collections::BTreeMap::<u64, Vec<WriteReport>>::new();
+        for rep in reports {
+            assert!(rep.group_id > rep1.group_id);
+            by_group.entry(rep.group_id).or_default().push(rep);
+        }
+        for (_, members) in by_group {
+            let leaders = members.iter().filter(|m| m.is_leader).count();
+            assert_eq!(leaders, 1);
+            for m in &members {
+                assert_eq!(m.group_size, members.len());
+            }
+        }
     }
 }

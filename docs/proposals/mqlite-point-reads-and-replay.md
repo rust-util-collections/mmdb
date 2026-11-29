@@ -79,6 +79,25 @@ version and failure atomicity for duplicate, missing and wrong-level
 deletions. The before counts above follow from the original loops. The
 new input visit counts come from the regression. [Install checks](../../src/compaction/leveled.rs) · [Version edit tests](../../src/manifest/version_set.rs)
 
+## Sharded Clock block cache, zero-copy point borrows and fused commit snapshots
+
+For SQL workloads that layer a row cache over MMDB, the native engine also adds:
+
+- **Sharded Clock `BlockCachePool` and in-place point borrows:** replaces `moka`
+  background maintenance with cache-line-padded Clock shards, skips unpinned
+  probe work via a 64-bit file mask, caches `(part, idx)` ordered-block bound
+  verification, and borrows warm index leaves and `DataOrdered` blocks in place.
+- **Bounded scan pruning and zero-allocation reverse stepping:** skips empty or
+  range-disjoint memtables and L1+ levels, infers shared prefixes from
+  `[lower, upper)` bounds when no explicit prefix is supplied, and reuses
+  backward scratch buffers across `DBIterator::step_prev`.
+- **Zero-allocation point/group reads and fused commit snapshots:** `DB::with_value`
+  borrows visible bytes directly from memtables, warm cached blocks or
+  `COLD_BLOCK_SCRATCH` without allocating result vectors; `DB::get_many_pinned_into`
+  populates caller-provided slots; and `DB::write_and_snapshot` / `WriteReport`
+  register the post-commit `ArcSnapshot` and optional group-commit timings in a
+  single write-lock acquisition.
+
 The figures measure operations and allocations on these paths. Native cache
 hits, SQL row-cache hits and competing engines have different work profiles.
 SQL throughput and scheduled end-to-end p99 require a separate comparison.

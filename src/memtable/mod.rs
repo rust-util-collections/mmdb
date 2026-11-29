@@ -518,6 +518,21 @@ impl MemTable {
         self.inner.same_key_metadata(key)
     }
 
+    pub(crate) fn borrow_point_value<'a>(
+        &'a self,
+        key: &[u8],
+        sequence: SequenceNumber,
+        covering_tombstone_seq: SequenceNumber,
+    ) -> Option<(Option<&'a [u8]>, SequenceNumber)> {
+        let (value, seq) = self.inner.get_ref_with_seq(key, sequence)?;
+        let visible = if covering_tombstone_seq > seq {
+            None
+        } else {
+            value
+        };
+        Some((visible, seq))
+    }
+
     pub(crate) fn point_value<V: crate::pinned::PointValue>(
         self: &Arc<Self>,
         key: &[u8],

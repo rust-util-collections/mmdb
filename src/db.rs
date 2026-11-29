@@ -23,7 +23,7 @@ use std::{
         atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arc_swap::ArcSwap;
@@ -206,7 +206,10 @@ impl SnapshotList {
 
     fn release(&self, seq: SequenceNumber) {
         let mut v = self.snapshots.lock();
-        if let Some(pos) = v.iter().position(|&s| s == seq) {
+        if v.last() == Some(&seq) {
+            v.pop();
+            self.count.store(v.len(), Ordering::Relaxed);
+        } else if let Some(pos) = v.iter().rposition(|&s| s == seq) {
             v.swap_remove(pos);
             self.count.store(v.len(), Ordering::Relaxed);
         }
@@ -233,14 +236,50 @@ const STATE_DONE: u8 = 1 << 3;
 
 type WriteGroup = smallvec::SmallVec<[*mut WriteRequest; 16]>;
 
+/// Group-commit identity and stage timings for an opt-in reported write.
+///
+/// Returned by [`DB::write_with_report`] and [`DB::write_and_snapshot_with_report`].
+/// Ordinary writes do not sample wall-clock timers unless at least one batch
+/// in the group requested a report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteReport {
+    /// Non-zero monotonically increasing identifier shared by all batches
+    /// committed in the same write group, or `0` for an empty no-op batch.
+    pub group_id: u64,
+    /// Number of batches admitted and applied in this write group (`0` for an empty batch).
+    pub group_size: usize,
+    /// `true` when this caller drove the group commit (`false` for followers
+    /// and for empty no-op batches). Counting `wal_sync` only when `is_leader`
+    /// is `true` (or deduplicating by `group_id`) avoids overcounting shared syncs.
+    pub is_leader: bool,
+    /// Highest sequence number assigned to this caller's batch, or the
+    /// current committed sequence for an empty batch.
+    pub sequence: SequenceNumber,
+    /// Time spent waiting in the group-commit queue before completion or
+    /// promotion to leader.
+    pub queue_wait: Duration,
+    /// Leader time spent encoding and buffering WAL records (plus OS-buffer
+    /// flush when `WalSync` is not used) for this group.
+    pub wal_append: Duration,
+    /// Leader time spent inside `sync_data` (`fdatasync`) when the group
+    /// requested durable WAL sync, or [`Duration::ZERO`] otherwise.
+    pub wal_sync: Duration,
+    /// Leader time spent applying the group's batches to the active memtable.
+    pub memtable_apply: Duration,
+}
+
 /// A pending write request for group commit.
 struct WriteRequest {
     batch: WriteBatch,
     kind: WriteRequestKind,
     no_slowdown: bool,
     durability: DurabilityMode,
+    wants_snapshot: bool,
+    wants_report: bool,
     waiter: Option<thread::Thread>,
     result: Option<Result<()>>,
+    snapshot: Option<ArcSnapshot>,
+    report: Option<WriteReport>,
     state: AtomicU8,
 }
 
@@ -864,6 +903,7 @@ pub struct DB {
     /// Write queue and condvar for group commit.
     write_queue: Mutex<WriteQueueState>,
     write_cv: Condvar,
+    next_write_group_id: AtomicU64,
     flush_queue: Arc<FlushQueue>,
     flush_worker: Mutex<Option<JoinHandle<()>>>,
     synced_wal_seq: AtomicU64,
@@ -2195,6 +2235,7 @@ impl DB {
                 leader_active: false,
             }),
             write_cv: Condvar::new(),
+            next_write_group_id: AtomicU64::new(1),
             flush_queue: flush_queue.clone(),
             flush_worker: Mutex::new(None),
             synced_wal_seq: AtomicU64::new(max_sequence),
@@ -2312,12 +2353,85 @@ impl DB {
         self.write_batch_inner(batch, write_options)
     }
 
+    /// Apply `batch` with `write_options` and return group-commit identity and timings.
+    pub fn write_with_report(
+        &self,
+        write_options: &WriteOptions,
+        batch: WriteBatch,
+    ) -> Result<WriteReport> {
+        self.check_writable().ctx()?;
+        batch.check_valid().ctx()?;
+        if batch.is_empty() {
+            return Ok(WriteReport {
+                sequence: self.read.current_sequence(),
+                ..WriteReport::default()
+            });
+        }
+        let (_, report) = self.write_batch_full(batch, write_options, false, true)?;
+        Ok(report.expect("reported write populates WriteReport"))
+    }
+
+    /// Apply `batch` and atomically register an [`ArcSnapshot`] at the batch's
+    /// committed sequence under the same write-lock acquisition (or at the
+    /// current committed sequence when `batch` is empty).
+    pub fn write_and_snapshot(
+        &self,
+        write_options: &WriteOptions,
+        batch: WriteBatch,
+    ) -> Result<ArcSnapshot> {
+        self.check_writable().ctx()?;
+        batch.check_valid().ctx()?;
+        if batch.is_empty() {
+            return Ok(self.arc_snapshot());
+        }
+        let (snapshot, _) = self.write_batch_full(batch, write_options, true, false)?;
+        Ok(snapshot.expect("snapshot write populates ArcSnapshot"))
+    }
+
+    /// Apply `batch`, register an [`ArcSnapshot`] at its committed sequence,
+    /// and return the group-commit report from one write-lock acquisition.
+    pub fn write_and_snapshot_with_report(
+        &self,
+        write_options: &WriteOptions,
+        batch: WriteBatch,
+    ) -> Result<(ArcSnapshot, WriteReport)> {
+        self.check_writable().ctx()?;
+        batch.check_valid().ctx()?;
+        if batch.is_empty() {
+            let snapshot = self.arc_snapshot();
+            let sequence = snapshot.sequence();
+            return Ok((
+                snapshot,
+                WriteReport {
+                    sequence,
+                    ..WriteReport::default()
+                },
+            ));
+        }
+        let (snapshot, report) = self.write_batch_full(batch, write_options, true, true)?;
+        Ok((
+            snapshot.expect("snapshot write populates ArcSnapshot"),
+            report.expect("reported write populates WriteReport"),
+        ))
+    }
+
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.get_with_options(&ReadOptions::default(), key)
     }
 
     pub fn get_with_options(&self, options: &ReadOptions, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.read.point_lookup(options, key)
+    }
+
+    /// Borrow the visible value bytes for `key` inside `f` without copying uncached
+    /// uncompressed SST blocks or retaining a [`PinnedSlice`] after `f` returns.
+    pub fn with_value<R>(
+        &self,
+        options: &ReadOptions<'_>,
+        key: &[u8],
+        f: impl FnOnce(Option<&[u8]>) -> R,
+    ) -> Result<R> {
+        self.read.with_value(options, key, f)
     }
 
     /// Look up a visible value and retain its backing memory.
@@ -2375,6 +2489,19 @@ impl DB {
         keys: &[&[u8]],
     ) -> Result<Vec<Option<PinnedSlice>>> {
         self.read.grouped_point_lookup(options, keys)
+    }
+
+    /// Read up to [`MAX_GROUPED_READ_KEYS`](crate::MAX_GROUPED_READ_KEYS) keys
+    /// at one sequence into caller-provided `out` slots without allocating a
+    /// result vector. `out.len()` must equal `keys.len()`. On error, every
+    /// slot in `out` is cleared to `None`.
+    pub fn get_many_pinned_into(
+        &self,
+        options: &ReadOptions<'_>,
+        keys: &[&[u8]],
+        out: &mut [Option<PinnedSlice>],
+    ) -> Result<()> {
+        self.read.grouped_point_lookup_into(options, keys, out)
     }
 
     /// Create a forward iterator over the entire database.
@@ -3388,9 +3515,27 @@ impl DB {
     }
 
     fn write_batch_inner(&self, batch: WriteBatch, write_options: &WriteOptions) -> Result<()> {
+        self.write_batch_full(batch, write_options, false, false)
+            .map(|_| ())
+    }
+
+    fn write_batch_full(
+        &self,
+        batch: WriteBatch,
+        write_options: &WriteOptions,
+        wants_snapshot: bool,
+        wants_report: bool,
+    ) -> Result<(Option<ArcSnapshot>, Option<WriteReport>)> {
         batch.check_valid().ctx()?;
         if batch.is_empty() {
-            return Ok(());
+            let snapshot = wants_snapshot.then(|| self.arc_snapshot());
+            let report = wants_report.then(|| WriteReport {
+                sequence: snapshot
+                    .as_ref()
+                    .map_or_else(|| self.read.current_sequence(), ArcSnapshot::sequence),
+                ..WriteReport::default()
+            });
+            return Ok((snapshot, report));
         }
 
         self.flush_queue.check_capacity(
@@ -3408,8 +3553,12 @@ impl DB {
             kind: WriteRequestKind::Batch,
             no_slowdown: write_options.no_slowdown,
             durability: write_options.durability,
+            wants_snapshot,
+            wants_report,
             waiter: None,
             result: None,
+            snapshot: None,
+            report: None,
             state: AtomicU8::new(REQ_QUEUED),
         })
     }
@@ -3426,10 +3575,15 @@ impl DB {
             no_slowdown: false,
             batch: WriteBatch::new(),
             durability: DurabilityMode::DisableWal,
+            wants_snapshot: false,
+            wants_report: false,
             waiter: None,
             result: None,
+            snapshot: None,
+            report: None,
             state: AtomicU8::new(REQ_QUEUED),
         })
+        .map(|_| ())
     }
 
     fn complete_write_group(
@@ -3462,7 +3616,10 @@ impl DB {
         }
     }
 
-    fn enqueue_write(&self, mut req: WriteRequest) -> Result<()> {
+    fn enqueue_write(
+        &self,
+        mut req: WriteRequest,
+    ) -> Result<(Option<ArcSnapshot>, Option<WriteReport>)> {
         let spin_limit: u32 = if req.durability == DurabilityMode::WalSync
             || matches!(req.kind, WriteRequestKind::WalFence { .. })
         {
@@ -3470,6 +3627,7 @@ impl DB {
         } else {
             384
         };
+        let wants_report = req.wants_report;
         let payload_len = req.batch.payload.len();
         let req_ptr = &raw mut req;
 
@@ -3479,6 +3637,7 @@ impl DB {
         // queue plus `req_ptr` fits within the group byte cap). Otherwise register
         // our `Thread` handle, enqueue, and wait without re-locking on completion.
         let mut wake_head: Option<thread::Thread> = None;
+        let mut wait_start: Option<Instant> = None;
         let initial_group = {
             let mut wq = self.write_queue.lock();
             if !wq.leader_active
@@ -3489,6 +3648,9 @@ impl DB {
                 wq.queue.push_back(req_ptr);
                 Some(wq.drain_group(self.options.write_buffer_size))
             } else {
+                if wants_report {
+                    wait_start = Some(Instant::now());
+                }
                 // SAFETY: `req` has not been shared yet; we hold `wq` before pushing `req_ptr`.
                 unsafe {
                     (*req_ptr).waiter = Some(thread::current());
@@ -3504,6 +3666,7 @@ impl DB {
             t.unpark();
         }
 
+        let mut queue_wait = Duration::ZERO;
         let batch_group = match initial_group {
             Some(group) => group,
             None => {
@@ -3567,8 +3730,16 @@ impl DB {
                         crate::profile::timed!(queue_wait_ns, queue_wakeups, thread::park());
                     }
                 }
+                if let Some(start) = wait_start {
+                    queue_wait = start.elapsed();
+                }
                 if completed {
-                    return req.result.take().unwrap_or(Ok(()));
+                    req.result.take().unwrap_or(Ok(()))?;
+                    let mut report = req.report.take();
+                    if let Some(ref mut r) = report {
+                        r.queue_wait = queue_wait;
+                    }
+                    return Ok((req.snapshot.take(), report));
                 }
                 promoted_group.expect("woken non-completed follower must hold promoted group")
             }
@@ -3593,7 +3764,12 @@ impl DB {
             self.prune_settled_dead_keys(Some(DEAD_KEY_PRUNE_PER_FLUSH), None, None);
         }
 
-        req.result.take().unwrap_or(Ok(()))
+        req.result.take().unwrap_or(Ok(()))?;
+        let mut report = req.report.take();
+        if let Some(ref mut r) = report {
+            r.queue_wait = queue_wait;
+        }
+        Ok((req.snapshot.take(), report))
     }
 
     // Snapshot registration and group publication both hold inner. At the last
@@ -3781,10 +3957,17 @@ impl DB {
         }
         self.sequence.store(last_group_seq + 1, Ordering::Release);
 
+        let track_report = batch_group.iter().any(|&ptr| {
+            // SAFETY: request pointers remain valid and `wants_report` is immutable.
+            unsafe { (*ptr).wants_report }
+        });
+        let mut wal_append_dur = Duration::ZERO;
+        let mut wal_sync_dur = Duration::ZERO;
         let mut assigned =
             smallvec::SmallVec::<[(*mut WriteRequest, u64); 16]>::with_capacity(batch_group.len());
         let mut append_error: Option<Error> = None;
         let mut next_seq = first_group_seq;
+        let append_start = track_report.then(Instant::now);
 
         for &req_ptr in batch_group {
             // SAFETY: request pointers are owned by waiting writer stack frames
@@ -3809,6 +3992,9 @@ impl DB {
             assigned.push((req_ptr, first_seq));
             need_sync |= durability == DurabilityMode::WalSync;
         }
+        if let Some(start) = append_start {
+            wal_append_dur += start.elapsed();
+        }
 
         // Single fsync for all batches
         let any_wal = assigned.iter().any(|&(p, _)| {
@@ -3819,10 +4005,20 @@ impl DB {
             match inner.wal_writer {
                 Some(ref mut wal) => {
                     let r = if need_sync {
-                        crate::profile::timed!(wal_sync_ns, wal_syncs, wal.sync_data())
+                        let sync_start = track_report.then(Instant::now);
+                        let res = crate::profile::timed!(wal_sync_ns, wal_syncs, wal.sync_data());
+                        if let Some(start) = sync_start {
+                            wal_sync_dur += start.elapsed();
+                        }
+                        res
                     } else {
-                        crate::profile::timed!(wal_flush_ns, wal_flushes, wal.flush())
-                            .inspect(|_| wal.writeback_hint(self.options.wal_bytes_per_sync))
+                        let flush_start = track_report.then(Instant::now);
+                        let res = crate::profile::timed!(wal_flush_ns, wal_flushes, wal.flush())
+                            .inspect(|_| wal.writeback_hint(self.options.wal_bytes_per_sync));
+                        if let Some(start) = flush_start {
+                            wal_append_dur += start.elapsed();
+                        }
+                        res
                     };
                     r.err()
                 }
@@ -3840,8 +4036,10 @@ impl DB {
             return Err(e);
         }
 
+        let mut memtable_apply_dur = Duration::ZERO;
         {
             crate::profile::time_scope!(apply_ns);
+            let apply_start = track_report.then(Instant::now);
             let mut applied_last_seq = None;
             let mut group_bytes = 0u64;
             for &(req_ptr, first_seq) in &assigned {
@@ -3852,6 +4050,9 @@ impl DB {
                     applied_last_seq = Some(first_seq + batch.len() as u64 - 1);
                 }
             }
+            if let Some(start) = apply_start {
+                memtable_apply_dur = start.elapsed();
+            }
             if group_bytes != 0 {
                 self.read.stats.record_write(group_bytes);
             }
@@ -3861,6 +4062,40 @@ impl DB {
                     .store(last_seq, Ordering::Release);
                 if need_sync {
                     self.synced_wal_seq.store(last_seq, Ordering::Release);
+                }
+            }
+        }
+
+        let group_id = if track_report && !assigned.is_empty() {
+            self.next_write_group_id.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
+        let group_size = assigned.len();
+        for &(req_ptr, first_seq) in &assigned {
+            // SAFETY: request pointers remain owned by this leader until `STATE_DONE`.
+            unsafe {
+                let batch_len = (*req_ptr).batch.len() as u64;
+                let req_seq = if batch_len == 0 {
+                    self.read.current_sequence()
+                } else {
+                    first_seq + batch_len - 1
+                };
+                if (*req_ptr).wants_snapshot {
+                    self.snapshot_list.acquire(req_seq);
+                    (*req_ptr).snapshot = Some(ArcSnapshot::from_registered_seq(self, req_seq));
+                }
+                if (*req_ptr).wants_report {
+                    (*req_ptr).report = Some(WriteReport {
+                        group_id,
+                        group_size,
+                        is_leader: req_ptr == self_ptr,
+                        sequence: req_seq,
+                        queue_wait: Duration::ZERO,
+                        wal_append: wal_append_dur,
+                        wal_sync: wal_sync_dur,
+                        memtable_apply: memtable_apply_dur,
+                    });
                 }
             }
         }
@@ -4911,8 +5146,12 @@ mod tests {
             kind: WriteRequestKind::Batch,
             no_slowdown: false,
             durability: DurabilityMode::WalAsync,
+            wants_snapshot: false,
+            wants_report: false,
             waiter: None,
             result: None,
+            snapshot: None,
+            report: None,
             state: AtomicU8::new(REQ_QUEUED),
         });
         let mut completed = false;
@@ -4987,8 +5226,12 @@ mod tests {
                 kind: WriteRequestKind::Batch,
                 no_slowdown: false,
                 durability: DurabilityMode::WalAsync,
+                wants_snapshot: false,
+                wants_report: false,
                 waiter: None,
                 result: None,
+                snapshot: None,
+                report: None,
                 state: AtomicU8::new(REQ_QUEUED),
             }
         });

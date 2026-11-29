@@ -317,3 +317,57 @@ fn grouped_reads_share_two_uncached_overlapping_files_and_duplicate_requests() {
     assert!(masked.iter().all(Option::is_none));
     assert_eq!(read_bytes(), before_masked);
 }
+
+#[test]
+fn grouped_reads_into_populates_caller_slice_and_clears_slots_on_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+    db.ingest_sorted([(b"a", b"one"), (b"b", b"two")]).unwrap();
+    db.ingest_sorted([(b"z", b"last")]).unwrap();
+
+    let mut out: [Option<mmdb::PinnedSlice>; 3] = [None, None, None];
+    assert_eq!(
+        db.get_many_pinned_into(&ReadOptions::default(), &[b"a", b"b"], &mut out)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    db.get_many_pinned_into(&ReadOptions::default(), &[b"b", b"missing", b"a"], &mut out)
+        .unwrap();
+    assert_eq!(out[0].as_deref(), Some(b"two".as_slice()));
+    assert!(out[1].is_none());
+    assert_eq!(out[2].as_deref(), Some(b"one".as_slice()));
+    db.close().unwrap();
+
+    // Corrupt the newest SST containing "z" and verify pre-populated `out` slots
+    // are cleared rather than left with partial results on error.
+    let path = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|f| f.ok().map(|f| f.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "sst"))
+        .max()
+        .unwrap();
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let mut b = [0];
+    f.read_exact(&mut b).unwrap();
+    b[0] ^= 1;
+    f.rewind().unwrap();
+    f.write_all(&b).unwrap();
+    drop(f);
+
+    let db = DB::open_read_only(dir.path()).unwrap();
+    db.get_many_pinned_into(&ReadOptions::default(), &[b"a", b"b", b"a"], &mut out)
+        .unwrap();
+    assert!(out.iter().all(Option::is_some));
+    assert_eq!(
+        db.get_many_pinned_into(&ReadOptions::default(), &[b"a", b"z", b"b"], &mut out)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corruption
+    );
+    assert!(out.iter().all(Option::is_none));
+}
