@@ -71,7 +71,7 @@ leader/claim barriers, and that `parking_lot` is non-reentrant.
 ## FP-11: Tombstone & snapshot-stripe retention by design
 
 Non-bottommost / snapshot-covered tombstones and `RangeFragment` stripes
-(`admit_range_stripes` ≤ `MAX_RANGE_STRIPES`), plus fragments carried across SST
+(`DB::admit_group_budgets` ≤ `MAX_RANGE_STRIPES`), plus fragments carried across SST
 splits (`clip_at`), must be kept.
 **Keep:** premature drop (resurrection), `entry_seq -> 0` inversion against
 surviving stripes, or unbounded meta-block overflow.

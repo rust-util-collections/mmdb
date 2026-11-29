@@ -18,7 +18,7 @@ separator remains inclusive.
 
 **S4 Directory↔Leaf consistency** — every leaf `part` in `partitions` must be non-empty, end with `separator_key == partitions[part].0`, and (`part > 0`) start with `first_key > partitions[part - 1].0`; `point_value_with_probe` and `grouped_point_value` must treat `partition_point_index_leaf` reaching `block.num_restarts()` inside a selected partition as `ErrorKind::Corruption` (matching `range_partitions` checks in `covering_sequence` and `visit_ranges`).
 
-**S5 Pre-fragmented `rangedel` & stripe budget** — `write_range_del_block` sweeps `RangeFragment`s (`begin < end`) into disjoint elementary intervals `[prev, end)` with strictly ascending snapshot-pruned stripes (`<= MAX_SEQUENCE_NUMBER`), partitioned into ~64 KiB leaves. `admit_range_stripes` (`MAX_RANGE_STRIPES = 6,290,928`) bounds worst-case single-interval size below `META_BLOCK_HARD_LIMIT`. Point lookups (`covering_sequence`) binary-search `range_partitions` (`end <= user_key`) and read **at most one** `rangedel` leaf; scans (`read_tombstones`) read only partitions overlapping `[lower, upper)`. `FileMetaData` folds extreme `RangeFragment` `begin` keys into `smallest_key`/`largest_key` and sets `has_range_deletions == !range_partitions.is_empty()`.
+**S5 Pre-fragmented `rangedel` & stripe budget** — `write_range_del_block` sweeps `RangeFragment`s (`begin < end`) into disjoint elementary intervals `[prev, end)` with strictly ascending snapshot-pruned stripes (`<= MAX_SEQUENCE_NUMBER`), partitioned into ~64 KiB leaves. `DB::admit_group_budgets` (`MAX_RANGE_STRIPES = 6,290,928`, counting both registered snapshots and earlier intra-group `write_and_snapshot` sequences) bounds worst-case single-interval size below `META_BLOCK_HARD_LIMIT`. Point lookups (`covering_sequence`) binary-search `range_partitions` (`end <= user_key`) and read **at most one** `rangedel` leaf; scans (`read_tombstones`) read only partitions overlapping `[lower, upper)`. `FileMetaData` folds extreme `RangeFragment` `begin` keys into `smallest_key`/`largest_key` and sets `has_range_deletions == !range_partitions.is_empty()`.
 
 For point reads, account for covering tombstones in every file marked
 `has_range_deletions` at the level before pruning by SST point bounds. A
@@ -54,7 +54,7 @@ alternate, including a third table with only a post-snapshot record.
 - [ ] `TABLE_MAGIC_V2`, non-zero `metaindex`, head-page footer adjacency, and backward directory offset bounds checked
 - [ ] Index and `rangedel` leaves both cross-check start/end keys against their resident directory partition entries
 - [ ] `shorten_separator` preserves equal-user-key boundaries and unshortened final point block
-- [ ] `covering_sequence` reads ≤ 1 `rangedel` leaf; `admit_range_stripes` + `META_BLOCK_SPLIT_THRESHOLD` keep all meta blocks < 64 MiB
+- [ ] `covering_sequence` reads ≤ 1 `rangedel` leaf; `DB::admit_group_budgets` + `META_BLOCK_SPLIT_THRESHOLD` keep all meta blocks < 64 MiB
 - [ ] `filter.format = 2` + 64B line alignment validated; `Deletion` user keys included in Bloom and `BlockPropertyCollector`
 - [ ] `TableIterator` checks `upper` / exhaustion before loading index leaves and latches `self.err` across all movements
 - [ ] LZ4/Zstd allocation capped at `MAX_DECOMPRESSED_BLOCK_SIZE` after CRC check

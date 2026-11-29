@@ -44,14 +44,17 @@ flush. Only a confirmed sync establishes WAL durability.
   `MAX_WRITE_ENTRY_SIZE` allows `64 MiB − 72 bytes` for key plus value.
   `MAX_RANGE_DELETE_SIZE` allows `32 MiB − 4,168 bytes` for both endpoints
   combined. These limits leave room for SST framing.
-- SST files split between distinct user keys. `admit_same_key_runs` caps
+- SST files split between distinct user keys. `DB::admit_group_budgets` caps
   the metadata charge for one unsplittable key in the active memtable at
-  32 MiB, including earlier versions of that key.
+  32 MiB, including earlier versions of that key and earlier admitted batches
+  in the same write group.
 - One elementary range-deletion interval must fit its retained sequence
-  numbers in a single leaf. `admit_range_stripes` rejects a batch containing
-  a range deletion when the number of distinct live snapshot sequences has
-  reached `MAX_RANGE_STRIPES`. Registering another snapshot at an existing
-  sequence adds no distinct sequence. [Batch limits](../../src/types.rs) ·
+  numbers in a single leaf. `DB::admit_group_budgets` rejects a batch
+  containing a range deletion when the number of distinct live snapshot
+  sequences — including post-commit snapshots requested by earlier admitted
+  `write_and_snapshot` members in the same group — has reached
+  `MAX_RANGE_STRIPES`. Registering another snapshot at an existing sequence
+  adds no distinct sequence. [Batch limits](../../src/types.rs) ·
   [SST size invariants](../../src/sst/table_builder.rs)
 
 ## Freeze and FIFO flush
