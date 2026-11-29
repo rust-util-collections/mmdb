@@ -8,7 +8,7 @@ use std::{borrow::Cow, cmp::Ordering, fs::File, io, ops::Range, path::Path, sync
 use parking_lot::Mutex;
 use smallvec::SmallVec;
 
-use crate::cache::block_cache::{BlockCache, ValidatedKind};
+use crate::cache::block_cache::{BlockCache, CachedBlock, ValidatedKind};
 use crate::error::{Error, ErrorKind, Result, ResultExt};
 use crate::pinned::{PinnedSlice, PointValue};
 use crate::sst::block::{
@@ -816,23 +816,138 @@ impl TableReader {
         let user_key = probe.user_key;
         let seek_key = probe.seek_key();
         let part = self.point_partition(seek_key);
-        let found = self
-            .with_index_leaf(part, fill_index_cache, |leaf| {
-                let idx = Self::partition_point_index_leaf(&leaf, seek_key);
-                if idx == leaf.num_restarts() {
-                    return Err(Error::corruption("index leaf ends before its separator"));
+        let mut first_key_buf = SmallVec::<[u8; 128]>::new();
+        let mut sep_buf = SmallVec::<[u8; 128]>::new();
+        let Some((handle, idx)) = self
+            .lookup_point_index_entry(
+                part,
+                seek_key,
+                fill_index_cache,
+                &mut first_key_buf,
+                &mut sep_buf,
+            )
+            .ctx()?
+        else {
+            return Ok(None);
+        };
+        let slot_tag = u32::try_from(part)
+            .ok()
+            .map_or(0, |p| (1u64 << 63) | (u64::from(p) << 32) | u64::from(idx));
+        self.point_in_data_block(
+            (handle, first_key_buf.as_slice()),
+            sep_buf.as_slice(),
+            slot_tag,
+            (user_key, seek_key, covering_tombstone_seq),
+            fill_cache,
+        )
+    }
+
+    /// Resolve `(data_handle, leaf_idx)` for `seek_key` in partition `part`,
+    /// borrowing warm cached index leaves in place without cloning `Arc<CachedBlock>`.
+    fn lookup_point_index_entry(
+        &self,
+        part: usize,
+        seek_key: &[u8],
+        fill_cache: bool,
+        first_key_out: &mut SmallVec<[u8; 128]>,
+        sep_out: &mut SmallVec<[u8; 128]>,
+    ) -> Result<Option<(BlockHandle, u32)>> {
+        let Some((sep, handle)) = self.partitions.get(part) else {
+            return Ok(None);
+        };
+        let extract = |leaf: &Block,
+                       first_key_out: &mut SmallVec<[u8; 128]>,
+                       sep_out: &mut SmallVec<[u8; 128]>|
+         -> Result<(BlockHandle, u32)> {
+            let idx = Self::partition_point_index_leaf(leaf, seek_key);
+            if idx == leaf.num_restarts() {
+                return Err(Error::corruption("index leaf ends before its separator"));
+            }
+            let (separator, raw, _) = leaf.decode_restart_entry(idx)?;
+            let entry = decode_index_entry(raw)?;
+            first_key_out.clear();
+            first_key_out.extend_from_slice(entry.first_key);
+            sep_out.clear();
+            sep_out.extend_from_slice(separator);
+            Ok((entry.handle, idx))
+        };
+
+        enum LeafCacheHit {
+            Extracted(Result<(BlockHandle, u32)>),
+            RoleMismatch,
+            SizeMismatch,
+            Raw(Arc<Vec<u8>>),
+        }
+
+        if let Some(ref cache) = self.block_cache
+            && let Some(hit) = cache.with_cached_arc(self.file_number, handle.offset, |entry| {
+                let cached_size = entry.compressed_size();
+                if cached_size != u64::MAX && cached_size != handle.size {
+                    return LeafCacheHit::SizeMismatch;
                 }
-                let (separator, raw, _) = leaf.decode_restart_entry(idx)?;
-                let entry = decode_index_entry(raw)?;
-                self.point_in_data_block(
-                    (entry.handle, entry.first_key),
-                    separator,
-                    (user_key, seek_key, covering_tombstone_seq),
-                    fill_cache,
-                )
+                match entry.validated_ref() {
+                    Some((block, ValidatedKind::Index)) => {
+                        LeafCacheHit::Extracted(extract(block, first_key_out, sep_out))
+                    }
+                    Some((_, _)) => LeafCacheHit::RoleMismatch,
+                    None => LeafCacheHit::Raw(entry.raw_arc().clone()),
+                }
             })
-            .ctx()?;
-        Ok(found.flatten())
+        {
+            return match hit {
+                LeafCacheHit::SizeMismatch => {
+                    Err(Error::corruption("SST index leaf block size mismatch"))
+                }
+                LeafCacheHit::RoleMismatch => {
+                    if let Some(ref s) = self.stats {
+                        s.record_cache_hit();
+                    }
+                    Err(Error::corruption("SST block role mismatch"))
+                }
+                LeafCacheHit::Extracted(res) => {
+                    if let Some(ref s) = self.stats {
+                        s.record_cache_hit();
+                    }
+                    res.map(Some)
+                }
+                LeafCacheHit::Raw(raw) => {
+                    if let Some(ref s) = self.stats {
+                        s.record_cache_hit();
+                    }
+                    let block = Block::new(raw)?;
+                    self.validate_index_leaf(part, sep, &block)?;
+                    if fill_cache {
+                        cache.insert_validated_block(
+                            self.file_number,
+                            handle.offset,
+                            handle.size,
+                            &block,
+                            ValidatedKind::Index,
+                        );
+                    }
+                    extract(&block, first_key_out, sep_out).map(Some)
+                }
+            };
+        }
+
+        if let Some(ref s) = self.stats
+            && self.block_cache.is_some()
+        {
+            s.record_cache_miss();
+        }
+        let data = Self::read_block_data(&self.file, handle).ctx()?;
+        let block = Block::from_vec(data)?;
+        self.validate_index_leaf(part, sep, &block)?;
+        if fill_cache && let Some(ref cache) = self.block_cache {
+            cache.insert_validated_block(
+                self.file_number,
+                handle.offset,
+                handle.size,
+                &block,
+                ValidatedKind::Index,
+            );
+        }
+        extract(&block, first_key_out, sep_out).map(Some)
     }
 
     #[inline]
@@ -873,35 +988,88 @@ impl TableReader {
     }
 
     #[inline]
+    fn verify_ordered_bounds(
+        entry: &CachedBlock,
+        block: &Block,
+        first_key: &[u8],
+        sep: &[u8],
+        slot_tag: u64,
+    ) -> Result<()> {
+        if slot_tag != 0 && entry.verified_slot() == slot_tag {
+            return Ok(());
+        }
+        let (k0, _, _) = block.decode_restart_entry(0).ctx()?;
+        let (kl, _, _) = block.decode_restart_entry(block.num_restarts() - 1).ctx()?;
+        if k0 != first_key || compare_internal_key(kl, sep).is_gt() {
+            return Err(Error::corruption(
+                "SST data block disagrees with index bounds",
+            ))
+            .ctx();
+        }
+        if slot_tag != 0 {
+            entry.set_verified_slot(slot_tag);
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn point_in_data_block<V: PointValue>(
         &self,
         indexed: (BlockHandle, &[u8]),
         sep: &[u8],
+        slot_tag: u64,
         probe: (&[u8], &[u8], SequenceNumber),
         fill_cache: bool,
     ) -> Result<Option<(Option<V>, SequenceNumber)>> {
         let (ref handle, first_key) = indexed;
         let (user_key, seek_key, covering_tombstone_seq) = probe;
+
+        enum DataCacheHit<T> {
+            Fast(Result<Option<(Option<T>, SequenceNumber)>>),
+            SizeMismatch,
+            Slow(Arc<CachedBlock>),
+        }
+
         if let Some(ref cache) = self.block_cache
-            && let Some(data_entry) = cache.get_cached_entry(self.file_number, handle.offset)
+            && let Some(hit) = cache.with_cached_arc(self.file_number, handle.offset, |entry| {
+                let cached_size = entry.compressed_size();
+                if cached_size != u64::MAX && cached_size != handle.size {
+                    return DataCacheHit::SizeMismatch;
+                }
+                if let Some((block, ValidatedKind::DataOrdered)) = entry.validated_ref() {
+                    if let Err(err) =
+                        Self::verify_ordered_bounds(entry, block, first_key, sep, slot_tag)
+                    {
+                        return DataCacheHit::Fast(Err(err));
+                    }
+                    return DataCacheHit::Fast(Self::point_in_block(
+                        block,
+                        user_key,
+                        seek_key,
+                        covering_tombstone_seq,
+                    ));
+                }
+                DataCacheHit::Slow(entry.clone())
+            })
         {
-            let cached_size = data_entry.compressed_size();
-            if cached_size != u64::MAX && cached_size != handle.size {
-                return Err(Error::corruption("SST data block size mismatch")).ctx();
-            }
+            let data_entry = match hit {
+                DataCacheHit::SizeMismatch => {
+                    return Err(Error::corruption("SST data block size mismatch")).ctx();
+                }
+                DataCacheHit::Fast(res) => {
+                    if let Some(ref s) = self.stats {
+                        s.record_cache_hit();
+                    }
+                    return res;
+                }
+                DataCacheHit::Slow(entry) => entry,
+            };
             if let Some(ref s) = self.stats {
                 s.record_cache_hit();
             }
             match data_entry.validated_ref() {
                 Some((block, ValidatedKind::DataOrdered)) => {
-                    let (k0, _, _) = block.decode_restart_entry(0).ctx()?;
-                    let (kl, _, _) = block.decode_restart_entry(block.num_restarts() - 1).ctx()?;
-                    if k0 != first_key || compare_internal_key(kl, sep).is_gt() {
-                        return Err(Error::corruption(
-                            "SST data block disagrees with index bounds",
-                        ))
-                        .ctx();
-                    }
+                    Self::verify_ordered_bounds(&data_entry, block, first_key, sep, slot_tag)?;
                     return Self::point_in_block(block, user_key, seek_key, covering_tombstone_seq);
                 }
                 Some((block, ValidatedKind::Data)) => {
@@ -915,6 +1083,9 @@ impl TableReader {
                         seek_key,
                     )
                     .ctx()?;
+                    if slot_tag != 0 {
+                        data_entry.set_verified_slot(slot_tag);
+                    }
                     data_entry.mark_data_ordered();
                     return Self::project_cached_match(block, located, covering_tombstone_seq);
                 }
