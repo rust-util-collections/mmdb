@@ -372,8 +372,6 @@ impl Block {
             next_restart_idx: 1,
             seg_end,
             key: Vec::new(),
-            value_start: 0,
-            value_len: 0,
             error: None,
         }
     }
@@ -720,47 +718,19 @@ impl Block {
 /// malformed/corrupted, and must be reported as an error rather than silently
 /// treated as "no more entries" (which would let callers mistake corruption for
 /// clean iterator exhaustion).
+#[cfg(test)]
 fn decode_entry_at(
     data: &[u8],
     offset: usize,
     prev_key: &[u8],
 ) -> Result<(Vec<u8>, Vec<u8>, usize)> {
-    if offset > data.len() {
-        return Err(Error::corruption("block entry offset past end of data"));
-    }
-    let mut pos = offset;
-
-    let (shared_len, n) = decode_varint(&data[pos..])?;
-    pos += n;
-    if pos > data.len() {
-        return Err(Error::corruption("block entry header truncated"));
-    }
-    let (unshared_len, n) = decode_varint(&data[pos..])?;
-    pos += n;
-    if pos > data.len() {
-        return Err(Error::corruption("block entry header truncated"));
-    }
-    let (value_len, n) = decode_varint(&data[pos..])?;
-    pos += n;
-
-    let shared = shared_len as usize;
-    let unshared = unshared_len as usize;
-    let vlen = value_len as usize;
-
-    let key_end = pos
-        .checked_add(unshared)
-        .ok_or_else(|| Error::corruption("block entry key length overflow"))?;
-    let value_end = key_end
-        .checked_add(vlen)
-        .ok_or_else(|| Error::corruption("block entry value length overflow"))?;
-    if value_end > data.len() {
-        return Err(Error::corruption("block entry extends past end of data"));
-    }
+    let (shared, unshared, vlen, pos, key_end) = decode_entry_header(data, offset)?;
     if shared > prev_key.len() {
         return Err(Error::corruption(
             "block entry shared prefix exceeds previous key length",
         ));
     }
+    let value_end = key_end + vlen;
 
     let mut key = Vec::with_capacity(shared + unshared);
     key.extend_from_slice(&prev_key[..shared]);
@@ -1076,8 +1046,6 @@ pub struct BlockIterator<'a> {
     next_restart_idx: u32,
     seg_end: usize,
     key: Vec<u8>,
-    value_start: usize,
-    value_len: usize,
     error: Option<Error>,
 }
 
@@ -1107,13 +1075,14 @@ impl<'a> Iterator for BlockIterator<'a> {
             };
         }
 
-        match decode_entry_at(&self.block.data[..self.seg_end], self.offset, &self.key) {
-            Ok((key, value, next_off)) => {
-                self.key = key.clone();
-                self.value_start = next_off - value.len();
-                self.value_len = value.len();
+        let seg_data = &self.block.data[..self.seg_end];
+        match decode_entry_reuse(seg_data, self.offset, &mut self.key) {
+            Ok((val_start, val_len, next_off)) => {
                 self.offset = next_off;
-                Some((key, value))
+                Some((
+                    self.key.clone(),
+                    seg_data[val_start..val_start + val_len].to_vec(),
+                ))
             }
             Err(e) => {
                 self.error = Some(e);
@@ -1836,5 +1805,64 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(&non_max[m.value_start..m.value_start + m.value_len], &[4]);
+    }
+
+    #[test]
+    fn shared_entry_header_matches_across_decoders_and_block_iter_reuses_key_buf() {
+        let mut builder = BlockBuilder::new(4);
+        let pairs = [
+            (b"prefix/0001".to_vec(), vec![b'a'; 12]),
+            (b"prefix/0002".to_vec(), vec![b'b'; 300]),
+            (b"prefix/0003".to_vec(), vec![b'c'; 16_500]),
+            (vec![b'k'; 200], vec![b'd'; 8]),
+        ];
+        for (k, v) in &pairs {
+            builder.add(k, v);
+        }
+        let block = Block::from_vec(builder.finish()).unwrap();
+        let data = block.entry_data();
+        let mut offset = 0usize;
+        let mut prev_owned = Vec::new();
+        let mut reuse_buf = Vec::new();
+        for (expected_k, expected_v) in &pairs {
+            let (k1, v1, next1) = decode_entry_at(data, offset, &prev_owned).unwrap();
+            let (vs, vl, next2) = decode_entry_reuse(data, offset, &mut reuse_buf).unwrap();
+            assert_eq!(k1, *expected_k);
+            assert_eq!(reuse_buf, *expected_k);
+            assert_eq!(v1, *expected_v);
+            assert_eq!(&data[vs..vs + vl], expected_v.as_slice());
+            assert_eq!(next1, next2);
+            prev_owned = k1;
+            offset = next1;
+        }
+        assert_eq!(offset, data.len());
+
+        // Truncated payload and oversized shared prefix both surface Corruption.
+        assert_eq!(
+            decode_entry_at(&[0, 3, 2, b'a', b'b'], 0, &[])
+                .unwrap_err()
+                .kind(),
+            crate::ErrorKind::Corruption
+        );
+        assert_eq!(
+            decode_entry_at(&[5, 1, 1, b'z', b'v'], 0, b"ab")
+                .unwrap_err()
+                .kind(),
+            crate::ErrorKind::Corruption
+        );
+
+        // Steady-state BlockIterator step allocates only the yielded key + value,
+        // reusing its internal prefix-decompression buffer in place.
+        let mut fixed_builder = BlockBuilder::new(16);
+        for i in 0..8u8 {
+            fixed_builder.add(&[b'r', b'o', b'w', b'/', i], &[i; 16]);
+        }
+        let fixed_block = Block::from_vec(fixed_builder.finish()).unwrap();
+        let mut iter = fixed_block.iter();
+        assert!(iter.next().is_some());
+        let (step, allocated) = crate::test_alloc::count_allocated(|| iter.next().unwrap());
+        assert_eq!(step.0, b"row/\x01");
+        assert_eq!(allocated, step.0.len() + step.1.len());
+        assert!(iter.error().is_none());
     }
 }
