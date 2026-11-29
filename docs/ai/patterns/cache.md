@@ -14,17 +14,17 @@ Keys always carry `member_id`; IDs are monotonic and never reused after `detach(
 
 **CA3 Pin snapshots** — `get()` loads immutable pins through `ArcSwap` without `pin_updates`. Insert, unpin, and detach serialize on `pin_updates`, load the latest snapshot under the lock, and publish `entries` + `bytes` atomically. In-flight readers finish via retained `Arc<Vec<u8>>`s (including `PinnedSlice` `LazyValue::BlockRef`).
 
-**CA4 Reverse index & weight bounds** — register the offset before insertion. The eviction listener retains the registration on `RemovalCause::Replaced` because the successor occupies that key. On removal it prunes the entry using the same `shard_for` as `take_file`. A detach sweeps all shards. Allocations whose `capacity() > u32::MAX` bypass insertion and invalidate any prior cached entry at that key.
+**CA4 Reverse index, lock order, & weight bounds** — lock order is `segment[i]` -> `overflow` -> `FileOffsetsIndex`. `ClockShard::insert` and `insert_into_overflow` acquire the shard write lock first, evict victims synchronously via `evict_one` (pruning `FileOffsetsIndex` under the shard lock using the same `shard_for` as `take_file`), and call `index.add` only when `!replaced` after capacity checks pass. `invalidate_file` and `detach` drain `take_file` / `take_member` before acquiring shard locks. Allocations whose `capacity().max(1) > u32::MAX` or `> capacity_bytes` bypass insertion and call `invalidate_key` to retire any prior cached entry at that key.
 
-**CA5 Detach** — idempotent (`SeqCst` swap); own member only; clears `PinnedBlocks` under `pin_updates` (re-checked on `insert_pinned`); batches unpinned invalidations before one `run_pending_tasks()`. Afterwards the view is a permanent uncached pass-through.
+**CA5 Detach** — idempotent (`SeqCst` swap); own member only; clears `PinnedBlocks` and `pinned_mask` under `pin_updates` (re-checked on `insert_pinned`); drains `take_member` and synchronously sweeps unpinned entries via `invalidate_key`. Afterwards the view is a permanent uncached pass-through.
 
 **CA6 TableReader and TableCache lifetimes** — A live version or iterator keeps its `Arc<TableReader>` across eviction or `TableCache::close()`. After close, `get_reader` returns `ErrorKind::DbClosed`. Trace newly built SSTs through `VersionSet::prepare_tables` outside `DB::inner` and `apply_with_tables` at install. Eviction between these steps must preserve the validated reader held by the job. [Install and eviction test](../../../src/db.rs)
 
-**CA7 Memory gauges** — count `BlockCachePool::usage()` once per shared pool, keeping both stores' capacities and weighted charges separate. Each store charges `capacity().max(1)` per admitted buffer. Test weighted charges after quiescent maintenance. `DB::memory_usage()` samples active and immutable memtables from one published view and the member's L0 pin-map payload independently. The string property `block-cache-usage` reports an entry count. After close the DB gauges reach zero even when a caller still owns an old pin. [Gauge implementation](../../../src/db/memory.rs) · [Shared-pool tests](../../../tests/shared_cache.rs)
+**CA7 Memory gauges** — count `BlockCachePool::usage()` once per shared pool, keeping both stores' capacities and weighted charges separate. Each `ClockShard` charges `capacity().max(1)` synchronously under its write lock. `DB::memory_usage()` samples active and immutable memtables from one published view and the member's L0 pin-map payload independently. The string property `block-cache-usage` reports an entry count. After close the DB gauges reach zero even when a caller still owns an old pin. [Gauge implementation](../../../src/db/memory.rs) · [Shared-pool tests](../../../tests/shared_cache.rs)
 
 ## Accepted races
 
-Unpinned `insert` vs `invalidate_file` / `detach` is a cutoff rather than a barrier: a racing unpinned entry may remain until LRU eviction, subject to eviction by the receiving store and unreachable because `member_id` and `file_number` are never reused.
+Unpinned `insert` vs `invalidate_file` / `detach` is a cutoff rather than a barrier: a racing unpinned entry may remain until Clock eviction, bounded by the receiving shard's byte limit and unreachable because `member_id` and `file_number` are never reused.
 
 ## Checklist
 

@@ -103,7 +103,7 @@ catalog the bug.
 
 Unpinned `insert`/reverse-index and `detach` vs unpinned insert are cutoff-not-barrier.
 `member_id` and `file_number` never reuse → wrong data cannot alias; cold orphans
-stay LRU-bounded.
+stay Clock-capacity-bounded.
 **Keep:** wrong-data visibility, ID reuse, `u32` weight truncation, unbounded
 retain, or `pin_updates` races.
 
