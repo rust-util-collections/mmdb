@@ -38,6 +38,7 @@ use crate::iterator::db_iter::DBIterator;
 use crate::iterator::level_iter::LevelIterator;
 use crate::iterator::merge::IterSource;
 use crate::manifest::file_numbers::{FileNumbers, PendingSsts};
+use crate::manifest::version::Version;
 use crate::manifest::version_edit::{FileMetaData, VersionEdit};
 use crate::manifest::version_set::{VersionSet, confirm_manifest_durable, sync_new_sst_parent_dir};
 use crate::memtable::MemTable;
@@ -432,6 +433,23 @@ fn refresh_super_version(target: &ArcSwap<SuperVersion>, inner: &DBInner) {
     }));
 }
 
+/// Unpin L0 input files that actually left L0 in `version`.
+/// Covers normal rewrites, in-place L0 rewrites (new file numbers), and trivial
+/// moves to L1+, while retaining first-block pins on discarded installs whose
+/// inputs remain in L0.
+fn unpin_departed_l0_inputs(
+    version: &Version,
+    block_cache: &BlockCache,
+    l0_inputs: impl IntoIterator<Item = u64>,
+) {
+    let l0 = version.level_files(0);
+    for num in l0_inputs {
+        if !l0.iter().any(|tf| tf.meta.number == num) {
+            block_cache.unpin_file(num);
+        }
+    }
+}
+
 /// Table options for memtable flush outputs, which always land in L0.
 /// Shared by live flushes and the open-time recovery flush.
 fn l0_build_opts(options: &DbOptions) -> TableBuildOptions {
@@ -639,10 +657,12 @@ impl LevelRewrite<'_> {
                         return Err(e);
                     }
                 };
-                if cleanup.installed && level == 0 {
-                    for tf in &task.input_files_level {
-                        self.block_cache.unpin_file(tf.meta.number);
-                    }
+                if level == 0 {
+                    unpin_departed_l0_inputs(
+                        &inner.versions.current(),
+                        self.block_cache,
+                        task.input_files_level.iter().map(|tf| tf.meta.number),
+                    );
                 }
                 self.l0_count
                     .store(inner.versions.current().l0_file_count(), Ordering::Relaxed);
@@ -1829,16 +1849,11 @@ impl DB {
                                                         }
                                                     };
                                                 if !l0_inputs.is_empty() {
-                                                    let current = inner.versions.current();
-                                                    for num in &l0_inputs {
-                                                        if !current
-                                                            .level_files(0)
-                                                            .iter()
-                                                            .any(|tf| tf.meta.number == *num)
-                                                        {
-                                                            bg_block_cache.unpin_file(*num);
-                                                        }
-                                                    }
+                                                    unpin_departed_l0_inputs(
+                                                        &inner.versions.current(),
+                                                        &bg_block_cache,
+                                                        l0_inputs.iter().copied(),
+                                                    );
                                                 }
                                                 bg_l0_count.store(
                                                     inner.versions.current().l0_file_count(),
@@ -2930,16 +2945,11 @@ impl DB {
                 // files_to_delete), while a discarded (stale) install leaves
                 // the file in L0 and its first-block pin must stay.
                 if !l0_inputs.is_empty() {
-                    let current = inner.versions.current();
-                    for num in &l0_inputs {
-                        if !current
-                            .level_files(0)
-                            .iter()
-                            .any(|tf| tf.meta.number == *num)
-                        {
-                            self.block_cache.unpin_file(*num);
-                        }
-                    }
+                    unpin_departed_l0_inputs(
+                        &inner.versions.current(),
+                        &self.block_cache,
+                        l0_inputs.iter().copied(),
+                    );
                 }
                 // Publish the new SuperVersion after every iteration (not
                 // just once after the whole range-compaction cascade) so
@@ -4439,16 +4449,11 @@ impl DB {
                 // not in files_to_delete). A discarded (stale, raced) install
                 // leaves the file in L0 and its first-block pin must stay.
                 if !l0_inputs.is_empty() {
-                    let current = inner.versions.current();
-                    for num in &l0_inputs {
-                        if !current
-                            .level_files(0)
-                            .iter()
-                            .any(|tf| tf.meta.number == *num)
-                        {
-                            self.block_cache.unpin_file(*num);
-                        }
-                    }
+                    unpin_departed_l0_inputs(
+                        &inner.versions.current(),
+                        &self.block_cache,
+                        l0_inputs.iter().copied(),
+                    );
                 }
                 self.l0_file_count
                     .store(inner.versions.current().l0_file_count(), Ordering::Relaxed);
@@ -9395,5 +9400,111 @@ mod tests {
             Some(b"from_b".as_slice())
         );
         drop(snaps);
+    }
+
+    #[test]
+    fn l0_pin_survives_discarded_install_and_releases_on_trivial_move() {
+        struct MutateOnce;
+        impl CompactionFilter for MutateOnce {
+            fn filter(
+                &self,
+                _level: usize,
+                _key: &[u8],
+                _value: &[u8],
+            ) -> CompactionFilterDecision {
+                CompactionFilterDecision::ChangeValue(b"filtered".to_vec())
+            }
+        }
+
+        // 1. Discarded L0 install: snapshot registers after filter mutated output,
+        //    so install discards; the L0 SST and its first-block cache pin stay intact.
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            DbOptions::default()
+                .with_num_levels(2)
+                .with_l0_compaction_trigger(usize::MAX)
+                .with_compaction_filter(Some(Arc::new(MutateOnce))),
+            dir.path(),
+        )
+        .unwrap();
+        db.put(b"m", b"orig").unwrap();
+        db.flush().unwrap();
+        let pinned_before = db.memory_usage().l0_pin_bytes;
+        assert!(pinned_before > 0, "flushed L0 SST must pin its first block");
+
+        let (task, file_numbers, l0_num) = {
+            let inner = db.inner.lock();
+            let version = inner.versions.current();
+            let task = LeveledCompaction::pick_l0_compaction(&version, &HashSet::new()).unwrap();
+            let l0_num = task.input_files_level[0].meta.number;
+            (task, inner.versions.file_numbers.clone(), l0_num)
+        };
+        let ctx = CompactionContext {
+            db_path: &db.storage_path,
+            table_cache: Some(&db.table_cache),
+            dir_sync: &db.dir_sync,
+            manifest_poisoned: &db.read.manifest_poisoned,
+            options: &db.options,
+            builds: &db.builds,
+            rate_limiter: Some(&db.rate_limiter),
+            stats: Some(&db.read.stats),
+            active_snapshots: &[],
+        };
+        let output =
+            LeveledCompaction::execute_compaction_io(&ctx, &task, &file_numbers, true).unwrap();
+
+        let snap = db.snapshot();
+        {
+            let mut inner = db.inner.lock();
+            let cleanup = LeveledCompaction::install_compaction(
+                output,
+                &mut inner.versions,
+                Some(&db.table_cache),
+                Some(&db.block_cache),
+                &db.storage_path,
+                Some(&db.read.stats),
+                !db.snapshot_list.is_empty(),
+            )
+            .unwrap();
+            assert!(!cleanup.installed);
+            unpin_departed_l0_inputs(&inner.versions.current(), &db.block_cache, [l0_num]);
+        }
+        assert_eq!(
+            db.memory_usage().l0_pin_bytes,
+            pinned_before,
+            "discarded L0 install must retain first-block cache pin"
+        );
+        assert_eq!(snap.get(b"m").unwrap().as_deref(), Some(b"orig".as_slice()));
+        drop(snap);
+        db.close().unwrap();
+
+        // 2. Trivial move L0 -> L1: physical SST file survives at L1, while its
+        //    L0 first-block cache pin is released.
+        let dir2 = tempfile::tempdir().unwrap();
+        let db2 = DB::open(
+            DbOptions::default()
+                .with_num_levels(3)
+                .with_l0_compaction_trigger(usize::MAX),
+            dir2.path(),
+        )
+        .unwrap();
+        db2.put(b"m", b"val").unwrap();
+        db2.flush().unwrap();
+        let l0_num2 = db2.inner.lock().versions.current().level_files(0)[0]
+            .meta
+            .number;
+        assert!(db2.memory_usage().l0_pin_bytes > 0);
+
+        db2.drain_l0(L0Drain::Opportunistic).unwrap();
+        assert_eq!(
+            db2.memory_usage().l0_pin_bytes,
+            0,
+            "trivial move out of L0 must release first-block cache pin"
+        );
+        let v2 = db2.inner.lock().versions.current();
+        assert!(v2.level_files(0).is_empty());
+        assert_eq!(v2.level_files(1)[0].meta.number, l0_num2);
+        assert!(dir2.path().join(format!("{l0_num2:06}.sst")).exists());
+        assert_eq!(db2.get(b"m").unwrap().as_deref(), Some(b"val".as_slice()));
     }
 }
