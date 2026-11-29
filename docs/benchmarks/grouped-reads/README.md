@@ -130,11 +130,11 @@ the large disk cell create a separate 1,048,576-row fixture and select
 `--matrix device --locality scattered --fanout 32`.
 
 The measured grouped sources carry the identifiers `fca4802` and
-`736b87e` in the raw metadata. For the integrated comparison, main-history
-`c97bb5c` contains the exact same crate manifest, Rust library and benchmarks
-as `736b87e`. Build the scalar control at `277ef08`. The earlier measured
-engine and probe can be reconstructed in a detached checkout at `72d1dd9`
-using the grouped-read change from main history:
+`736b87e` in the raw metadata. For the integrated comparison, commit `c97bb5c`
+on `master` contains the same crate manifest, Rust library and benchmarks as
+`736b87e`. Build the scalar control at `277ef08`. To reconstruct the earlier
+measured engine and probe, apply the grouped-read change from `c97bb5c` in a
+detached checkout at `72d1dd9`.
 
 ```sh
 git diff c97bb5c^ c97bb5c -- src benches/grouped_reads.rs | git apply --3way

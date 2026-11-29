@@ -100,6 +100,7 @@ The [audit registry](docs/audit.md) is maintained by `$x-review`, `$x-fix`, and 
 
 ## Conventions
 
+- The default branch is `master`.
 - All clippy warnings are errors (CI enforced)
 - **No `#[allow(...)]`** — fix warnings at the source, never suppress them
 - **Prefer imports over inline paths** — avoid `std::foo::Bar::new()` inline in function bodies when the same path appears 3+ times in a file; add `use std::foo;` at file top (or `use std::foo::Bar;`) instead. Function-body `use` statements (scoped imports) are fine and don't count as inline paths. 1-2 inline uses of common `std::` items are acceptable.
