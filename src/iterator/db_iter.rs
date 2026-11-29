@@ -44,10 +44,19 @@ pub struct DBIterator {
     /// sources' cached tombstones — no inline collection or full-scan preload.
     range_tombstones: FragmentedRangeTombstoneList,
     config: Arc<IterConfig>,
-    /// Overshoot buffer for backward iteration: when collecting entries for one
-    /// user key, we may read the first entry of the *previous* user key. This
-    /// field retains the entry and its source for visibility and level checks.
-    prev_overshoot: Option<(Vec<u8>, LazyValue, usize)>,
+    /// Overshoot buffers for backward iteration: when collecting entries for one
+    /// user key, we read the first entry of the *previous* user key. Keeping the
+    /// key/value buffers resident avoids per-row heap allocations and frees.
+    prev_ov_key: Vec<u8>,
+    prev_ov_val: LazyValue,
+    prev_ov_source: Option<usize>,
+    /// Reusable upper-bound scratch buffer for backward resolution.
+    prev_bound_buf: Vec<u8>,
+    /// Reusable candidate user-key buffer for backward resolution.
+    prev_candidate_buf: Vec<u8>,
+    /// Reusable best-version buffers for backward resolution.
+    prev_best_key: Vec<u8>,
+    prev_best_val: LazyValue,
     /// True when the last operation was a backward resolution (prev/seek_to_last).
     /// On the next forward iteration (next_visible), the merger must be re-seeked
     /// past the current user key to resume forward scanning correctly.
@@ -99,7 +108,13 @@ impl DBIterator {
             needs_advance: true,
             range_tombstones: FragmentedRangeTombstoneList::empty(),
             config: IterConfig::empty(),
-            prev_overshoot: None,
+            prev_ov_key: Vec::new(),
+            prev_ov_val: LazyValue::empty(),
+            prev_ov_source: None,
+            prev_bound_buf: Vec::new(),
+            prev_candidate_buf: Vec::new(),
+            prev_best_key: Vec::new(),
+            prev_best_val: LazyValue::empty(),
             backward_positioned: false,
             skip_point: None,
             last_seek_key: None,
@@ -208,7 +223,7 @@ impl DBIterator {
         self.has_last_key = false;
         self.needs_advance = true;
         self.needs_lower_prime = false;
-        self.prev_overshoot = None;
+        self.prev_ov_source = None;
         self.prefix_exhausted = false;
     }
 
@@ -235,7 +250,7 @@ impl DBIterator {
         self.has_last_key = false;
         self.needs_advance = false;
         self.needs_lower_prime = false;
-        self.prev_overshoot = None;
+        self.prev_ov_source = None;
         self.backward_positioned = false;
     }
 
@@ -297,7 +312,7 @@ impl DBIterator {
                 self.has_last_key = false;
                 self.needs_advance = true;
                 self.recycle_current();
-                self.prev_overshoot = None;
+                self.prev_ov_source = None;
                 self.backward_positioned = false;
                 return;
             }
@@ -307,7 +322,7 @@ impl DBIterator {
         self.prefix_exhausted = true;
         self.recycle_current();
         self.needs_advance = false;
-        self.prev_overshoot = None;
+        self.prev_ov_source = None;
         self.backward_positioned = false;
     }
 
@@ -323,7 +338,7 @@ impl DBIterator {
         // Re-seek forward past the last user key so forward iteration resumes correctly.
         if self.backward_positioned {
             self.backward_positioned = false;
-            self.prev_overshoot = None;
+            self.prev_ov_source = None;
             self.has_dedup_key = false;
             if self.has_last_key {
                 use crate::types::InternalKey;
@@ -493,7 +508,7 @@ impl DBIterator {
         }
         if self.backward_positioned {
             self.backward_positioned = false;
-            self.prev_overshoot = None;
+            self.prev_ov_source = None;
             self.has_dedup_key = false;
             if self.has_last_key {
                 use crate::types::InternalKey;
@@ -634,11 +649,25 @@ impl DBIterator {
     /// step starts at the end. After a seek it consumes the positioned row.
     pub fn step_prev(&mut self) -> crate::Result<Option<(&[u8], &[u8])>> {
         if self.needs_advance {
-            if let Some((key, _)) = self.current.take() {
-                self.resolve_prev_user_key(Some(&key));
+            if let Some((mut key, val)) = self.current.take() {
+                self.prev_bound_buf.clear();
+                self.prev_bound_buf.extend_from_slice(&key);
+                key.clear();
+                if self.prev_best_key.capacity() == 0 {
+                    self.prev_best_key = key;
+                } else if key.capacity() > self.scratch_key.capacity() {
+                    self.scratch_key = key;
+                }
+                if matches!(self.prev_best_val, LazyValue::Inline(ref v) if v.is_empty()) {
+                    self.prev_best_val = val;
+                } else {
+                    self.scratch_val = val;
+                }
+                self.resolve_prev_user_key(true);
             } else if self.has_last_key {
-                let key = self.last_user_key.clone();
-                self.resolve_prev_user_key(Some(&key));
+                self.prev_bound_buf.clear();
+                self.prev_bound_buf.extend_from_slice(&self.last_user_key);
+                self.resolve_prev_user_key(true);
             } else if self.last_seek_key.is_some() {
                 self.ensure_current();
             } else {
@@ -693,7 +722,7 @@ impl DBIterator {
         self.has_last_key = false;
         self.needs_advance = true;
         self.recycle_current();
-        self.prev_overshoot = None;
+        self.prev_ov_source = None;
         self.backward_positioned = false;
     }
 
@@ -721,7 +750,7 @@ impl DBIterator {
         self.has_last_key = false;
         self.needs_advance = true;
         self.recycle_current();
-        self.prev_overshoot = None;
+        self.prev_ov_source = None;
         self.last_seek_key = Some(Vec::new());
         self.backward_positioned = false;
     }
@@ -743,33 +772,32 @@ impl DBIterator {
             self.needs_advance = false;
             self.has_dedup_key = false;
             self.has_last_key = false;
-            self.prev_overshoot = None;
+            self.prev_ov_source = None;
             self.backward_positioned = false;
             return;
         }
 
         let upper_clamps_target = self.config.upper.as_deref().is_some_and(|ub| ub <= target);
-        let (seek_key, bound) = if upper_clamps_target {
+        self.prev_bound_buf.clear();
+        let seek_key = if upper_clamps_target {
             let ub = self.config.upper.as_deref().unwrap();
-            (
-                InternalKey::new(ub, MAX_SEQUENCE_NUMBER, ValueType::RangeDeletion),
-                ub.to_vec(),
-            )
+            self.prev_bound_buf.extend_from_slice(ub);
+            InternalKey::new(ub, MAX_SEQUENCE_NUMBER, ValueType::RangeDeletion)
         } else {
-            let mut bound = target.to_vec();
-            bound.push(0x00);
-            (InternalKey::new(target, 0, ValueType::Deletion), bound)
+            self.prev_bound_buf.extend_from_slice(target);
+            self.prev_bound_buf.push(0x00);
+            InternalKey::new(target, 0, ValueType::Deletion)
         };
 
         // Use merger backward seek to find the last internal key below the effective bound.
         self.merger.seek_for_prev(seek_key.as_bytes());
-        self.prev_overshoot = None;
+        self.prev_ov_source = None;
         self.has_dedup_key = false;
         self.has_last_key = false;
 
         // Walk backward with inline resolution.
-        // For an unclamped target, bound = target + \0 includes target itself.
-        self.resolve_prev_user_key(Some(&bound));
+        // For an unclamped target, prev_bound_buf = target + \0 includes target itself.
+        self.resolve_prev_user_key(true);
     }
 
     /// Internal: given the merger positioned backward at or before target,
@@ -782,89 +810,69 @@ impl DBIterator {
     /// Internal key ordering: user_key ASC, seq DESC. When walking backward,
     /// entries for the same user_key appear in seq ascending order (low→high).
     /// The LAST entry with seq <= snapshot is the newest visible version.
-    fn resolve_prev_user_key(&mut self, skip_bound: Option<&[u8]>) {
+    fn resolve_prev_user_key(&mut self, mut has_bound: bool) {
         if self.has_failed() {
             self.halt_on_error();
             return;
         }
-        let mut current_bound: Option<Vec<u8>> = skip_bound.map(|b| b.to_vec());
+        let mut iter_key = std::mem::take(&mut self.scratch_key);
+        let mut iter_val = std::mem::replace(&mut self.scratch_val, LazyValue::empty());
 
         loop {
-            // Collect all entries for the first user_key < current_bound.
-            // Because internal keys sort (user_key ASC, seq DESC), walking backward
-            // we first see the lowest-seq entries, then higher-seq ones for the same user_key.
-            let mut candidate_uk: Option<Vec<u8>> = None;
-            // Best visible entry: (user_key, value) with highest seq <= snapshot
-            let mut best_entry: Option<(Vec<u8>, LazyValue)> = None;
+            let mut has_candidate = false;
+            let mut has_best_value = false;
             let mut best_seq: SequenceNumber = 0;
-            // Track if best visible version is a deletion
             let mut best_is_deletion = false;
-            // LSM level the current best_entry came from (for cross-level
-            // tombstone pruning).
             let mut best_level: usize = usize::MAX;
 
-            // First, consume any overshoot entry saved from a previous backward walk
-            let first_entry = self
-                .prev_overshoot
-                .take()
-                .or_else(|| self.merger.prev_entry());
+            let mut next_source = if let Some(ov_src) = self.prev_ov_source.take() {
+                std::mem::swap(&mut iter_key, &mut self.prev_ov_key);
+                std::mem::swap(&mut iter_val, &mut self.prev_ov_val);
+                Some(ov_src)
+            } else {
+                self.merger.prev_entry_into(&mut iter_key, &mut iter_val)
+            };
 
-            let mut iter_entry = first_entry;
-
-            while let Some((ikey, value, source)) = iter_entry.take() {
-                let (uk_len, seq, vt) = match decode_internal_key(&ikey) {
+            while let Some(source) = next_source {
+                let (uk_len, seq, vt) = match decode_internal_key(&iter_key) {
                     Err(e) => {
+                        self.scratch_key = iter_key;
+                        self.scratch_val = iter_val;
                         self.key_decode_error = Some(e);
                         self.halt_on_error();
                         return;
                     }
                     Ok((uk, seq, vt)) => (uk.len(), seq, vt),
                 };
-                let uk = &ikey[..uk_len];
+                let uk = &iter_key[..uk_len];
 
-                // Skip entries >= current_bound (same or later user key) before
-                // checking prefix/lower bounds so boundary keys at or above
-                // prefix_successor never prematurely terminate the walk.
-                if let Some(ref bound) = current_bound
-                    && uk >= bound.as_slice()
-                {
-                    iter_entry = self.merger.prev_entry();
+                if has_bound && uk >= self.prev_bound_buf.as_slice() {
+                    next_source = self.merger.prev_entry_into(&mut iter_key, &mut iter_val);
                     continue;
                 }
 
-                // Lower bound guard
                 if let Some(ref lb) = self.config.lower
                     && uk < lb.as_slice()
                 {
                     break;
                 }
 
-                match &candidate_uk {
-                    None => {
-                        // First entry for a new user key < current_bound
-                        candidate_uk = Some(uk.to_vec());
-                    }
-                    Some(cuk) => {
-                        if uk != cuk.as_slice() {
-                            // We've moved to a different (earlier) user key.
-                            // Save this entry (with its level) as overshoot for
-                            // next iteration.
-                            self.prev_overshoot = Some((ikey, value, source));
-                            break;
-                        }
-                    }
+                if !has_candidate {
+                    self.prev_candidate_buf.clear();
+                    self.prev_candidate_buf.extend_from_slice(uk);
+                    has_candidate = true;
+                } else if uk != self.prev_candidate_buf.as_slice() {
+                    std::mem::swap(&mut self.prev_ov_key, &mut iter_key);
+                    std::mem::swap(&mut self.prev_ov_val, &mut iter_val);
+                    self.prev_ov_source = Some(source);
+                    break;
                 }
 
-                // Skip range deletion entries — tombstones are pre-loaded.
                 if vt == ValueType::RangeDeletion {
-                    iter_entry = self.merger.prev_entry();
+                    next_source = self.merger.prev_entry_into(&mut iter_key, &mut iter_val);
                     continue;
                 }
 
-                // Track the highest-seq visible version for this user key.
-                // Backward order = seq ascending, so each new entry has higher seq.
-                // Use >= so that sequence-0 entries (produced by bottommost compaction)
-                // are correctly picked up when best_seq starts at 0.
                 if (seq <= self.sequence || (self.has_batch_overlay && source == 0))
                     && seq >= best_seq
                 {
@@ -872,84 +880,73 @@ impl DBIterator {
                     best_level = self.merger.source_level(source);
                     best_is_deletion = vt == ValueType::Deletion;
                     if !best_is_deletion {
-                        // Truncate ikey to user key in-place
-                        let mut user_key = ikey;
-                        user_key.truncate(uk_len);
-                        best_entry = Some((user_key, value));
+                        self.prev_best_key.clear();
+                        self.prev_best_key.extend_from_slice(uk);
+                        std::mem::swap(&mut self.prev_best_val, &mut iter_val);
+                        has_best_value = true;
                     } else {
-                        best_entry = None;
+                        has_best_value = false;
                     }
                 }
 
-                iter_entry = self.merger.prev_entry();
+                next_source = self.merger.prev_entry_into(&mut iter_key, &mut iter_val);
             }
 
-            // A failed source may hold newer versions of the candidate that
-            // were never read, so the best entry seen is not the visible one.
             if self.merger.has_failed() {
+                self.scratch_key = iter_key;
+                self.scratch_val = iter_val;
                 self.halt_on_error();
                 return;
             }
 
-            match candidate_uk {
-                Some(cuk) => {
-                    if best_is_deletion {
-                        // Newest visible version is a deletion — skip this user key
-                        current_bound = Some(cuk);
-                        continue;
-                    }
-                    match best_entry {
-                        Some((uk, val)) => {
-                            // Check range tombstone coverage (O(log T) binary search),
-                            // excluding tombstones strictly deeper than best_level —
-                            // mirrors next_visible()'s Action::TakeCheckTombstone handling.
-                            let level_filter = if best_level != usize::MAX {
-                                Some(best_level)
-                            } else {
-                                None
-                            };
-                            let covered =
-                                self.range_tombstones.max_covering_tombstone_seq_for_level(
-                                    &uk,
-                                    self.tombstone_snapshot(),
-                                    level_filter,
-                                ) > best_seq;
-                            if covered {
-                                // Covered by range tombstone — skip
-                                current_bound = Some(cuk);
-                                continue;
-                            }
-                            // Check skip_point callback
-                            if self.skip_point.as_ref().is_some_and(|sp| sp(&uk))
-                                || !self.config.matches(&uk)
-                            {
-                                current_bound = Some(cuk);
-                                continue;
-                            }
-                            // Save user key for forward re-seek on direction change
-                            self.last_user_key.clear();
-                            self.last_user_key.extend_from_slice(&uk);
-                            self.has_last_key = true;
-                            self.has_dedup_key = false;
-                            self.backward_positioned = true;
-                            self.current = Some((uk, val));
-                            self.needs_advance = false;
-                            return;
-                        }
-                        None => {
-                            // No visible version (all entries too new) — skip
-                            current_bound = Some(cuk);
-                            continue;
-                        }
-                    }
+            if has_candidate {
+                if best_is_deletion || !has_best_value {
+                    std::mem::swap(&mut self.prev_bound_buf, &mut self.prev_candidate_buf);
+                    has_bound = true;
+                    continue;
                 }
-                None => {
-                    // No more entries
-                    self.current = None;
-                    self.needs_advance = false;
-                    self.backward_positioned = false;
-                    return;
+                let level_filter = if best_level != usize::MAX {
+                    Some(best_level)
+                } else {
+                    None
+                };
+                let covered = self.range_tombstones.max_covering_tombstone_seq_for_level(
+                    &self.prev_best_key,
+                    self.tombstone_snapshot(),
+                    level_filter,
+                ) > best_seq;
+                if covered
+                    || self
+                        .skip_point
+                        .as_ref()
+                        .is_some_and(|sp| sp(&self.prev_best_key))
+                    || !self.config.matches(&self.prev_best_key)
+                {
+                    std::mem::swap(&mut self.prev_bound_buf, &mut self.prev_candidate_buf);
+                    has_bound = true;
+                    continue;
                 }
+                self.last_user_key.clear();
+                self.last_user_key.extend_from_slice(&self.prev_best_key);
+                self.has_last_key = true;
+                self.has_dedup_key = false;
+                self.backward_positioned = true;
+                let mut out_key = std::mem::take(&mut self.scratch_key);
+                std::mem::swap(&mut out_key, &mut self.prev_best_key);
+                self.scratch_key = iter_key;
+                let mut out_val = std::mem::replace(&mut self.scratch_val, LazyValue::empty());
+                std::mem::swap(&mut out_val, &mut self.prev_best_val);
+                self.scratch_val = iter_val;
+                self.current = Some((out_key, out_val));
+                self.needs_advance = false;
+                return;
+            } else {
+                self.scratch_key = iter_key;
+                self.scratch_val = iter_val;
+                self.current = None;
+                self.needs_advance = false;
+                self.backward_positioned = false;
+                return;
             }
         }
     }
@@ -959,17 +956,18 @@ impl DBIterator {
     /// Resolving a row can traverse multiple versions and deleted keys. Each
     /// backward step through a memtable searches its skiplist for the predecessor.
     pub fn prev(&mut self) {
-        // Ensure we have a current entry to move backwards from
         self.ensure_current();
-        let saved_key = match &self.current {
-            Some((k, _)) => k.clone(),
-            None => {
-                // No current entry; nothing to go back from
-                return;
-            }
+        let Some((k, v)) = self.current.take() else {
+            return;
         };
+        self.prev_bound_buf.clear();
+        self.prev_bound_buf.extend_from_slice(&k);
+        if k.capacity() > self.scratch_key.capacity() {
+            self.scratch_key = k;
+        }
+        self.scratch_val = v;
 
-        self.resolve_prev_user_key(Some(&saved_key));
+        self.resolve_prev_user_key(true);
     }
 
     /// Seek to the last visible key. Positions the iterator on the very last entry.
@@ -986,22 +984,22 @@ impl DBIterator {
         }
         self.prefix_exhausted = false;
 
-        // Determine the effective upper bound for backward seek.
-        let resolve_bound = self.config.upper.clone();
-        if let Some(ref ub) = resolve_bound {
-            // Upper-bound constrained: seek backward from upper bound.
+        let has_bound = if let Some(ref ub) = self.config.upper {
+            self.prev_bound_buf.clear();
+            self.prev_bound_buf.extend_from_slice(ub);
             let seek_key = InternalKey::new(ub, MAX_SEQUENCE_NUMBER, ValueType::RangeDeletion);
             self.merger.seek_for_prev(seek_key.as_bytes());
+            true
         } else {
             self.merger.seek_to_last_merge();
-        }
+            false
+        };
 
         self.has_dedup_key = false;
         self.has_last_key = false;
-        self.prev_overshoot = None;
+        self.prev_ov_source = None;
 
-        // Use inline backward resolution to find the last visible key
-        self.resolve_prev_user_key(resolve_bound.as_deref());
+        self.resolve_prev_user_key(has_bound);
     }
 
     /// Return the most recently resolved visible user key since the last seek,

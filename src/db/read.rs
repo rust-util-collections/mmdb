@@ -132,7 +132,9 @@ impl ReadState {
         );
 
         for mem in std::iter::once(&sv.active_memtable).chain(&sv.immutable_memtables) {
-            if let Some((value, _seq)) = mem.point_value(key, sequence, tomb_seq) {
+            if !mem.is_empty()
+                && let Some((value, _seq)) = mem.point_value(key, sequence, tomb_seq)
+            {
                 return Ok(value);
             }
         }
@@ -220,9 +222,11 @@ impl ReadState {
             );
         }
         for mem in std::iter::once(&sv.active_memtable).chain(&sv.immutable_memtables) {
-            sources.push(
-                IterSource::from_memtable(MemTableCursorIter::new(mem.clone())).with_level(0),
-            );
+            if mem.has_points_in_half_open_range(lower, upper) {
+                sources.push(
+                    IterSource::from_memtable(MemTableCursorIter::new(mem.clone())).with_level(0),
+                );
+            }
             mem.with_range_tombstones(|ranges| {
                 tombstones.extend(
                     ranges
@@ -236,8 +240,10 @@ impl ReadState {
             });
         }
 
+        let effective_prefix = prefix.or_else(|| inferred_range_prefix(lower, upper));
+        let fill_index_cache = options.effective_fill_index_cache();
         let mut config = IterConfig::new(lower, upper, &options.block_property_filters);
-        config.prefix = prefix.map(Arc::from);
+        config.prefix = effective_prefix.map(Arc::from);
         for level in 0..version.num_levels {
             let files = version.level_files(level);
             if files.is_empty() {
@@ -265,19 +271,36 @@ impl ReadState {
                 for file in files {
                     if upper.is_some_and(|hi| types::user_key(&file.meta.smallest_key) >= hi)
                         || lower.is_some_and(|lo| types::user_key(&file.meta.largest_key) < lo)
-                        || prefix.is_some_and(|p| !file.reader.prefix_may_match(p))
+                        || effective_prefix.is_some_and(|p| !file.reader.prefix_may_match(p))
                     {
                         continue;
                     }
                     let iter = TableIterator::new(file.reader.clone())
                         .with_fill_cache(options.fill_cache)
-                        .with_fill_index_cache(options.effective_fill_index_cache());
+                        .with_fill_index_cache(fill_index_cache);
                     sources.push(IterSource::from_table_iter(iter).with_level(0));
                 }
             } else {
+                let lo_idx = lower.map_or(0, |lo| {
+                    files.partition_point(|f| types::user_key(&f.meta.largest_key) < lo)
+                });
+                let hi_idx = upper.map_or(files.len(), |hi| {
+                    files.partition_point(|f| types::user_key(&f.meta.smallest_key) < hi)
+                });
+                if lo_idx >= hi_idx {
+                    continue;
+                }
+                if let Some(p) = effective_prefix
+                    && hi_idx - lo_idx <= 4
+                    && !files[lo_idx..hi_idx]
+                        .iter()
+                        .any(|f| f.reader.prefix_may_match(p))
+                {
+                    continue;
+                }
                 let iter = LevelIterator::for_level(version.clone(), level)
                     .with_fill_cache(options.fill_cache)
-                    .with_fill_index_cache(options.effective_fill_index_cache());
+                    .with_fill_index_cache(fill_index_cache);
                 sources.push(IterSource::from_level_iter(iter).with_level(level));
             }
         }
@@ -405,6 +428,20 @@ impl ReadState {
                 .min(sv.ingest_ceiling.load(Ordering::Acquire))),
         }
     }
+}
+
+/// Longest prefix of `lo` guaranteed to prefix every user key in `[lo, hi)`.
+fn inferred_range_prefix<'a>(lower: Option<&'a [u8]>, upper: Option<&[u8]>) -> Option<&'a [u8]> {
+    let (lo, hi) = lower.zip(upper)?;
+    debug_assert!(lo < hi);
+    let common = lo.iter().zip(hi).take_while(|(a, b)| a == b).count();
+    let len = if common < lo.len() && hi.len() == common + 1 && hi[common] == lo[common] + 1 {
+        let trailing_ff = lo[common + 1..].iter().take_while(|&&b| b == 0xff).count();
+        common + 1 + trailing_ff
+    } else {
+        common
+    };
+    (len > 0).then_some(&lo[..len])
 }
 
 #[cfg(test)]
@@ -671,5 +708,85 @@ mod tests {
             "SST range-deleted owned get allocated {sst_bytes} bytes"
         );
         assert_eq!(snap.get(b"k").unwrap().as_deref(), Some(payload.as_slice()));
+    }
+
+    #[test]
+    fn iter_with_range_infers_shared_prefix_and_skips_unmatched_ssts() {
+        assert_eq!(
+            inferred_range_prefix(
+                Some(b"\x02\x00\x00\x00\x01\x10"),
+                Some(b"\x02\x00\x00\x00\x01\x20")
+            ),
+            Some(b"\x02\x00\x00\x00\x01".as_slice())
+        );
+        assert_eq!(
+            inferred_range_prefix(Some(b"\x02\x00\xff"), Some(b"\x02\x01")),
+            Some(b"\x02\x00\xff".as_slice())
+        );
+        assert_eq!(inferred_range_prefix(Some(b"\x01"), Some(b"\x03")), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DbOptions::default()
+            .with_prefix_len(4)
+            .with_bloom_bits_per_key(24);
+        let db = DB::open(opts, dir.path()).unwrap();
+        db.put(b"tblA_0001", b"v1").unwrap();
+        db.put(b"tblC_0001", b"v2").unwrap();
+        db.flush().unwrap();
+
+        let misses_before = db
+            .get_property("stats.block_cache_misses")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        let read_opts = ReadOptions::default().with_fill_cache(false);
+        let mut it = db
+            .iter_with_range(&read_opts, Some(b"tblB_0000"), Some(b"tblB_9999"))
+            .unwrap();
+        assert!(it.step_next().unwrap().is_none());
+        let misses_after = db
+            .get_property("stats.block_cache_misses")
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert_eq!(
+            misses_after, misses_before,
+            "prefix bloom should skip L0 SST whose [tblA..tblC] range spans tblB"
+        );
+    }
+
+    #[test]
+    fn steady_state_step_prev_reuses_buffers_without_allocating() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        for i in 0..64u32 {
+            let k = format!("row_{i:04}");
+            db.put(k.as_bytes(), &[b'x'; 128]).unwrap();
+        }
+        db.flush().unwrap();
+        db.compact().unwrap();
+        // Warm the block cache once so we measure steady-state iterator stepping.
+        {
+            let mut warm = db.iter().unwrap();
+            while warm.step_next().unwrap().is_some() {}
+        }
+        let mut iter = db.iter().unwrap();
+        // Prime one full restart segment (default restart interval = 16) so the
+        // iterator's segment arena reaches its steady-state capacity.
+        for _ in 0..17 {
+            assert!(iter.step_prev().unwrap().is_some());
+        }
+        let (count, allocated) = crate::test_alloc::count_allocated(|| {
+            let mut seen = 0usize;
+            while iter.step_prev().unwrap().is_some() {
+                seen += 1;
+            }
+            seen
+        });
+        assert_eq!(count, 47);
+        assert_eq!(
+            allocated, 0,
+            "steady-state step_prev allocated {allocated} bytes"
+        );
     }
 }

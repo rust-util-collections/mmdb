@@ -151,16 +151,15 @@ impl<C: KeyComparator> MergingIterator<C> {
             }
         }
 
-        // Collect non-exhausted source indices
-        let mut valid = Vec::new();
+        // Collect non-exhausted source indices into the existing heap buffer.
+        self.heap.clear();
         for i in 0..self.sources.len() {
             if self.sources[i].has_peeked {
-                valid.push(i);
+                self.heap.push(i);
             } else if self.latch_source_error(i) {
                 return;
             }
         }
-        self.heap = valid;
         self.heap_size = self.heap.len();
 
         // Build heap (bottom-up)
@@ -268,8 +267,13 @@ impl<C: KeyComparator> MergingIterator<C> {
         Some(entry)
     }
 
-    /// Get the previous key, value and source index in backward order.
-    pub fn prev_entry(&mut self) -> Option<(Vec<u8>, LazyValue, usize)> {
+    /// Get the previous key, value and source index in backward order,
+    /// recycling caller buffers via `swap` (`0` steady-state heap allocations).
+    pub fn prev_entry_into(
+        &mut self,
+        key_out: &mut Vec<u8>,
+        val_out: &mut LazyValue,
+    ) -> Option<usize> {
         if self.error.is_some() {
             return None;
         }
@@ -280,21 +284,20 @@ impl<C: KeyComparator> MergingIterator<C> {
         // Single-source fast path: bypass heap entirely (mirrors next_entry).
         if self.single_source {
             self.initialized = true;
-            // Check has_peeked directly — do NOT call take_peeked() which
-            // would trigger forward advance_into_buffers when source is exhausted backward.
             if !self.sources[0].has_peeked {
                 self.latch_source_error(0);
                 return None;
             }
-            let entry = self.sources[0].take_peeked();
-            if let Some(ref entry) = entry {
-                self.current_key.clear();
-                self.current_key.extend_from_slice(&entry.0);
-                if !self.sources[0].prev_advance() {
-                    self.latch_source_error(0);
-                }
+            if !self.sources[0].take_peeked_into(key_out, val_out) {
+                self.latch_source_error(0);
+                return None;
             }
-            return entry.map(|(key, value)| (key, value, 0));
+            self.current_key.clear();
+            self.current_key.extend_from_slice(key_out);
+            if !self.sources[0].prev_advance() {
+                self.latch_source_error(0);
+            }
+            return Some(0);
         }
 
         self.init_heap();
@@ -305,21 +308,31 @@ impl<C: KeyComparator> MergingIterator<C> {
 
         // In backward mode, heap[0] is the source with the LARGEST key (max-heap)
         let max_idx = self.heap[0];
-        let entry = self.sources[max_idx].take_peeked()?;
+        if !self.sources[max_idx].take_peeked_into(key_out, val_out) {
+            return None;
+        }
 
         self.current_key.clear();
-        self.current_key.extend_from_slice(&entry.0);
+        self.current_key.extend_from_slice(key_out);
 
-        // Move this source backward
+        // Move this source backward (after `take_peeked_into` recycled `key_out`/`val_out`
+        // into `self.sources[max_idx]`).
         if self.sources[max_idx].prev_advance() {
-            // Source still has entries backward — sift down to maintain heap
             self.sift_down(0);
         } else {
-            // Source exhausted (or failed) backward — remove from heap
             self.remove_exhausted_top(max_idx);
         }
 
-        Some((entry.0, entry.1, max_idx))
+        Some(max_idx)
+    }
+
+    /// Get the previous key, value and source index in backward order.
+    #[cfg(test)]
+    pub fn prev_entry(&mut self) -> Option<(Vec<u8>, LazyValue, usize)> {
+        let mut key = Vec::new();
+        let mut val = LazyValue::empty();
+        self.prev_entry_into(&mut key, &mut val)
+            .map(|src| (key, val, src))
     }
 
     /// Switch from backward to forward direction.

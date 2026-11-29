@@ -658,6 +658,28 @@ impl MemTable {
         self.approximate_size.load(Ordering::Relaxed) == 0
     }
 
+    /// Return `true` if any point entry in this memtable falls within the
+    /// half-open user-key interval `[lower, upper)`.
+    pub(crate) fn has_points_in_half_open_range(
+        &self,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        let tag = (!crate::types::pack_sequence_and_type(
+            crate::types::MAX_SEQUENCE_NUMBER,
+            ValueType::RangeDeletion,
+        ))
+        .to_be_bytes();
+        let min_key = lower.unwrap_or(&[]);
+        if let Some((encoded, _)) = self.inner.lower_bound(min_key, &tag) {
+            return upper.is_none_or(|hi| crate::types::user_key(encoded) < hi);
+        }
+        false
+    }
+
     /// Return `true` if any point entry or range tombstone in this memtable
     /// overlaps the closed user-key span `[min_key, max_key]`.
     pub(crate) fn overlaps_user_key_range(&self, min_key: &[u8], max_key: &[u8]) -> bool {
