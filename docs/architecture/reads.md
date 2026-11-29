@@ -23,7 +23,7 @@ while a read continues using its original sources. [Read path](../../src/db/read
 
 ## Point lookups
 
-`get`, `get_pinned`, and `contains_key` use the same visibility rules.
+`get`, `get_pinned`, `with_value`, and `contains_key` use the same visibility rules.
 
 1. Find the highest visible range-deletion sequence covering the key in the
    active and immutable memtables. Probe their point entries newest memtable

@@ -2,7 +2,7 @@
 //! Snapshot registrations retain only a weak reference to this state.
 use super::*;
 use crate::{
-    manifest::version::TableFile,
+    manifest::version::{TableFile, Version},
     pinned::PointValue,
     sst::table_reader::{GroupedPointBlocks, PointProbe},
     types::MAX_GROUPED_READ_KEYS,
@@ -101,34 +101,15 @@ impl ReadState {
         let mut visitor = Some(f);
         let version = &sv.version;
         for level in 0..version.num_levels {
-            let files = version.level_files(level);
-            for reader in version.range_readers(level) {
-                if !reader
-                    .range_deletion_bounds()
-                    .is_some_and(|(begin, end)| begin <= key && key < end)
-                {
-                    continue;
-                }
-                #[cfg(test)]
-                tests::RANGE_DIRECTORY_SEARCHES.with(|n| n.set(n.get() + 1));
-                tomb_seq = tomb_seq.max(
-                    reader
-                        .covering_sequence(key, sequence, options.fill_cache)
-                        .ctx()?,
-                );
-            }
-            let candidates = if level == 0 {
-                files
-            } else {
-                let end = files.partition_point(|f| types::user_key(&f.meta.smallest_key) <= key);
-                &files[end.saturating_sub(1)..end]
-            };
-            for file in candidates {
-                if key < types::user_key(&file.meta.smallest_key)
-                    || key > types::user_key(&file.meta.largest_key)
-                {
-                    continue;
-                }
+            tomb_seq = update_level_covering_tombstone_seq(
+                version,
+                level,
+                key,
+                sequence,
+                options.fill_cache,
+                tomb_seq,
+            )?;
+            for file in level_point_candidates(version, level, key) {
                 if let ControlFlow::Break(out) = file
                     .reader
                     .visit_point_with_probe(
@@ -137,12 +118,7 @@ impl ReadState {
                         options.fill_cache,
                         fill_index_cache,
                         |value, _seq| {
-                            if level >= 2
-                                && self.stats.record_l2_read_sample(level)
-                                && !self.read_only
-                            {
-                                self.check_read_compaction();
-                            }
+                            self.maybe_sample_l2_read(level);
                             if let Some(bytes) = value {
                                 self.stats.record_read((key.len() + bytes.len()) as u64);
                             }
@@ -271,46 +247,29 @@ impl ReadState {
 
         let version = &sv.version;
         for level in 0..version.num_levels {
-            let files = version.level_files(level);
-            // Tombstone ends may extend beyond the last point in an SST.
-            // Check covering deletions before resolving any point at this level.
-            for reader in version.range_readers(level) {
-                if !reader
-                    .range_deletion_bounds()
-                    .is_some_and(|(begin, end)| begin <= key && key < end)
-                {
-                    continue;
-                }
-                #[cfg(test)]
-                tests::RANGE_DIRECTORY_SEARCHES.with(|n| n.set(n.get() + 1));
-                tomb_seq = tomb_seq.max(
-                    reader
-                        .covering_sequence(key, sequence, options.fill_cache)
-                        .ctx()?,
-                );
-            }
-            let candidates = if level == 0 {
-                files
-            } else {
-                // L1+ has disjoint point-key ranges ordered by smallest key.
-                let end = files.partition_point(|f| types::user_key(&f.meta.smallest_key) <= key);
-                &files[end.saturating_sub(1)..end]
-            };
-            for file in candidates {
-                if key < types::user_key(&file.meta.smallest_key)
-                    || key > types::user_key(&file.meta.largest_key)
-                {
-                    continue;
-                }
+            tomb_seq = update_level_covering_tombstone_seq(
+                version,
+                level,
+                key,
+                sequence,
+                options.fill_cache,
+                tomb_seq,
+            )?;
+            for file in level_point_candidates(version, level, key) {
                 if let Some((value, _seq)) = probe(file, tomb_seq).ctx()? {
-                    if level >= 2 && self.stats.record_l2_read_sample(level) && !self.read_only {
-                        self.check_read_compaction();
-                    }
+                    self.maybe_sample_l2_read(level);
                     return Ok(value);
                 }
             }
         }
         Ok(None)
+    }
+
+    #[inline]
+    fn maybe_sample_l2_read(&self, level: usize) {
+        if level >= 2 && self.stats.record_l2_read_sample(level) && !self.read_only {
+            self.check_read_compaction();
+        }
     }
 
     pub(super) fn scan(
@@ -555,6 +514,50 @@ impl ReadState {
                 .min(sv.ingest_ceiling.load(Ordering::Acquire))),
         }
     }
+}
+
+/// Fold covering range-deletion sequences at `level` into `tomb_seq`.
+/// Tombstone ends may extend beyond the last point or range start in an SST,
+/// so every covering `range_readers(level)` entry must be checked before
+/// pruning point candidates by file metadata bounds.
+#[inline]
+fn update_level_covering_tombstone_seq(
+    version: &Version,
+    level: usize,
+    key: &[u8],
+    sequence: SequenceNumber,
+    fill_cache: bool,
+    mut tomb_seq: SequenceNumber,
+) -> Result<SequenceNumber> {
+    for reader in version.range_readers(level) {
+        if !reader
+            .range_deletion_bounds()
+            .is_some_and(|(begin, end)| begin <= key && key < end)
+        {
+            continue;
+        }
+        #[cfg(test)]
+        tests::RANGE_DIRECTORY_SEARCHES.with(|n| n.set(n.get() + 1));
+        tomb_seq = tomb_seq.max(reader.covering_sequence(key, sequence, fill_cache).ctx()?);
+    }
+    Ok(tomb_seq)
+}
+
+#[inline]
+fn level_point_candidates<'a>(
+    version: &'a Version,
+    level: usize,
+    key: &'a [u8],
+) -> impl Iterator<Item = &'a TableFile> {
+    let slice = if level == 0 {
+        version.level_files(0)
+    } else {
+        version.files[level].disjoint_candidate_slice(key)
+    };
+    slice.iter().filter(move |file| {
+        key >= types::user_key(&file.meta.smallest_key)
+            && key <= types::user_key(&file.meta.largest_key)
+    })
 }
 
 /// Longest prefix of `lo` guaranteed to prefix every user key in `[lo, hi)`.
@@ -1104,5 +1107,74 @@ mod tests {
         let mut iter = db.iter().unwrap();
         let (first_k, first_v) = iter.step_next().unwrap().unwrap();
         assert_eq!((first_k, first_v), (b"a".as_slice(), b"keep".as_slice()));
+    }
+
+    #[test]
+    fn owned_pinned_callback_and_grouped_reads_agree_across_cross_file_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            DbOptions::default().with_l0_compaction_trigger(usize::MAX),
+            dir.path(),
+        )
+        .unwrap();
+
+        // Deeper SSTs: `c` (covered), `d` (exclusive tombstone end), `h` (hit).
+        db.ingest_sorted([
+            (b"c".as_slice(), b"old_c".as_slice()),
+            (b"d", b"end_d"),
+            (b"h", b"hit_h"),
+        ])
+        .unwrap();
+        let snap_before = db.snapshot();
+
+        // Separate L0 SST whose point metadata ends at `b`, while its range
+        // tombstone `[b, d)` reaches past `largest_key` to cover `c` and stop
+        // before `d`.
+        db.put(b"a", b"l0_a").unwrap();
+        db.delete_range(b"b", b"d").unwrap();
+        db.flush().unwrap();
+        let snap_after = db.snapshot();
+
+        let keys: &[&[u8]] = &[b"h", b"c", b"d", b"missing", b"c"];
+        for (opts, expected) in [
+            (
+                snap_before.read_options(),
+                [
+                    Some(b"hit_h".as_slice()),
+                    Some(b"old_c"),
+                    Some(b"end_d"),
+                    None,
+                    Some(b"old_c"),
+                ],
+            ),
+            (
+                snap_after.read_options(),
+                [Some(b"hit_h".as_slice()), None, Some(b"end_d"), None, None],
+            ),
+        ] {
+            let grouped = db.get_many_pinned_with_options(&opts, keys).unwrap();
+            assert_eq!(grouped.len(), keys.len());
+            for (&key, (slot, exp)) in keys.iter().zip(grouped.iter().zip(expected)) {
+                assert_eq!(db.get_with_options(&opts, key).unwrap().as_deref(), exp);
+                assert_eq!(
+                    db.get_pinned_with_options(&opts, key).unwrap().as_deref(),
+                    exp
+                );
+                assert_eq!(
+                    db.contains_key_with_options(&opts, key).unwrap(),
+                    exp.is_some()
+                );
+                let mut calls = 0usize;
+                let borrowed = db
+                    .with_value(&opts, key, |v| {
+                        calls += 1;
+                        v.map(<[u8]>::to_vec)
+                    })
+                    .unwrap();
+                assert_eq!(calls, 1);
+                assert_eq!(borrowed.as_deref(), exp);
+                assert_eq!(slot.as_deref(), exp);
+            }
+        }
     }
 }

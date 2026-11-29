@@ -439,21 +439,14 @@ fn key_exists_in_disjoint_levels(
     target_user_key: &[u8],
 ) -> Result<bool> {
     for files in levels {
-        let end = files.partition_point(|f| user_key(&f.meta.smallest_key) <= target_user_key);
-        for file in &files[end.saturating_sub(1)..end] {
-            if target_user_key < user_key(&file.meta.smallest_key)
-                || target_user_key > user_key(&file.meta.largest_key)
-            {
-                continue;
-            }
-            if file
+        if let Some(file) = files.disjoint_point_candidate(target_user_key)
+            && file
                 .reader
                 .point_value::<usize>(target_user_key, MAX_SEQUENCE_NUMBER, false)
                 .ctx()?
                 .is_some()
-            {
-                return Ok(true);
-            }
+        {
+            return Ok(true);
         }
     }
     Ok(false)

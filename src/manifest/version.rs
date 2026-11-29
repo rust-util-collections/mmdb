@@ -4,7 +4,7 @@ use std::{cmp::Reverse, collections::HashSet, fmt, ops::Deref, sync::Arc};
 
 use crate::manifest::version_edit::FileMetaData;
 use crate::sst::table_reader::TableReader;
-use crate::types::compare_internal_key;
+use crate::types::{compare_internal_key, user_key};
 
 /// An open SST file with its metadata.
 #[derive(Clone)]
@@ -70,6 +70,25 @@ impl LevelFiles {
             self.range_readers
                 .retain(|reader| !removed_readers.contains(&Arc::as_ptr(reader)));
         }
+    }
+
+    /// Return the 0- or 1-file slice in a sorted disjoint (`L1+`) level whose
+    /// `smallest_key <= key`.
+    #[inline]
+    pub(crate) fn disjoint_candidate_slice(&self, key: &[u8]) -> &[TableFile] {
+        let end = self
+            .files
+            .partition_point(|f| user_key(&f.meta.smallest_key) <= key);
+        &self.files[end.saturating_sub(1)..end]
+    }
+
+    /// Return the single file in a sorted disjoint (`L1+`) level whose point
+    /// metadata range `[smallest_key, largest_key]` covers `key`.
+    #[inline]
+    pub(crate) fn disjoint_point_candidate(&self, key: &[u8]) -> Option<&TableFile> {
+        self.disjoint_candidate_slice(key).first().filter(|file| {
+            key >= user_key(&file.meta.smallest_key) && key <= user_key(&file.meta.largest_key)
+        })
     }
 }
 
