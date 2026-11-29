@@ -1,8 +1,14 @@
-# Scalar SST reads and recovery replay for mqlite
+# Native read, replay and compaction costs in mqlite
 
-This proposal covers mqlite's native point reads, store open and log replay. The control is MMDB PR #4 at `e31658c`. mqlite requests
-pinned bytes for rows missing from its SQL cache. It also reopens stores
-whose WALs and MANIFEST may contain many small records. [mqlite storage adapter](https://github.com/rust-util-collections/mqlite/blob/3c7efecfa640e4679fd98e587f968b7cfd3fddbe/src/storage/mmdb_store.rs)
+The control is MMDB PR #4 at `e31658c`. mqlite reads pinned rows from native
+snapshots, generates compaction inputs as its tables change, and replays
+logs when opening a store. [mqlite storage adapter](https://github.com/rust-util-collections/mqlite/blob/3c7efecfa640e4679fd98e587f968b7cfd3fddbe/src/storage/mmdb_store.rs)
+
+The full-repository review traced SST and cache reads, memtable and iterator
+visibility, write and compaction installation, WAL/MANIFEST recovery and
+open options. The inventory includes 266 tracked files at the control
+revision, including 145 historical benchmark files. The correctness suite
+ran on Linux x86-64. Historical trials were inventoried as archives.
 
 | Operation on Linux x86-64 | PR #4 control | With this change |
 |---|---:|---:|
@@ -31,6 +37,10 @@ to the start of the same buffer. Other values keep only their own bytes.
 The allocation test also covers LZ4 and Zstd, pin survival after close and a
 block shared by two 1 MiB values. [Read tests](../../src/db/read.rs) · [Value ownership](../../src/pinned.rs)
 
+The original mqlite PR #1 used native cache admission for scalar row misses.
+The 1 MiB fixture exercises MMDB's non-admitting path. Callers with their
+own admission policy can reach it when they decline a row.
+
 ## Reuse the pre-lock existence check
 
 Store open checked `CURRENT` twice before the directory lock, and a third
@@ -47,6 +57,27 @@ boundary only on completing a logical record. The regression compares all
 1,027 boundaries with offsets from the writer and checks the last good
 offset after a truncated tail. The syscall count above counts only
 `lseek(SEEK_CUR)` on the fixture file. [Reader and boundary regression](../../src/wal/reader.rs)
+
+## Install a multi-file compaction
+
+While holding the database mutex, installation used to search the current
+level from the beginning for each input. For all 256 inputs in one level,
+the loop required 1 + … + 256 = 32,896 metadata comparisons. The new
+membership check visits 256 files. The same test visits just one file for
+the first input alone and 160 when selecting inputs 129 through 160.
+It checks both the level and the complete file metadata.
+
+Removing 256 entries from the front of the level vector one at a time
+also shifted 32,640 surviving slots. A batched edit now visits each slot
+once and preserves the order of surviving files and range-deletion readers.
+When the edit replaces every live file in a target level, install can skip
+overlap checks against those deleted files for successive outputs.
+Partial replacements still check survivors for overlapping extents.
+
+An eight-SST regression checks both levels on reopen, the previous pinned
+version and failure atomicity for duplicate, missing and wrong-level
+deletions. The before counts above follow from the original loops. The
+new input visit counts come from the regression. [Install checks](../../src/compaction/leveled.rs) · [Version edit tests](../../src/manifest/version_set.rs)
 
 The figures measure operations and allocations on these paths. Native cache
 hits, SQL row-cache hits and competing engines have different work profiles.
