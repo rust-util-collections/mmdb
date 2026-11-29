@@ -230,6 +230,41 @@ impl VersionSet {
         Ok(manifest_number)
     }
 
+    fn remove_files(version: &mut Version, deletions: &[(u32, u64)]) -> Result<()> {
+        let missing = |level, number| {
+            Error::corruption(format!(
+                "VersionEdit deletes SST {number} at level {level} but no such live file exists there"
+            ))
+        };
+        let mut by_level: HashMap<u32, HashSet<u64, FastBuildHasher>> = HashMap::new();
+        for &(level, number) in deletions {
+            if level as usize >= version.num_levels {
+                return Err(Error::corruption(format!(
+                    "VersionEdit deletes SST {number} at out-of-range level {level} (num_levels {})",
+                    version.num_levels
+                )));
+            }
+            if deletions.len() == 1 {
+                let files = Arc::make_mut(&mut version.files[level as usize]);
+                return if files.remove_file(number) {
+                    Ok(())
+                } else {
+                    Err(missing(level, number))
+                };
+            }
+            if !by_level.entry(level).or_default().insert(number) {
+                return Err(missing(level, number));
+            }
+        }
+        for (level, mut numbers) in by_level {
+            Arc::make_mut(&mut version.files[level as usize]).remove_where(|n| numbers.remove(&n));
+            if let Some(missing_number) = numbers.into_iter().next() {
+                return Err(missing(level, missing_number));
+            }
+        }
+        Ok(())
+    }
+
     /// Open and validate job outputs before taking DB::inner. The returned
     /// readers stay live through install even if the table cache evicts them.
     pub(crate) fn prepare_tables<'a>(
@@ -879,21 +914,7 @@ impl VersionSet {
         // Deletions are applied before additions, matching recovery replay.
         // That order defines the semantics when an edit both deletes and adds
         // the same file number (the trivial-move shape).
-        for (level, file_number) in &edit.deleted_files {
-            let level = *level as usize;
-            if level >= self.num_levels {
-                return Err(Error::corruption(format!(
-                    "VersionEdit deletes SST {} at out-of-range level {} (num_levels {})",
-                    file_number, level, self.num_levels
-                )));
-            }
-            if !Arc::make_mut(&mut new_version.files[level]).remove_file(*file_number) {
-                return Err(Error::corruption(format!(
-                    "VersionEdit deletes SST {} at level {} but no such live file exists there",
-                    file_number, level
-                )));
-            }
-        }
+        Self::remove_files(&mut new_version, &edit.deleted_files)?;
 
         // Recovery rejects an addition whose number is already live at any
         // level, including a duplicate within the same edit. Check against the
@@ -1339,6 +1360,103 @@ impl VersionSet {
 mod tests {
     use super::*;
     use crate::ErrorKind;
+
+    #[test]
+    fn bulk_deletions_preserve_live_order_and_publish_only_valid_edits() {
+        use crate::sst::table_builder::{TableBuildOptions, TableBuilder};
+        use crate::types::{InternalKey, ValueType};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut vs = VersionSet::create(dir.path(), 3).unwrap();
+        let mut add = VersionEdit::new();
+        for number in 10..18u64 {
+            let mut builder = TableBuilder::new(
+                &dir.path().join(format!("{number:06}.sst")),
+                TableBuildOptions::default(),
+            )
+            .unwrap();
+            builder
+                .add(
+                    InternalKey::new(&[number as u8], 1, ValueType::RangeDeletion).as_bytes(),
+                    &[number as u8, 255],
+                )
+                .unwrap();
+            let built = builder.finish().unwrap();
+            add.add_file(
+                u32::from(number >= 14),
+                FileMetaData {
+                    number,
+                    file_size: built.file_size,
+                    smallest_key: built.smallest_key.unwrap(),
+                    largest_key: built.largest_key.unwrap(),
+                    has_range_deletions: true,
+                },
+            );
+        }
+        add.set_next_file_number(18);
+        vs.log_and_apply(add).unwrap();
+        vs.sync_manifest().unwrap();
+        let before = vs.current();
+        // The batch removal predicate runs once per source slot even when
+        // every file in a level is selected.
+        let mut level = before.files[0].as_ref().clone();
+        let mut visits = 0;
+        level.remove_where(|_| {
+            visits += 1;
+            true
+        });
+        assert_eq!(visits, before.level_files(0).len());
+        assert!(level.is_empty());
+        let manifest = dir
+            .path()
+            .join(format!("MANIFEST-{:06}", vs.manifest_number));
+        let saved = fs::read(&manifest).unwrap();
+        for deletions in [
+            [(0, 11), (0, 11)],
+            [(0, 11), (1, 10)],
+            [(0, 11), (1, 99)],
+            [(0, 11), (7, 15)],
+        ] {
+            let mut edit = VersionEdit::new();
+            edit.deleted_files.extend(deletions);
+            assert_eq!(
+                vs.log_and_apply(edit).unwrap_err().kind(),
+                ErrorKind::Corruption
+            );
+            assert!(Arc::ptr_eq(&before, &vs.current()));
+            vs.sync_manifest().unwrap();
+            assert_eq!(fs::read(&manifest).unwrap(), saved);
+        }
+        let mut remove = VersionEdit::new();
+        remove
+            .deleted_files
+            .extend([(0, 11), (1, 14), (0, 13), (1, 16)]);
+        vs.log_and_apply(remove).unwrap();
+        let numbers = |version: &Version, level| {
+            version
+                .level_files(level)
+                .iter()
+                .map(|tf| tf.meta.number)
+                .collect::<Vec<_>>()
+        };
+        let after = vs.current();
+        assert_eq!(numbers(&before, 0), [13, 12, 11, 10]);
+        assert_eq!(numbers(&before, 1), [14, 15, 16, 17]);
+        assert_eq!(numbers(&after, 0), [12, 10]);
+        assert_eq!(numbers(&after, 1), [15, 17]);
+        for (level, kept) in [(0, [0, 2]), (1, [1, 3])] {
+            assert_eq!(after.range_readers(level).len(), 2);
+            for (remaining, idx) in after.range_readers(level).iter().zip(kept) {
+                assert!(Arc::ptr_eq(remaining, &before.range_readers(level)[idx]));
+            }
+        }
+        assert!(Arc::ptr_eq(&before.files[2], &after.files[2]));
+        vs.sync_manifest().unwrap();
+        drop(vs);
+        let recovered = VersionSet::recover(dir.path(), 3).unwrap();
+        assert_eq!(numbers(&recovered.current(), 0), [12, 10]);
+        assert_eq!(numbers(&recovered.current(), 1), [15, 17]);
+    }
 
     #[test]
     fn install_shares_untouched_levels_and_preserves_pinned_versions() {
