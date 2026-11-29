@@ -248,9 +248,11 @@ pub struct WriteReport {
     pub group_id: u64,
     /// Number of batches admitted and applied in this write group (`0` for an empty batch).
     pub group_size: usize,
-    /// `true` when this caller drove the group commit (`false` for followers
-    /// and for empty no-op batches). Counting `wal_sync` only when `is_leader`
-    /// is `true` (or deduplicating by `group_id`) avoids overcounting shared syncs.
+    /// `true` when this caller drove the group commit (or is the sole admitted
+    /// batch representative when a `WalFence` drove the group; `false` for
+    /// followers and empty no-op batches). When only a subset of writers opt
+    /// into [`DB::write_with_report`], deduplicate shared `wal_sync` timings by
+    /// `group_id` rather than relying on `is_leader` alone.
     pub is_leader: bool,
     /// Highest sequence number assigned to this caller's batch, or the
     /// current committed sequence for an empty batch.
@@ -261,8 +263,9 @@ pub struct WriteReport {
     /// Leader time spent encoding and buffering WAL records (plus OS-buffer
     /// flush when `WalSync` is not used) for this group.
     pub wal_append: Duration,
-    /// Leader time spent inside `sync_data` (`fdatasync`) when the group
-    /// requested durable WAL sync, or [`Duration::ZERO`] otherwise.
+    /// Leader time spent inside `WalWriter::sync_data` (flushing buffered WAL
+    /// bytes and calling `fdatasync`) when the group requested durable WAL sync,
+    /// or [`Duration::ZERO`] otherwise.
     pub wal_sync: Duration,
     /// Leader time spent applying the group's batches to the active memtable.
     pub memtable_apply: Duration,
@@ -3777,7 +3780,10 @@ impl DB {
     // per distinct snapshot plus the group's newest visible sequence. Snapshots
     // taken later all see that same latest range unless another write covers it,
     // including snapshots acquired via `wants_snapshot` earlier in this group.
-    fn admit_range_stripes(&self, requests: &mut WriteGroup) {
+    // Evaluate range-stripe and same-key partition-index admission in one FIFO
+    // pass so a request rejected by either rule never consumes peer same-key
+    // metadata budget or registers a simulated intra-group snapshot sequence.
+    fn admit_group_budgets(&self, memtable: &MemTable, requests: &mut WriteGroup) {
         #[cfg(not(test))]
         let limit = MAX_RANGE_STRIPES;
         #[cfg(test)]
@@ -3792,26 +3798,40 @@ impl DB {
                 unsafe { (*ptr).wants_snapshot }
             })
             .count();
-        if self
+        let need_range_check = self
             .snapshot_list
             .count
             .load(Ordering::Relaxed)
             .saturating_add(group_snapshots)
-            < limit
-        {
+            >= limit;
+
+        let group_bound = requests.iter().fold(0usize, |sum, &ptr| {
+            // SAFETY: queued batches are immutable until completion.
+            let batch = unsafe { &(*ptr).batch };
+            sum.saturating_add(batch.payload.len())
+                .saturating_add(batch.len().saturating_mul(40))
+        });
+        let need_same_key_check =
+            memtable.max_metadata_charge().saturating_add(group_bound) > META_BLOCK_SPLIT_THRESHOLD;
+
+        if !need_range_check && !need_same_key_check {
             return;
         }
+
         let mut sim_next_seq = self.sequence.load(Ordering::Acquire);
         let current_seq = sim_next_seq.saturating_sub(1);
         let mut distinct: Option<Vec<u64>> = None;
+        let mut charges = std::collections::HashMap::<&[u8], usize>::new();
+
         requests.retain(|&mut ptr| {
-            // SAFETY: the leader has exclusive access to result, and batch and
-            // wants_snapshot are immutable until completion.
+            // SAFETY: the leader has exclusive access to `result`, and `batch`
+            // and `wants_snapshot` are immutable on the owner's stack until completion.
             let (batch, wants_snapshot) = unsafe { (&(*ptr).batch, (*ptr).wants_snapshot) };
-            let has_range_delete = batch
-                .entries()
-                .any(|entry| entry.value_type == ValueType::RangeDeletion);
-            if has_range_delete {
+            if need_range_check
+                && batch
+                    .entries()
+                    .any(|entry| entry.value_type == ValueType::RangeDeletion)
+            {
                 let snaps = distinct.get_or_insert_with(|| self.snapshot_list.as_sorted_vec());
                 if snaps.len() >= limit {
                     // SAFETY: only the active leader writes `result` before `STATE_DONE`.
@@ -3823,66 +3843,46 @@ impl DB {
                     return false;
                 }
             }
-            let batch_len = batch.len() as u64;
-            let req_seq = if batch_len == 0 {
-                current_seq
-            } else {
-                sim_next_seq.saturating_add(batch_len) - 1
-            };
-            sim_next_seq = sim_next_seq.saturating_add(batch_len);
-            if wants_snapshot {
-                let snaps = distinct.get_or_insert_with(|| self.snapshot_list.as_sorted_vec());
-                if let Err(pos) = snaps.binary_search(&req_seq) {
-                    snaps.insert(pos, req_seq);
+            if need_same_key_check {
+                let suspect = |entry: &types::BatchEntry<'_>| {
+                    memtable
+                        .metadata_charge_bound(entry.key)
+                        .saturating_add(group_bound)
+                        > META_BLOCK_SPLIT_THRESHOLD
+                };
+                for (index, entry) in batch.entries().filter(suspect).enumerate() {
+                    let total = charges
+                        .entry(entry.key)
+                        .or_insert_with(|| memtable.same_key_metadata(entry.key));
+                    if total.saturating_add(entry.metadata_charge()) > META_BLOCK_SPLIT_THRESHOLD {
+                        for applied in batch.entries().filter(suspect).take(index) {
+                            *charges.get_mut(applied.key).unwrap() -= applied.metadata_charge();
+                        }
+                        // SAFETY: only the active leader writes `result` before `STATE_DONE`.
+                        unsafe {
+                            (*ptr).result = Some(Err(Error::invalid_argument(
+                                "same-key metadata exceeds SST partition index budget",
+                            )))
+                        };
+                        return false;
+                    }
+                    *total += entry.metadata_charge();
                 }
             }
-            true
-        });
-    }
-
-    // SST files split between user keys. Bound the root-index footprint of
-    // a single unsplittable run before assigning sequences or appending WAL.
-    fn admit_same_key_runs(memtable: &MemTable, requests: &mut WriteGroup) {
-        let group_bound = requests.iter().fold(0usize, |sum, &ptr| {
-            // SAFETY: queued batches are immutable until completion.
-            let batch = unsafe { &(*ptr).batch };
-            sum.saturating_add(batch.payload.len())
-                .saturating_add(batch.len().saturating_mul(40))
-        });
-        if memtable.max_metadata_charge().saturating_add(group_bound) <= META_BLOCK_SPLIT_THRESHOLD
-        {
-            return;
-        }
-
-        let mut charges = std::collections::HashMap::<&[u8], usize>::new();
-        requests.retain(|&mut ptr| {
-            // SAFETY: the owner's frame stays live until this group completes.
-            let batch = unsafe { &(*ptr).batch };
-            let suspect = |entry: &types::BatchEntry<'_>| {
-                memtable
-                    .metadata_charge_bound(entry.key)
-                    .saturating_add(group_bound)
-                    > META_BLOCK_SPLIT_THRESHOLD
-            };
-            for (index, entry) in batch.entries().filter(suspect).enumerate() {
-                let total = charges
-                    .entry(entry.key)
-                    .or_insert_with(|| memtable.same_key_metadata(entry.key));
-                if total.saturating_add(entry.metadata_charge()) > META_BLOCK_SPLIT_THRESHOLD {
-                    // Roll back only this rejected batch so peer requests
-                    // still see every previously admitted operation.
-                    for applied in batch.entries().filter(suspect).take(index) {
-                        *charges.get_mut(applied.key).unwrap() -= applied.metadata_charge();
+            if need_range_check {
+                let batch_len = batch.len() as u64;
+                let req_seq = if batch_len == 0 {
+                    current_seq
+                } else {
+                    sim_next_seq.saturating_add(batch_len) - 1
+                };
+                sim_next_seq = sim_next_seq.saturating_add(batch_len);
+                if wants_snapshot {
+                    let snaps = distinct.get_or_insert_with(|| self.snapshot_list.as_sorted_vec());
+                    if let Err(pos) = snaps.binary_search(&req_seq) {
+                        snaps.insert(pos, req_seq);
                     }
-                    // SAFETY: only the active leader writes `result` before `STATE_DONE`.
-                    unsafe {
-                        (*ptr).result = Some(Err(Error::invalid_argument(
-                            "same-key metadata exceeds SST partition index budget",
-                        )))
-                    };
-                    return false;
                 }
-                *total += entry.metadata_charge();
             }
             true
         });
@@ -3947,8 +3947,7 @@ impl DB {
                 true
             });
         }
-        Self::admit_same_key_runs(&inner.active_memtable, &mut group);
-        self.admit_range_stripes(&mut group);
+        self.admit_group_budgets(&inner.active_memtable, &mut group);
         let batch_group = group.as_slice();
         let total_ops: u64 = batch_group
             .iter()
@@ -4104,14 +4103,22 @@ impl DB {
                 matches!(unsafe { (*p).kind }, WriteRequestKind::Batch)
             })
             .count();
-        let report_leader_ptr = assigned
-            .iter()
-            .map(|&(p, _)| p)
-            .find(|&p| {
-                // SAFETY: as above.
-                matches!(unsafe { (*p).kind }, WriteRequestKind::Batch)
-            })
-            .unwrap_or(self_ptr);
+        let self_is_admitted_batch = assigned.iter().any(|&(p, _)| {
+            // SAFETY: as above.
+            p == self_ptr && matches!(unsafe { (*p).kind }, WriteRequestKind::Batch)
+        });
+        let report_leader_ptr = if self_is_admitted_batch {
+            self_ptr
+        } else {
+            assigned
+                .iter()
+                .map(|&(p, _)| p)
+                .find(|&p| {
+                    // SAFETY: as above.
+                    matches!(unsafe { (*p).kind }, WriteRequestKind::Batch)
+                })
+                .unwrap_or(self_ptr)
+        };
         let group_id = if track_report && group_size > 0 {
             self.next_write_group_id.fetch_add(1, Ordering::Relaxed)
         } else {
@@ -9291,5 +9298,102 @@ mod tests {
         assert_eq!(report.group_size, 1);
         assert!(report.is_leader);
         assert_eq!(report.sequence, target_seq + 1);
+    }
+
+    #[test]
+    fn range_rejected_request_does_not_exhaust_same_key_budget_for_peer_and_driver_is_leader() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_test_db(dir.path());
+        db.snapshot_list
+            .range_stripe_limit
+            .store(2, Ordering::Relaxed);
+
+        let hot_key = vec![b'k'; 1024 * 1024];
+        let mut snaps = Vec::new();
+        // Preload 30 versions of `hot_key` (~30 MiB metadata charge, below 32 MiB limit)
+        // and retain 2 distinct snapshots so the next range deletion hits `range_stripe_limit = 2`.
+        for i in 0..30u8 {
+            db.put(&hot_key, &[i]).unwrap();
+            if i < 2 {
+                snaps.push(db.snapshot());
+            }
+        }
+
+        // Request A: `put(hot_key)` + `delete_range("r0", "r1")` -> rejected by range stripes.
+        let mut batch_a = WriteBatch::new();
+        batch_a.put(&hot_key, b"from_a");
+        batch_a.delete_range(b"r0", b"r1");
+        let mut req_a = WriteRequest {
+            kind: WriteRequestKind::Batch,
+            no_slowdown: false,
+            batch: batch_a,
+            durability: DurabilityMode::WalSync,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+
+        // Request B (the group driver): `put(hot_key)` (version 31 <= 31 max, valid!)
+        let mut batch_b = WriteBatch::new();
+        batch_b.put(&hot_key, b"from_b");
+        let mut req_b = WriteRequest {
+            kind: WriteRequestKind::Batch,
+            no_slowdown: false,
+            batch: batch_b,
+            durability: DurabilityMode::WalSync,
+            wants_snapshot: false,
+            wants_report: true,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+
+        // Also test `[admitted_unreported, driver_reported]` so `self_ptr` gets `is_leader == true`.
+        let mut batch_c = WriteBatch::new();
+        batch_c.put(b"other", b"ok");
+        let mut req_c = WriteRequest {
+            kind: WriteRequestKind::Batch,
+            no_slowdown: false,
+            batch: batch_c,
+            durability: DurabilityMode::WalSync,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+
+        let ptr_a = std::ptr::from_mut(&mut req_a);
+        let ptr_c = std::ptr::from_mut(&mut req_c);
+        let ptr_b = std::ptr::from_mut(&mut req_b);
+        let mut completed = false;
+        db.write_batch_group(&[ptr_a, ptr_c, ptr_b], ptr_b, &mut completed)
+            .unwrap();
+
+        assert_eq!(
+            req_a.result.take().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert!(req_c.result.is_none(), "req_c succeeded via default_result");
+        assert!(req_b.result.is_none(), "req_b succeeded via default_result");
+        let rep_b = req_b.report.take().expect("driver report");
+        assert_eq!(rep_b.group_size, 2);
+        assert!(
+            rep_b.is_leader,
+            "driving batch caller must be marked is_leader even when queued behind an earlier batch"
+        );
+        assert_eq!(
+            db.get(&hot_key).unwrap().as_deref(),
+            Some(b"from_b".as_slice())
+        );
+        drop(snaps);
     }
 }

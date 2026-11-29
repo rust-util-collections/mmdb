@@ -252,6 +252,8 @@ pub struct MemTable {
     approximate_size: AtomicUsize,
     /// Net structural heap bytes owned by the active or frozen range-tombstone index.
     tombstone_index_bytes: AtomicUsize,
+    /// Whether this memtable contains any non-RangeDeletion point entries (`Value` or `Deletion`).
+    has_point_entries: AtomicBool,
     /// Whether this memtable contains any RangeDeletion entries.
     /// Used to skip range tombstone checks when false.
     has_range_deletions: AtomicBool,
@@ -319,6 +321,7 @@ impl MemTable {
             max_metadata_bucket: AtomicUsize::new(0),
             approximate_size: AtomicUsize::new(0),
             tombstone_index_bytes: AtomicUsize::new(0),
+            has_point_entries: AtomicBool::new(false),
             has_range_deletions: AtomicBool::new(false),
             range_tombstones: RwLock::new(Vec::new()),
             active_tombstones: ArcSwapOption::const_empty(),
@@ -368,6 +371,8 @@ impl MemTable {
                 + key.len()
                 + value.len();
             self.has_range_deletions.store(true, Ordering::Release);
+        } else if !self.has_point_entries.load(Ordering::Relaxed) {
+            self.has_point_entries.store(true, Ordering::Release);
         }
         let value = if value_type == ValueType::Deletion {
             &[]
@@ -446,6 +451,8 @@ impl MemTable {
                     self.has_range_deletions.store(true, Ordering::Release);
                 }
                 arena_guard = Some(self.inner.lock_arena());
+            } else if !self.has_point_entries.load(Ordering::Relaxed) {
+                self.has_point_entries.store(true, Ordering::Release);
             }
 
             let value = if value_type == ValueType::Deletion {
@@ -673,6 +680,12 @@ impl MemTable {
         self.approximate_size.load(Ordering::Relaxed) == 0
     }
 
+    /// Return `true` if this memtable contains any point `Value` or `Deletion` entry.
+    #[inline]
+    pub(crate) fn has_points(&self) -> bool {
+        self.has_point_entries.load(Ordering::Acquire)
+    }
+
     /// Return `true` if any point entry in this memtable falls within the
     /// half-open user-key interval `[lower, upper)`.
     pub(crate) fn has_points_in_half_open_range(
@@ -680,7 +693,7 @@ impl MemTable {
         lower: Option<&[u8]>,
         upper: Option<&[u8]>,
     ) -> bool {
-        if self.is_empty() {
+        if !self.has_points() {
             return false;
         }
         let tag = (!crate::types::pack_sequence_and_type(

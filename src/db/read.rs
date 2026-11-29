@@ -83,7 +83,7 @@ impl ReadState {
         );
 
         for mem in std::iter::once(&sv.active_memtable).chain(&sv.immutable_memtables) {
-            if !mem.is_empty()
+            if mem.has_points()
                 && let Some((value, _seq)) = mem.borrow_point_value(key, sequence, tomb_seq)
             {
                 if let Some(bytes) = value {
@@ -259,7 +259,7 @@ impl ReadState {
         );
 
         for mem in std::iter::once(&sv.active_memtable).chain(&sv.immutable_memtables) {
-            if !mem.is_empty()
+            if mem.has_points()
                 && let Some((value, _seq)) = mem.point_value(key, sequence, tomb_seq)
             {
                 return Ok(value);
@@ -1062,5 +1062,47 @@ mod tests {
                 assert_eq!(m.group_size, members.len());
             }
         }
+    }
+
+    #[test]
+    fn wide_key_warm_point_reads_skip_bound_copies_and_range_only_memtable_prunes_merger() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        let wide_key = vec![b'w'; 64 * 1024];
+        db.put(&wide_key, b"wide_val").unwrap();
+        db.put(b"a", b"keep").unwrap();
+        db.flush().unwrap();
+
+        // Warm both index leaf and data block for `wide_key` (64 KiB >> 128B inline bound).
+        // Only `seek_key` and the single block-seek key buffer may spill; neither
+        // `first_key` nor `separator` index bounds may be copied onto the heap.
+        assert_eq!(
+            db.with_value(&ReadOptions::default(), &wide_key, |v| v.unwrap().len())
+                .unwrap(),
+            8
+        );
+        let (wide_len, wide_alloc) = crate::test_alloc::count_allocated(|| {
+            db.with_value(&ReadOptions::default(), &wide_key, |v| v.unwrap().len())
+                .unwrap()
+        });
+        assert_eq!(wide_len, 8);
+        assert!(
+            wide_alloc <= 3 * wide_key.len() + 1024,
+            "warm wide-key with_value copied index bounds onto heap ({wide_alloc} bytes)"
+        );
+
+        // Add range-only deletions in the active memtable above `a`; `active_memtable`
+        // must report `!has_points()` so scans take the single-SST-source path.
+        for i in 0..8u8 {
+            db.delete_range(&[b'm', i], &[b'm', i + 1]).unwrap();
+        }
+        let sv = db.read.get_super_version();
+        assert!(!sv.active_memtable.has_points());
+        assert!(sv.active_memtable.has_range_deletions());
+        drop(sv);
+
+        let mut iter = db.iter().unwrap();
+        let (first_k, first_v) = iter.step_next().unwrap().unwrap();
+        assert_eq!((first_k, first_v), (b"a".as_slice(), b"keep".as_slice()));
     }
 }

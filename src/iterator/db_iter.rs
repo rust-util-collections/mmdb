@@ -647,22 +647,33 @@ impl DBIterator {
 
     /// Borrow the previous visible row. On a new cursor the first reverse
     /// step starts at the end. After a seek it consumes the positioned row.
+    #[inline]
+    fn clear_prev_overshoot(&mut self) {
+        self.prev_ov_source = None;
+        self.prev_ov_val = LazyValue::empty();
+    }
+
+    #[inline]
+    fn recycle_current_for_prev(&mut self, mut key: Vec<u8>, val: LazyValue) {
+        self.prev_bound_buf.clear();
+        self.prev_bound_buf.extend_from_slice(&key);
+        key.clear();
+        if self.prev_best_key.capacity() == 0 {
+            self.prev_best_key = key;
+        } else if key.capacity() > self.scratch_key.capacity() {
+            self.scratch_key = key;
+        }
+        if matches!(self.prev_best_val, LazyValue::Inline(ref v) if v.is_empty()) {
+            self.prev_best_val = val;
+        } else {
+            self.scratch_val = val;
+        }
+    }
+
     pub fn step_prev(&mut self) -> crate::Result<Option<(&[u8], &[u8])>> {
         if self.needs_advance {
-            if let Some((mut key, val)) = self.current.take() {
-                self.prev_bound_buf.clear();
-                self.prev_bound_buf.extend_from_slice(&key);
-                key.clear();
-                if self.prev_best_key.capacity() == 0 {
-                    self.prev_best_key = key;
-                } else if key.capacity() > self.scratch_key.capacity() {
-                    self.scratch_key = key;
-                }
-                if matches!(self.prev_best_val, LazyValue::Inline(ref v) if v.is_empty()) {
-                    self.prev_best_val = val;
-                } else {
-                    self.scratch_val = val;
-                }
+            if let Some((key, val)) = self.current.take() {
+                self.recycle_current_for_prev(key, val);
                 self.resolve_prev_user_key(true);
             } else if self.has_last_key {
                 self.prev_bound_buf.clear();
@@ -722,7 +733,7 @@ impl DBIterator {
         self.has_last_key = false;
         self.needs_advance = true;
         self.recycle_current();
-        self.prev_ov_source = None;
+        self.clear_prev_overshoot();
         self.backward_positioned = false;
     }
 
@@ -750,7 +761,7 @@ impl DBIterator {
         self.has_last_key = false;
         self.needs_advance = true;
         self.recycle_current();
-        self.prev_ov_source = None;
+        self.clear_prev_overshoot();
         self.last_seek_key = Some(Vec::new());
         self.backward_positioned = false;
     }
@@ -772,7 +783,7 @@ impl DBIterator {
             self.needs_advance = false;
             self.has_dedup_key = false;
             self.has_last_key = false;
-            self.prev_ov_source = None;
+            self.clear_prev_overshoot();
             self.backward_positioned = false;
             return;
         }
@@ -791,7 +802,7 @@ impl DBIterator {
 
         // Use merger backward seek to find the last internal key below the effective bound.
         self.merger.seek_for_prev(seek_key.as_bytes());
-        self.prev_ov_source = None;
+        self.clear_prev_overshoot();
         self.has_dedup_key = false;
         self.has_last_key = false;
 
@@ -960,13 +971,7 @@ impl DBIterator {
         let Some((k, v)) = self.current.take() else {
             return;
         };
-        self.prev_bound_buf.clear();
-        self.prev_bound_buf.extend_from_slice(&k);
-        if k.capacity() > self.scratch_key.capacity() {
-            self.scratch_key = k;
-        }
-        self.scratch_val = v;
-
+        self.recycle_current_for_prev(k, v);
         self.resolve_prev_user_key(true);
     }
 
@@ -2344,6 +2349,36 @@ mod tests {
             cursor_alloc, 0,
             "steady-state cursor advance() allocated {cursor_alloc} heap bytes"
         );
+
+        // 5. `DBIterator::prev()` cursor-style reverse traversal must also
+        //    recycle `prev_best_key` with 0 steady-state heap allocations,
+        //    and `seek()` must drop any retained `prev_ov_val`.
+        cursor_iter.seek_to_last();
+        for _ in 0..4 {
+            assert!(cursor_iter.valid());
+            cursor_iter.prev();
+        }
+        let (prev_rows, prev_alloc) = crate::test_alloc::count_allocated(|| {
+            let mut n = 0usize;
+            while cursor_iter.valid() {
+                assert_eq!(cursor_iter.key().unwrap().len(), 10);
+                cursor_iter.prev();
+                n += 1;
+            }
+            n
+        });
+        assert_eq!(prev_rows, merged_rows);
+        assert_eq!(
+            prev_alloc, 0,
+            "steady-state cursor prev() allocated {prev_alloc} heap bytes"
+        );
+        cursor_iter.seek_to_last();
+        assert!(cursor_iter.valid());
+        cursor_iter.seek(b"key_000010");
+        assert!(matches!(
+            cursor_iter.prev_ov_val,
+            LazyValue::Inline(ref v) if v.is_empty()
+        ));
 
         let mut pfx_iter = db
             .iter_with_prefix(b"key_0001", &crate::ReadOptions::default())

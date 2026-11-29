@@ -8,7 +8,7 @@ use std::{
     hash::{BuildHasher, Hasher},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -172,6 +172,8 @@ thread_local! {
     static MAINTAIN_AFTER_INSERT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BEFORE_TAKE_FILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_TAKE_FILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[inline]
@@ -249,9 +251,9 @@ impl ClockShard {
         true
     }
 
-    fn evict_one(&mut self, reverse_index: &FileOffsetsIndex) -> bool {
+    fn evict_one(&mut self, reverse_index: &FileOffsetsIndex) -> Option<CacheKey> {
         if self.slots.is_empty() {
-            return false;
+            return None;
         }
         loop {
             if self.hand >= self.slots.len() {
@@ -279,7 +281,7 @@ impl ClockShard {
                 self.hand = 0;
             }
             reverse_index.remove(&removed.key);
-            return true;
+            return Some(removed.key);
         }
     }
 
@@ -289,8 +291,9 @@ impl ClockShard {
         value: CacheValue,
         charge: u64,
         reverse_index: &FileOffsetsIndex,
+        cross_tier_removed: bool,
     ) {
-        let replaced = self.remove_key(&key);
+        let replaced = self.remove_key(&key) || cross_tier_removed;
         if charge > self.limit {
             if replaced {
                 reverse_index.remove(&key);
@@ -298,7 +301,7 @@ impl ClockShard {
             return;
         }
         while self.bytes.saturating_add(charge) > self.limit {
-            if !self.evict_one(reverse_index) {
+            if self.evict_one(reverse_index).is_none() {
                 if replaced {
                     reverse_index.remove(&key);
                 }
@@ -321,11 +324,17 @@ impl ClockShard {
 }
 
 #[repr(align(128))]
-struct PaddedShard(RwLock<ClockShard>);
+struct PaddedShard {
+    shard: RwLock<ClockShard>,
+    overflow_entries: AtomicUsize,
+}
 
 impl PaddedShard {
     fn new(limit: u64) -> Self {
-        Self(RwLock::new(ClockShard::new(limit)))
+        Self {
+            shard: RwLock::new(ClockShard::new(limit)),
+            overflow_entries: AtomicUsize::new(0),
+        }
     }
 }
 
@@ -409,9 +418,14 @@ impl FileOffsetsIndex {
         if let Some(hook) = BEFORE_TAKE_FILE.with(|cell| cell.borrow_mut().take()) {
             hook();
         }
-        self.shards[Self::shard_for(member, file_number)]
+        let taken = self.shards[Self::shard_for(member, file_number)]
             .lock()
-            .remove(&(member, file_number))
+            .remove(&(member, file_number));
+        #[cfg(test)]
+        if let Some(hook) = AFTER_TAKE_FILE.with(|cell| cell.borrow_mut().take()) {
+            hook();
+        }
+        taken
     }
 
     /// Remove and return every tracked (file, offsets) of one member —
@@ -436,11 +450,13 @@ impl FileOffsetsIndex {
     }
 }
 
-/// Capacity and approximate evictable charge of a whole [`BlockCachePool`].
+/// Capacity and evictable charge of a whole [`BlockCachePool`].
 ///
 /// Each store charges the capacity of an admitted block's byte buffer, with a
-/// minimum charge of one byte. Cache maintenance updates the charged totals
-/// asynchronously. Member-local L0 pins are accounted for by
+/// minimum charge of one byte. Insertion, eviction, and invalidation update
+/// each shard's byte charge synchronously under its write lock; sampling
+/// [`BlockCachePool::usage`] under concurrent traffic observes shards at
+/// slightly different instants. Member-local L0 pins are accounted for by
 /// [`DB::memory_usage`](crate::DB::memory_usage).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
@@ -470,7 +486,7 @@ pub struct BlockCachePool {
     /// Unsegmented fallback for valid blocks whose weight exceeds a single
     /// segment's share and fit within `capacity_bytes`.
     overflow: PaddedShard,
-    has_overflow: AtomicBool,
+    overflow_entries: AtomicUsize,
     capacity_bytes: u64,
     segment_capacity: u64,
     /// Track which offsets belong to each (member, file) for bulk invalidation.
@@ -500,7 +516,7 @@ impl BlockCachePool {
         Self {
             inner,
             overflow,
-            has_overflow: AtomicBool::new(false),
+            overflow_entries: AtomicUsize::new(0),
             capacity_bytes,
             segment_capacity,
             index,
@@ -510,21 +526,73 @@ impl BlockCachePool {
     }
 
     #[inline]
-    fn segment_for_hash(&self, hash: u64) -> &RwLock<ClockShard> {
+    fn segment_for_hash(&self, hash: u64) -> &PaddedShard {
         let idx = ((hash >> 32) as usize) & (self.inner.len() - 1);
-        &self.inner[idx].0
+        &self.inner[idx]
     }
 
-    fn invalidate_key(&self, key: &CacheKey, check_overflow: bool, remove_from_index: bool) {
+    fn insert_into_overflow(
+        &self,
+        overflow: &mut ClockShard,
+        seg_padded: &PaddedShard,
+        key: CacheKey,
+        value: CacheValue,
+        charge: u64,
+        seg_removed: bool,
+    ) {
+        let ov_replaced = overflow.remove_key(&key);
+        if ov_replaced {
+            seg_padded.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+            self.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+        }
+        let replaced = seg_removed || ov_replaced;
+        if charge > overflow.limit {
+            if replaced {
+                self.index.remove(&key);
+            }
+            return;
+        }
+        while overflow.bytes.saturating_add(charge) > overflow.limit {
+            let Some(evicted_key) = overflow.evict_one(&self.index) else {
+                if replaced {
+                    self.index.remove(&key);
+                }
+                return;
+            };
+            let victim_seg = self.segment_for_hash(hash_cache_key(&evicted_key));
+            victim_seg.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+            self.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+        }
+        if !replaced {
+            self.index.add(key.0, key.1, key.2);
+        }
+        let idx = overflow.slots.len();
+        overflow.index.insert(key, idx);
+        overflow.slots.push(ClockSlot {
+            key,
+            value,
+            charge,
+            referenced: AtomicBool::new(true),
+        });
+        overflow.bytes += charge;
+        seg_padded.overflow_entries.fetch_add(1, Ordering::AcqRel);
+        self.overflow_entries.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn invalidate_key(&self, key: &CacheKey) {
         let hash = hash_cache_key(key);
-        let mut seg = self.segment_for_hash(hash).write();
-        let removed = if check_overflow {
-            let mut overflow = self.overflow.0.write();
-            seg.remove_key(key) | overflow.remove_key(key)
-        } else {
-            seg.remove_key(key)
-        };
-        if removed && remove_from_index {
+        let seg_padded = self.segment_for_hash(hash);
+        let mut seg = seg_padded.shard.write();
+        let mut removed = seg.remove_key(key);
+        if seg_padded.overflow_entries.load(Ordering::Acquire) != 0 {
+            let mut overflow = self.overflow.shard.write();
+            if overflow.remove_key(key) {
+                seg_padded.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+                self.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+                removed = true;
+            }
+        }
+        if removed {
             self.index.remove(key);
         }
     }
@@ -548,10 +616,10 @@ impl BlockCachePool {
         let main: u64 = self
             .inner
             .iter()
-            .map(|shard| shard.0.read().slots.len() as u64)
+            .map(|seg| seg.shard.read().slots.len() as u64)
             .sum();
-        let extra = if self.has_overflow.load(Ordering::Acquire) {
-            self.overflow.0.read().slots.len() as u64
+        let extra = if self.overflow_entries.load(Ordering::Acquire) != 0 {
+            self.overflow.shard.read().slots.len() as u64
         } else {
             0
         };
@@ -562,9 +630,9 @@ impl BlockCachePool {
     /// when accounting for a group of DB handles sharing it.
     pub fn usage(&self) -> BlockCachePoolUsage {
         let segmented_weighted_bytes: u64 =
-            self.inner.iter().map(|shard| shard.0.read().bytes).sum();
-        let overflow_weighted_bytes = if self.has_overflow.load(Ordering::Acquire) {
-            self.overflow.0.read().bytes
+            self.inner.iter().map(|seg| seg.shard.read().bytes).sum();
+        let overflow_weighted_bytes = if self.overflow_entries.load(Ordering::Acquire) != 0 {
+            self.overflow.shard.read().bytes
         } else {
             0
         };
@@ -647,14 +715,15 @@ impl BlockCache {
         }
         let key = (self.member, file_number, block_offset);
         let hash = hash_cache_key(&key);
+        let seg_padded = self.pool.segment_for_hash(hash);
         {
-            let shard = self.pool.segment_for_hash(hash).read();
+            let shard = seg_padded.shard.read();
             if let Some(arc) = shard.get_arc(&key) {
                 return Some(visit(arc));
             }
         }
-        if self.pool.has_overflow.load(Ordering::Acquire) {
-            let overflow = self.pool.overflow.0.read();
+        if seg_padded.overflow_entries.load(Ordering::Acquire) != 0 {
+            let overflow = self.pool.overflow.shard.read();
             if let Some(arc) = overflow.get_arc(&key) {
                 return Some(visit(arc));
             }
@@ -687,31 +756,41 @@ impl BlockCache {
         // full, and a replacement must retire any older cached value.
         // Lock hierarchy: `segment[i]` -> `overflow` -> `FileOffsetsIndex`.
         let Ok(weight) = u32::try_from(value.0.raw_arc().capacity().max(1)) else {
-            let has_overflow = self.pool.has_overflow.load(Ordering::Acquire);
-            self.pool.invalidate_key(&key, has_overflow, true);
+            self.pool.invalidate_key(&key);
             return;
         };
         let weight_u64 = weight as u64;
         if weight_u64 > self.pool.capacity_bytes {
-            let has_overflow = self.pool.has_overflow.load(Ordering::Acquire);
-            self.pool.invalidate_key(&key, has_overflow, true);
+            self.pool.invalidate_key(&key);
             return;
         }
         let hash = hash_cache_key(&key);
+        let seg_padded = self.pool.segment_for_hash(hash);
         if weight_u64 > self.pool.segment_capacity {
-            self.pool.has_overflow.store(true, Ordering::Release);
-            let mut seg = self.pool.segment_for_hash(hash).write();
-            let mut overflow = self.pool.overflow.0.write();
-            let _ = seg.remove_key(&key);
-            overflow.insert(key, value, weight_u64, &self.pool.index);
+            let mut seg = seg_padded.shard.write();
+            let mut overflow = self.pool.overflow.shard.write();
+            let seg_removed = seg.remove_key(&key);
+            self.pool.insert_into_overflow(
+                &mut overflow,
+                seg_padded,
+                key,
+                value,
+                weight_u64,
+                seg_removed,
+            );
             return;
         }
-        let mut shard = self.pool.segment_for_hash(hash).write();
-        if self.pool.has_overflow.load(Ordering::Acquire) {
-            let mut overflow = self.pool.overflow.0.write();
-            let _ = overflow.remove_key(&key);
+        let mut shard = seg_padded.shard.write();
+        let mut ov_removed = false;
+        if seg_padded.overflow_entries.load(Ordering::Acquire) != 0 {
+            let mut overflow = self.pool.overflow.shard.write();
+            if overflow.remove_key(&key) {
+                seg_padded.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+                self.pool.overflow_entries.fetch_sub(1, Ordering::AcqRel);
+                ov_removed = true;
+            }
         }
-        shard.insert(key, value, weight_u64, &self.pool.index);
+        shard.insert(key, value, weight_u64, &self.pool.index, ov_removed);
     }
 
     /// Insert a block into the cache.
@@ -823,10 +902,9 @@ impl BlockCache {
         }
         self.unpin_file(file_number);
         if let Some(offsets) = self.pool.index.take_file(self.member, file_number) {
-            let has_overflow = self.pool.has_overflow.load(Ordering::Acquire);
             for offset in offsets {
                 let key = (self.member, file_number, offset);
-                self.pool.invalidate_key(&key, has_overflow, false);
+                self.pool.invalidate_key(&key);
             }
         }
     }
@@ -849,11 +927,10 @@ impl BlockCache {
             self.pinned_mask.store(0, Ordering::Release);
         }
         let files = self.pool.index.take_member(self.member);
-        let has_overflow = self.pool.has_overflow.load(Ordering::Acquire);
         for (file_number, offsets) in files {
             for offset in offsets {
                 let key = (self.member, file_number, offset);
-                self.pool.invalidate_key(&key, has_overflow, false);
+                self.pool.invalidate_key(&key);
             }
         }
     }
@@ -1276,7 +1353,7 @@ mod tests {
 
         // Clear all reference bits via one sweep, then touch offset 0 via `with_cached_arc`.
         {
-            let shard = cache.pool.inner[0].0.read();
+            let shard = cache.pool.inner[0].shard.read();
             for slot in &shard.slots {
                 slot.referenced.store(false, Ordering::Relaxed);
             }
@@ -1338,5 +1415,39 @@ mod tests {
         assert_eq!(pool.entry_count(), 0);
         assert_eq!(pool.usage().segmented_weighted_bytes, 0);
         assert_eq!(pool.usage().overflow_weighted_bytes, 0);
+        assert_eq!(pool.overflow_entries.load(Ordering::Acquire), 0);
+        assert!(
+            pool.inner
+                .iter()
+                .all(|seg| seg.overflow_entries.load(Ordering::Acquire) == 0)
+        );
+    }
+
+    #[test]
+    fn overflow_replacement_after_take_file_prunes_reverse_index_and_overflow_count() {
+        let pool = Arc::new(BlockCachePool::new(64 * 1024 * 1024));
+        let cache = Arc::new(pool.attach());
+        cache.insert(7, 0, vec![0x11; 512]);
+
+        let cache_for_hook = Arc::clone(&cache);
+        AFTER_TAKE_FILE.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                // Re-adds `(member, 7, 0)` into `FileOffsetsIndex` via overflow
+                // after `take_file` already drained the previous offset set.
+                cache_for_hook.insert(7, 0, vec![0x22; 2 * 1024 * 1024]);
+            }));
+        });
+
+        cache.invalidate_file(7);
+        assert!(cache.get(7, 0).is_none());
+        assert_eq!(pool.entry_count(), 0);
+        assert_eq!(pool.usage().overflow_weighted_bytes, 0);
+        assert_eq!(pool.overflow_entries.load(Ordering::Acquire), 0);
+        for shard in &pool.index.shards {
+            assert!(
+                shard.lock().is_empty(),
+                "reverse index leaked retired offset after take_file race"
+            );
+        }
     }
 }

@@ -287,6 +287,7 @@ impl<'a> PointProbe<'a> {
     #[inline]
     pub(crate) fn seek_key(&mut self) -> &[u8] {
         if self.seek_key.is_empty() {
+            self.seek_key.reserve_exact(self.user_key.len() + 8);
             self.seek_key.extend_from_slice(self.user_key);
             self.seek_key.extend_from_slice(
                 &(!pack_sequence_and_type(self.sequence, ValueType::RangeDeletion)).to_be_bytes(),
@@ -324,6 +325,49 @@ impl GroupedPointBlocks {
             }
         }
         &mut self.files[self.recent]
+    }
+}
+
+enum IndexBound {
+    Empty,
+    Inline {
+        bytes: [u8; 128],
+        len: u8,
+    },
+    Shared {
+        data: Arc<Vec<u8>>,
+        range: Range<usize>,
+    },
+}
+
+impl IndexBound {
+    #[inline]
+    fn set_from_leaf(&mut self, leaf: &Block, slice: &[u8]) {
+        if slice.len() <= 128 {
+            let mut bytes = [0u8; 128];
+            bytes[..slice.len()].copy_from_slice(slice);
+            *self = Self::Inline {
+                bytes,
+                len: slice.len() as u8,
+            };
+        } else {
+            let base = leaf.data().as_ptr() as usize;
+            let start = (slice.as_ptr() as usize) - base;
+            debug_assert!(start + slice.len() <= leaf.data().len());
+            *self = Self::Shared {
+                data: leaf.data_arc().clone(),
+                range: start..start + slice.len(),
+            };
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Empty => &[],
+            Self::Inline { bytes, len } => &bytes[..usize::from(*len)],
+            Self::Shared { data, range } => &data[range.clone()],
+        }
     }
 }
 
@@ -827,8 +871,8 @@ impl TableReader {
         let user_key = probe.user_key;
         let seek_key = probe.seek_key();
         let part = self.point_partition(seek_key);
-        let mut first_key_buf = SmallVec::<[u8; 128]>::new();
-        let mut sep_buf = SmallVec::<[u8; 128]>::new();
+        let mut first_key_buf = IndexBound::Empty;
+        let mut sep_buf = IndexBound::Empty;
         let Some((handle, idx)) = self
             .lookup_point_index_entry(
                 part,
@@ -871,8 +915,8 @@ impl TableReader {
         let user_key = probe.user_key;
         let seek_key = probe.seek_key();
         let part = self.point_partition(seek_key);
-        let mut first_key_buf = SmallVec::<[u8; 128]>::new();
-        let mut sep_buf = SmallVec::<[u8; 128]>::new();
+        let mut first_key_buf = IndexBound::Empty;
+        let mut sep_buf = IndexBound::Empty;
         let Some((handle, idx)) = self
             .lookup_point_index_entry(
                 part,
@@ -914,15 +958,15 @@ impl TableReader {
         part: usize,
         seek_key: &[u8],
         fill_cache: bool,
-        first_key_out: &mut SmallVec<[u8; 128]>,
-        sep_out: &mut SmallVec<[u8; 128]>,
+        first_key_out: &mut IndexBound,
+        sep_out: &mut IndexBound,
     ) -> Result<Option<(BlockHandle, u32)>> {
         let Some((sep, handle)) = self.partitions.get(part) else {
             return Ok(None);
         };
         let extract = |leaf: &Block,
-                       first_key_out: &mut SmallVec<[u8; 128]>,
-                       sep_out: &mut SmallVec<[u8; 128]>|
+                       first_key_out: &mut IndexBound,
+                       sep_out: &mut IndexBound|
          -> Result<(BlockHandle, u32)> {
             let idx = Self::partition_point_index_leaf(leaf, seek_key);
             if idx == leaf.num_restarts() {
@@ -930,10 +974,8 @@ impl TableReader {
             }
             let (separator, raw, _) = leaf.decode_restart_entry(idx)?;
             let entry = decode_index_entry(raw)?;
-            first_key_out.clear();
-            first_key_out.extend_from_slice(entry.first_key);
-            sep_out.clear();
-            sep_out.extend_from_slice(separator);
+            first_key_out.set_from_leaf(leaf, entry.first_key);
+            sep_out.set_from_leaf(leaf, separator);
             Ok((entry.handle, idx))
         };
 
