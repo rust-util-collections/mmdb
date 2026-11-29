@@ -32,7 +32,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use crate::cache::block_cache::BlockCache;
 use crate::cache::table_cache::TableCache;
 use crate::compaction::LeveledCompaction;
-use crate::compaction::leveled::{CompactionContext, CompactionHint};
+use crate::compaction::leveled::{CompactionContext, CompactionHint, PostCompactionCleanup};
 use crate::error::{Error, Result, ResultExt};
 use crate::iterator::db_iter::DBIterator;
 use crate::iterator::level_iter::LevelIterator;
@@ -450,6 +450,29 @@ fn unpin_departed_l0_inputs(
     }
 }
 
+/// Publish an installed compaction under `DB::inner`: unpin departed L0 inputs,
+/// update the cached L0 file count, swap `SuperVersion`, and return the
+/// MANIFEST sync handle so durability is confirmed after releasing `inner`.
+/// Returns `None` when the compaction output was discarded without modifying
+/// `inner.versions`.
+fn publish_installed_compaction(
+    cleanup: &PostCompactionCleanup,
+    inner: &DBInner,
+    block_cache: &BlockCache,
+    l0_inputs: impl IntoIterator<Item = u64>,
+    l0_count: &AtomicUsize,
+    super_version: &ArcSwap<SuperVersion>,
+) -> Option<Arc<Mutex<Option<WalWriter>>>> {
+    if !cleanup.installed {
+        return None;
+    }
+    let current = inner.versions.current();
+    unpin_departed_l0_inputs(&current, block_cache, l0_inputs);
+    l0_count.store(current.l0_file_count(), Ordering::Relaxed);
+    refresh_super_version(super_version, inner);
+    Some(inner.versions.manifest_sync_handle())
+}
+
 /// Table options for memtable flush outputs, which always land in L0.
 /// Shared by live flushes and the open-time recovery flush.
 fn l0_build_opts(options: &DbOptions) -> TableBuildOptions {
@@ -657,21 +680,23 @@ impl LevelRewrite<'_> {
                         return Err(e);
                     }
                 };
-                if level == 0 {
-                    unpin_departed_l0_inputs(
-                        &inner.versions.current(),
-                        self.block_cache,
-                        task.input_files_level.iter().map(|tf| tf.meta.number),
-                    );
-                }
-                self.l0_count
-                    .store(inner.versions.current().l0_file_count(), Ordering::Relaxed);
-                refresh_super_version(self.super_version, &inner);
-                (cleanup, inner.versions.manifest_sync_handle())
+                let l0_iter = (level == 0)
+                    .then(|| task.input_files_level.iter().map(|tf| tf.meta.number))
+                    .into_iter()
+                    .flatten();
+                let manifest = publish_installed_compaction(
+                    &cleanup,
+                    &inner,
+                    self.block_cache,
+                    l0_iter,
+                    self.l0_count,
+                    self.super_version,
+                );
+                (cleanup, manifest)
             };
-            if !cleanup.installed {
+            let Some(manifest) = manifest else {
                 continue;
-            }
+            };
             confirm_manifest_durable(&manifest, ctx.manifest_poisoned)
                 .inspect_err(|e| self.latch_error(e))?;
             LeveledCompaction::run_post_compaction_cleanup(&cleanup, ctx.db_path);
@@ -1824,7 +1849,7 @@ impl DB {
                                             })?;
 
                                             // Phase 3: validate and install the directory-synced outputs.
-                                            let cleanup = {
+                                            let (cleanup, manifest_handle) = {
                                                 let mut inner = bg_inner.lock();
                                                 let cleanup =
                                                     match LeveledCompaction::install_compaction(
@@ -1848,36 +1873,30 @@ impl DB {
                                                             return Err(msg);
                                                         }
                                                     };
-                                                if !l0_inputs.is_empty() {
-                                                    unpin_departed_l0_inputs(
-                                                        &inner.versions.current(),
-                                                        &bg_block_cache,
-                                                        l0_inputs.iter().copied(),
-                                                    );
-                                                }
-                                                bg_l0_count.store(
-                                                    inner.versions.current().l0_file_count(),
-                                                    Ordering::Relaxed,
+                                                let manifest_handle = publish_installed_compaction(
+                                                    &cleanup,
+                                                    &inner,
+                                                    &bg_block_cache,
+                                                    l0_inputs.iter().copied(),
+                                                    &bg_l0_count,
+                                                    &bg_sv,
                                                 );
-                                                refresh_super_version(&bg_sv, &inner);
-                                                cleanup
+                                                (cleanup, manifest_handle)
                                             };
                                             // Phase 4: sync manifest + delete old SSTs (no lock)
-                                            if let Err(e) = {
-                                                let manifest_handle =
-                                                    bg_inner.lock().versions.manifest_sync_handle();
-                                                confirm_manifest_durable(
+                                            if let Some(manifest_handle) = manifest_handle {
+                                                if let Err(e) = confirm_manifest_durable(
                                                     &manifest_handle,
                                                     &bg_manifest_poisoned,
-                                                )
-                                            } {
-                                                let msg = format!("manifest sync error: {e}");
-                                                latch_error(msg.clone());
-                                                return Err(msg);
+                                                ) {
+                                                    let msg = format!("manifest sync error: {e}");
+                                                    latch_error(msg.clone());
+                                                    return Err(msg);
+                                                }
+                                                LeveledCompaction::run_post_compaction_cleanup(
+                                                    &cleanup, &bg_path,
+                                                );
                                             }
-                                            LeveledCompaction::run_post_compaction_cleanup(
-                                                &cleanup, &bg_path,
-                                            );
                                         }
 
                                         // Drain read-compaction hints only after organic backlog clears.
@@ -1985,7 +2004,7 @@ impl DB {
                                                             msg
                                                         })?;
 
-                                                    let cleanup = {
+                                                    let (cleanup, manifest_handle) = {
                                                         let mut inner = bg_inner.lock();
                                                         let cleanup = match LeveledCompaction::install_compaction(
                                                             output,
@@ -2009,35 +2028,33 @@ impl DB {
                                                                 return Err(msg);
                                                             }
                                                         };
-                                                        bg_l0_count.store(
-                                                            inner
-                                                                .versions
-                                                                .current()
-                                                                .l0_file_count(),
-                                                            Ordering::Relaxed,
-                                                        );
-                                                        refresh_super_version(&bg_sv, &inner);
-                                                        cleanup
+                                                        let manifest_handle =
+                                                            publish_installed_compaction(
+                                                                &cleanup,
+                                                                &inner,
+                                                                &bg_block_cache,
+                                                                std::iter::empty(),
+                                                                &bg_l0_count,
+                                                                &bg_sv,
+                                                            );
+                                                        (cleanup, manifest_handle)
                                                     };
-                                                    if let Err(e) = {
-                                                        let manifest_handle = bg_inner
-                                                            .lock()
-                                                            .versions
-                                                            .manifest_sync_handle();
-                                                        confirm_manifest_durable(
+                                                    if let Some(manifest_handle) = manifest_handle {
+                                                        if let Err(e) = confirm_manifest_durable(
                                                             &manifest_handle,
                                                             &bg_manifest_poisoned,
-                                                        )
-                                                    } {
-                                                        let msg =
-                                                            format!("manifest sync error: {e}");
-                                                        latch_error(msg.clone());
-                                                        return Err(msg);
+                                                        ) {
+                                                            let msg = format!(
+                                                                "manifest sync error: {e}"
+                                                            );
+                                                            latch_error(msg.clone());
+                                                            return Err(msg);
+                                                        }
+                                                        hint_installed = true;
+                                                        LeveledCompaction::run_post_compaction_cleanup(
+                                                            &cleanup, &bg_path,
+                                                        );
                                                     }
-                                                    hint_installed |= cleanup.installed;
-                                                    LeveledCompaction::run_post_compaction_cleanup(
-                                                        &cleanup, &bg_path,
-                                                    );
                                                 }
                                             }
                                         }
@@ -2917,7 +2934,7 @@ impl DB {
                 Vec::new()
             };
 
-            let cleanup = {
+            let (cleanup, manifest_handle) = {
                 let mut inner = self.inner.lock();
                 let cleanup = match LeveledCompaction::install_compaction(
                     output,
@@ -2940,46 +2957,37 @@ impl DB {
                 if cleanup.installed {
                     settled_bottom.extend(rewritten_bottom_outputs);
                 }
-                // Unpin L0 inputs that actually left L0 — a trivial move
-                // relabels the same physical file to L1 (not in
-                // files_to_delete), while a discarded (stale) install leaves
-                // the file in L0 and its first-block pin must stay.
-                if !l0_inputs.is_empty() {
-                    unpin_departed_l0_inputs(
-                        &inner.versions.current(),
-                        &self.block_cache,
-                        l0_inputs.iter().copied(),
-                    );
-                }
-                // Publish the new SuperVersion after every iteration (not
-                // just once after the whole range-compaction cascade) so
+                // Publish the new SuperVersion after every installed iteration
+                // (not just once after the whole range-compaction cascade) so
                 // this iteration's already-unlinked input files' Arc<TableReader>
                 // references — and their disk space — are released promptly,
-                // mirroring drain_l0's per-iteration refresh. Deferring this
-                // to a single post-loop refresh would keep every superseded
-                // file across the whole multi-level cascade open until the
-                // entire compact_range call finished, transiently doubling
-                // disk usage for an API whose purpose is reclaiming space.
-                self.l0_file_count
-                    .store(inner.versions.current().l0_file_count(), Ordering::Relaxed);
-                self.install_super_version(&inner);
-                cleanup
+                // mirroring drain_l0's per-iteration refresh.
+                let manifest_handle = publish_installed_compaction(
+                    &cleanup,
+                    &inner,
+                    &self.block_cache,
+                    l0_inputs.iter().copied(),
+                    &self.l0_file_count,
+                    &self.read.super_version,
+                );
+                (cleanup, manifest_handle)
             };
             // Sync manifest + delete old SSTs outside the main lock
-            if let Err(e) = {
-                let manifest_handle = self.inner.lock().versions.manifest_sync_handle();
-                confirm_manifest_durable(&manifest_handle, &self.read.manifest_poisoned)
-            } {
-                // The edit is applied in memory but its durability could
-                // not be confirmed — the same fail-stop condition as
-                // drain_l0 and the background threads. Poison (if not already)
-                // is enforced inside confirm_manifest_durable; record the
-                // background error so every entry point sees a fatal engine
-                // state, not a retryable hiccup.
-                self.set_bg_error(format!("compact_range manifest sync failed: {}", e));
-                return Err(e).ctx();
+            if let Some(manifest_handle) = manifest_handle {
+                if let Err(e) =
+                    confirm_manifest_durable(&manifest_handle, &self.read.manifest_poisoned)
+                {
+                    // The edit is applied in memory but its durability could
+                    // not be confirmed — the same fail-stop condition as
+                    // drain_l0 and the background threads. Poison (if not already)
+                    // is enforced inside confirm_manifest_durable; record the
+                    // background error so every entry point sees a fatal engine
+                    // state, not a retryable hiccup.
+                    self.set_bg_error(format!("compact_range manifest sync failed: {}", e));
+                    return Err(e).ctx();
+                }
+                LeveledCompaction::run_post_compaction_cleanup(&cleanup, &self.storage_path);
             }
-            LeveledCompaction::run_post_compaction_cleanup(&cleanup, &self.storage_path);
         }
 
         self.signal_compaction_if_pending();
@@ -4426,7 +4434,7 @@ impl DB {
                     .ctx()?;
 
             // Phase 3: install (short lock)
-            let cleanup = {
+            let (cleanup, manifest_handle) = {
                 let mut inner = self.inner.lock();
                 let cleanup = match LeveledCompaction::install_compaction(
                     output,
@@ -4443,37 +4451,31 @@ impl DB {
                         return Err(self.l0_drain_error(mode, e)).ctx();
                     }
                 };
-                // Unpin L0 inputs that actually left L0. Covers both a
-                // normal install (input consumed and scheduled for deletion)
-                // and a trivial move (same physical file relabeled to L1, so
-                // not in files_to_delete). A discarded (stale, raced) install
-                // leaves the file in L0 and its first-block pin must stay.
-                if !l0_inputs.is_empty() {
-                    unpin_departed_l0_inputs(
-                        &inner.versions.current(),
-                        &self.block_cache,
-                        l0_inputs.iter().copied(),
-                    );
-                }
-                self.l0_file_count
-                    .store(inner.versions.current().l0_file_count(), Ordering::Relaxed);
-                self.install_super_version(&inner);
-                cleanup
+                let manifest_handle = publish_installed_compaction(
+                    &cleanup,
+                    &inner,
+                    &self.block_cache,
+                    l0_inputs.iter().copied(),
+                    &self.l0_file_count,
+                    &self.read.super_version,
+                );
+                (cleanup, manifest_handle)
             };
             // Phase 4: sync manifest + delete old SSTs (no lock)
-            if let Err(e) = {
-                let manifest_handle = self.inner.lock().versions.manifest_sync_handle();
-                confirm_manifest_durable(&manifest_handle, &self.read.manifest_poisoned)
-            } {
-                // The edit is applied in memory but its durability could
-                // not be confirmed — the same condition the background
-                // thread treats as fail-stop. confirm_manifest_durable
-                // enforces poison; record it so `flush()` and `check_usable`
-                // see a fatal engine state, not a retryable hiccup.
-                return Err(self.l0_drain_error(mode, e)).ctx();
+            if let Some(manifest_handle) = manifest_handle {
+                if let Err(e) =
+                    confirm_manifest_durable(&manifest_handle, &self.read.manifest_poisoned)
+                {
+                    // The edit is applied in memory but its durability could
+                    // not be confirmed — the same condition the background
+                    // thread treats as fail-stop. confirm_manifest_durable
+                    // enforces poison; record it so `flush()` and `check_usable`
+                    // see a fatal engine state, not a retryable hiccup.
+                    return Err(self.l0_drain_error(mode, e)).ctx();
+                }
+                LeveledCompaction::run_post_compaction_cleanup(&cleanup, &self.storage_path);
+                installed = true;
             }
-            LeveledCompaction::run_post_compaction_cleanup(&cleanup, &self.storage_path);
-            installed = true;
         }
         // The drained L0 data may have pushed L1+ over budget.
         if installed {
@@ -9454,6 +9456,7 @@ mod tests {
             LeveledCompaction::execute_compaction_io(&ctx, &task, &file_numbers, true).unwrap();
 
         let snap = db.snapshot();
+        let sv_before = db.read.get_super_version();
         {
             let mut inner = db.inner.lock();
             let cleanup = LeveledCompaction::install_compaction(
@@ -9467,8 +9470,23 @@ mod tests {
             )
             .unwrap();
             assert!(!cleanup.installed);
+            assert!(
+                publish_installed_compaction(
+                    &cleanup,
+                    &inner,
+                    &db.block_cache,
+                    [l0_num],
+                    &db.l0_file_count,
+                    &db.read.super_version,
+                )
+                .is_none()
+            );
             unpin_departed_l0_inputs(&inner.versions.current(), &db.block_cache, [l0_num]);
         }
+        assert!(
+            Arc::ptr_eq(&sv_before, &db.read.get_super_version()),
+            "discarded compaction must not replace SuperVersion"
+        );
         assert_eq!(
             db.memory_usage().l0_pin_bytes,
             pinned_before,
