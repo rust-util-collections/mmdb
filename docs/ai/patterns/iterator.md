@@ -28,4 +28,4 @@ window, see [range and prefix scans](../../architecture/reads.md#range-and-prefi
 - [ ] `BidiIterator::lazy` narrows `[lower, upper)` monotonically without materializing windows or double-yielding unconsumed `current`
 - [ ] Prefix scans enforce exact `key.starts_with(prefix)` (including all-`0xFF` prefix exhaustion)
 - [ ] `next_into` / `next_lazy` never alias or dangle across MemTable/SST cursors
-- [ ] SST v2 index and `rangedel` leaves respect `fill_cache`; partition directories and blocked Bloom filters stay resident on `TableReader`
+- [ ] SST v2 index leaves respect `fill_index_cache` and data/`rangedel` blocks respect `fill_cache`; partition directories and blocked Bloom filters stay resident on `TableReader`
