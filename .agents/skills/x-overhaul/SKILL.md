@@ -58,6 +58,8 @@ An empty argument selects the latest commit. `all` selects the full repository.
    Run the Final repository gate once before the first edit and record failures
    as pre-existing; with zero edits that run is the final gate.
 
+6. Apply [`x-tidy-docs`](../x-tidy-docs/SKILL.md) to the frozen selection as the first review pass. For `all`, cover all tracked guides and skill metadata. For a diff, check the documentation affected by that diff. Record in-scope repairs in this ledger and use Step 3 for their evidence, edits and commits.
+
 ### 2. Review
 
 - **`staged` / `worktree`**: follow [x-commit](../x-commit/SKILL.md) Protocol

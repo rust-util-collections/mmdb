@@ -1,6 +1,6 @@
 # Reliability Review and Atomic Commit Policy
 
-Shared workflow rules for `$x-review`, `$x-commit`, `$x-fix`, and `$x-overhaul`.
+Shared workflow rules for project skills.
 Skills must not weaken these rules.
 
 **Hard rules:** user-invoked only · never push or open a PR · no history
@@ -11,15 +11,14 @@ in `$x-overhaul`, with a local tag on the version commit.
 
 [AGENTS.md](../../AGENTS.md) is the shared repository entrypoint. Skills live
 under [`.agents/skills/`](../../.agents/skills/) and are explicitly invoked with
-`$x-review`, `$x-fix`, `$x-commit`, or `$x-overhaul`. Each skill's
+the names in the [skill list](../../AGENTS.md#skills). Each skill's
 `agents/openai.yaml` sets `allow_implicit_invocation: false`. Ordinary tasks do
 not implicitly invoke a commit or version workflow. These instructions define
 workflow scope; they do not alter the runtime's tool-approval controls. Pushing
 requires a separate explicit user request and is never performed automatically.
 
 Read invocation arguments from the user's prompt. Run repository commands
-from the Git root and resolve Markdown links relative to the page. For all
-four workflows, use the review evidence rules and check existing guarantees
+from the Git root and resolve Markdown links relative to the page. Use the review evidence rules and check existing guarantees
 before recording a defect. Apply the design checks to cross-subsystem or
 design changes. Workflows that create commits also use the commit protocol.
 [Review core](review-core.md) · [False-positive guide](false-positive-guide.md) ·
@@ -57,7 +56,7 @@ the full repository; full repository requires `all`.
 ## Supported architectures
 
 Apply the [supported architecture and ABI guarantee](../../README.md#supported-architectures)
-to all four workflows, including full-repository reviews and
+to all project skills, including full-repository reviews and
 release validation. Record a confirmed defect confined to an unsupported
 architecture under `Won't Fix` with its affected target and reason. If a
 supported target is also affected, use normal triage. For example, an

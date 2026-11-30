@@ -1,0 +1,5 @@
+interface:
+  display_name: "MMDB Tidy Docs"
+  short_description: "Reconcile MMDB guides and project skill instructions"
+policy:
+  allow_implicit_invocation: false

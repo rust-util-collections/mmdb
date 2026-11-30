@@ -72,17 +72,18 @@ tests. [Documentation index](docs/README.md) · [Storage architecture](docs/arch
 ## Skills
 
 Project skills live under `.agents/skills/<name>/SKILL.md` and are
-explicitly invoked with `$x-review`, `$x-fix`, `$x-commit` or `$x-overhaul`.
+listed below for explicit invocation.
 Invocation arguments are plain prompt text; run the selected skill's preflight
 commands explicitly. Each skill's `agents/openai.yaml` preserves explicit-only
 selection with `allow_implicit_invocation: false`.
 
+- [`$x-tidy-docs`](.agents/skills/x-tidy-docs/SKILL.md) — tidy all project documentation or the specified paths in the working tree
 - [`$x-review`](.agents/skills/x-review/SKILL.md) — review a scope (default: latest commit). Updates `docs/audit.md` only
 - [`$x-fix`](.agents/skills/x-fix/SKILL.md) — resolve Open findings, one validated commit each. No version bump
 - [`$x-commit`](.agents/skills/x-commit/SKILL.md) — review and commit the current worktree. No version bump
-- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — same scopes as `$x-review` (empty = latest commit; `all` = full repo), then review, prove each fix with a test that fails before it, sweep sibling variants, and create atomic local commits. When shipped library changes qualify for a patch bump, bump once and tag the version commit locally. Never push or open a PR
+- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — same scopes as `$x-review` (empty = latest commit; `all` = full repo), then check documentation, review code, prove each fix with a test that fails before it, sweep sibling variants, and create atomic local commits. When shipped library changes qualify for a patch bump, bump once and tag the version commit locally. Never push or open a PR
 
-All four workflows follow [workflow-policy.md](docs/ai/workflow-policy.md):
+Project skills follow [workflow-policy.md](docs/ai/workflow-policy.md):
 specify local storage operations, invariants, and expected vs observed results,
 and use the scoped handoff in [review-core.md](docs/ai/review-core.md) when
 delegating read-only subsystem checks while preserving exact Rust/API
