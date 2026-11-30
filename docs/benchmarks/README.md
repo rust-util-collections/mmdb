@@ -31,8 +31,7 @@ binaries directly and counted compaction through a common endpoint.
 
 On MMDB 6.0.5, reusing a write group's WAL sync at automatic rotation
 saved a syscall and missed the foreground p99 criterion in six paired
-rounds. [Durable write trial](engine-profile/durable-write/README.md) ·
-[Experiment plan](engine-profile/durable-write-plan.md)
+rounds. [Durable write trial](engine-profile/durable-write/README.md)
 
 The validation receipt for revision `90b220e` identifies the tests run on
 native x86_64 Linux and in an AArch64 Linux full-system VM. [Validation receipt](engine-profile/validation.json)
@@ -51,10 +50,10 @@ Linux. A namespace owned a pool and one or more MMDB shards with seven
 levels and eight-byte prefixes. VecDex used scalar pinned decoding, DagMap
 published parent and child records in a single co-located batch, and VerMap
 dependent edits published one changed working root.
-[VSDB v18](https://github.com/rust-util-collections/vsdb/blob/master/docs/v18.md) · [VSDB storage](https://github.com/rust-util-collections/vsdb/blob/master/docs/storage.md)
+[VSDB v18](https://github.com/rust-util-collections/vsdb/blob/v18.0.2/docs/v18.md) · [VSDB storage](https://github.com/rust-util-collections/vsdb/blob/master/docs/storage.md)
 
 - Atomic registration reduced engine writes per DagMap child from two to
-  one. [Publication trials](https://github.com/rust-util-collections/vsdb/blob/master/docs/evaluations/v18-publication/README.md)
+  one. [Publication trials](https://github.com/rust-util-collections/vsdb/blob/v18.0.2/docs/evaluations/v18-publication/README.md)
 - The selected 2 GiB namespace profile used four immutable slots, a 16 MiB
   per-shard buffer, and 256 MiB for each of the two evictable stores. The
   measured RSS applies to those workloads. [Adapter and resource trials](https://github.com/rust-util-collections/vsdb/blob/master/docs/evaluations/v18-adapter/README.md)

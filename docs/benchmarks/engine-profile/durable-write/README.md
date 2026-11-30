@@ -91,7 +91,6 @@ The primary reduction must exceed the largest absolute control/control
 variation. The protected p99 upper ratio bound is 1.02. The protected
 saturation throughput lower bound is 0.98. Proceed to the remaining
 guards only if the primary comparison supports adoption.
-[Adoption criteria](../durable-write-plan.md#4-decide-on-ordinary-builds)
 
 ## Verify the recorded results
 
