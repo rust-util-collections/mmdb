@@ -7,7 +7,7 @@ Before warming, after warming and after the random reads, the driver records the
 Build the standalone binary from this directory. It links MMDB with its default features. Set `probe` to its release executable and `fixture` to an absent path on the test volume. A default run needs 64 GiB for the value payload, additional space for SST metadata and enough RAM for both application and kernel caches. The runner reserves 32 GiB of available host memory and checks it before each arm and during warm-up.
 
 ```sh
-cargo +stable build --release
+cargo build --release
 "$probe" prepare "$fixture" 8388608
 python3 run.py "$probe" "$fixture" capacity.jsonl --cpu 4
 ```

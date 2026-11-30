@@ -175,7 +175,7 @@ The parent times open and then verifies the entire visible row stream.
 
 Use separate target directories for the ordinary control, the instrumented
 control and any candidate. Cargo prints their executable paths with
-`cargo +stable bench --bench engine_profile --no-run`; add
+`cargo bench --bench engine_profile --no-run`; add
 `--features bench-metrics` for the instrumented build. For the exact
 recorded mixed, memory and handoff sources, create two detached checkouts
 at `cf40cab` and restore `benches/engine_profile` from `7b46443` in both.

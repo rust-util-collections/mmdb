@@ -16,9 +16,9 @@ git clone "$source" "$work/clone"
 git -C "$work/clone" checkout --detach 828e47a1d019e3fd0854a3d9a0d98b72e873350c
 cd "$work/clone"
 gzip -dc docs/benchmarks/apple-m5/bench.Cargo.lock.gz > Cargo.lock
-cargo +stable test --locked --test grouped_reads --test crash_recovery
-cargo +stable bench --locked --no-run --bench engine_profile
-cargo +stable bench --locked --no-run --bench grouped_reads --features test-utils
+cargo test --locked --test grouped_reads --test crash_recovery
+cargo bench --locked --no-run --bench engine_profile
+cargo bench --locked --no-run --bench grouped_reads --features test-utils
 ```
 
 Use the two benchmark binaries Cargo prints. The root dev-dependency enables
@@ -29,7 +29,7 @@ relative path in the isolated measurement checkout so its MMDB dependency
 resolves to the frozen source. An external sibling crate may instead set
 only its MMDB path to that clone. Decompress `storage.lock.gz` as the
 standalone crate's `Cargo.lock` and build it with
-`cargo +stable build --release --locked --manifest-path "$storage_manifest"`.
+`cargo build --release --locked --manifest-path "$storage_manifest"`.
 Keep the core lock and standalone lock distinct.
 
 The storage driver has 63 registry dependencies and the capacity driver

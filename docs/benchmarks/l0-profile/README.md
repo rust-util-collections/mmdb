@@ -48,13 +48,13 @@ Build [the driver](../../../benches/l0_profile.rs) in a serial worktree and
 one with the [two-range patch](two-range.patch) applied. The patch applies
 at `5528950`. At the measured revision `c8b4d40`, use the version of the
 patch from `538678e`. Build each revision into a separate target directory
-with `cargo +stable bench --features bench-metrics --bench l0_profile --no-run`.
+with `cargo bench --features bench-metrics --bench l0_profile --no-run`.
 The recorded serial and two-range binaries had SHA-256 fingerprints
 `216b26a2bd4951e5c680a337474dd1c55754cd2102fcc2f18a37dc20606e0061`
 and `2fdb2e2261d1d8ad41b9b1f899c97f7c45b2d403e2bda6ff7fc25ad66525a9a7`.
 The candidate includes a snapshot/tombstone regression with overlapping
 L0 range executions during a concurrent flush. In the candidate worktree run
-`cargo +stable test --features bench-metrics --lib split_l0_preserves_snapshot_stripes_and_concurrent_flush_across_boundaries`.
+`cargo test --features bench-metrics --lib split_l0_preserves_snapshot_stripes_and_concurrent_flush_across_boundaries`.
 
 From this directory run fresh, paired binaries against an empty scratch
 directory. Alternate order within each pair.
@@ -102,10 +102,10 @@ Run the commands from this report’s directory. Set `patch` to the absolute pat
 git -C "$control_tree" apply --include=benches/l0_profile.rs --include=src/db/flush.rs \
     --include=src/compaction/profile.rs "$patch"
 git -C "$candidate_tree" apply "$patch"
-cargo +stable test --manifest-path "$candidate_tree/Cargo.toml" --lib full_l0_claim_selects_the_same_cold_gap_after_disjoint_flushes
-cargo +stable test --manifest-path "$candidate_tree/Cargo.toml" --lib one_prefix_cut_preserves_stripes_and_crossing_range_deletion
-cargo +stable bench --manifest-path "$control_tree/Cargo.toml" --features bench-metrics --bench l0_profile --no-run
-cargo +stable bench --manifest-path "$candidate_tree/Cargo.toml" --features bench-metrics --bench l0_profile --no-run
+cargo test --manifest-path "$candidate_tree/Cargo.toml" --lib full_l0_claim_selects_the_same_cold_gap_after_disjoint_flushes
+cargo test --manifest-path "$candidate_tree/Cargo.toml" --lib one_prefix_cut_preserves_stripes_and_crossing_range_deletion
+cargo bench --manifest-path "$control_tree/Cargo.toml" --features bench-metrics --bench l0_profile --no-run
+cargo bench --manifest-path "$candidate_tree/Cargo.toml" --features bench-metrics --bench l0_profile --no-run
 python3 prefix-cuts/trials.py --baseline "$control_binary" --candidate "$candidate_binary" \
     --l0-replay replay.py --tmpdir "$scratch" --cpus 4-7 --operations 16384 --rate 20000 \
     --output fresh-runs.csv

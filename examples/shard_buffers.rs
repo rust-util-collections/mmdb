@@ -1,5 +1,5 @@
 //! Two layouts give each shard a nominal 30 MiB write-buffer allowance.
-//! Run with `cargo +stable run --example shard_buffers`.
+//! Run with `cargo run --example shard_buffers`.
 
 use std::sync::Arc;
 

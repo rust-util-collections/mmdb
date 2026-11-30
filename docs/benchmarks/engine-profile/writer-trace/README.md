@@ -26,7 +26,7 @@ Run `python3 -B -m unittest test_replay.py` for the synthetic timing checks.
 
 To collect a new trace, apply the [instrumentation patch](trace.patch) in a
 checkout at `7b46443` and build
-`cargo +stable bench --bench engine_profile --features bench-metrics --no-run`.
+`cargo bench --bench engine_profile --features bench-metrics --no-run`.
 Use the printed executable, uncompressed scratch on a local device and
 otherwise idle CPUs. Observations alternate recording on and off in fresh
 processes. [Recording driver](record.py) · [Replay model](replay.py)

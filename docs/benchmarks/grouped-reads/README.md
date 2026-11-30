@@ -100,7 +100,7 @@ The runner stores the executable and fixture digests beside each output CSV.
 [Rust benchmark](../../../benches/grouped_reads.rs) · [Apple M5 results and I/O accounting](../apple-m5/README.md)
 
 ```sh
-cargo +stable bench --features test-utils --bench grouped_reads --no-run
+cargo bench --features test-utils --bench grouped_reads --no-run
 "$probe" prepare "$fixture" 262144
 python3 -B docs/benchmarks/grouped-reads/trials.py "$probe" "$fixture" primary.csv \
     --matrix primary --samples 300000 --cpus "$cpus" --revision HEAD

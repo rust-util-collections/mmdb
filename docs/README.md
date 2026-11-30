@@ -20,8 +20,8 @@ The Rust API reference lists the public methods and options. [API reference](htt
 
 Run either example from the repository root.
 
-- `cargo +stable run --example basic` writes two users and lists both from a snapshot taken before a deletion. [Basic operations](../examples/basic.rs)
-- `cargo +stable run --example shard_buffers` shows how buffer size and frozen slots add up to 30 MiB per shard. [Shard buffer budgets](../examples/shard_buffers.rs)
+- `cargo run --example basic` writes two users and lists both from a snapshot taken before a deletion. [Basic operations](../examples/basic.rs)
+- `cargo run --example shard_buffers` shows how buffer size and frozen slots add up to 30 MiB per shard. [Shard buffer budgets](../examples/shard_buffers.rs)
 
 ## Understand the engine
 

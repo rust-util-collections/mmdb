@@ -74,12 +74,12 @@ qualifies as a physical storage read. [Four-host decision rules](four-host/proto
 
 ## Run a benchmark
 
-Run these commands from the repository root with stable Rust.
+Run these commands from the repository root with the host's installed Rust toolchain.
 
 ```sh
-cargo +stable bench --bench benchmarks -- warm
-cargo +stable bench --bench read_write_profile
-cargo +stable bench --bench engine_profile -- mixed
+cargo bench --bench benchmarks -- warm
+cargo bench --bench read_write_profile
+cargo bench --bench engine_profile -- mixed
 ```
 
 The first command selects Criterion's warm workloads. Its small-block-cache

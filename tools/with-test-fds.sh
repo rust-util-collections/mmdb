@@ -1,6 +1,6 @@
 #!/bin/sh
 # Allow concurrently running storage tests to hold their WALs and SSTs open.
-# Usage: sh tools/with-test-fds.sh cargo +stable test --test integration
+# Usage: sh tools/with-test-fds.sh cargo test --test integration
 set -eu
 
 preferred=4096

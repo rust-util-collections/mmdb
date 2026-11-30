@@ -85,7 +85,7 @@ def build_one(area, label):
     target = CASES[label]
     tree = area / label
     out = area / "bin" / label
-    cmd = ["cargo", "+stable", "bench", "--no-run", "--offline", "--locked", "--jobs", "3", "--bench", target,
+    cmd = ["cargo", "bench", "--no-run", "--offline", "--locked", "--jobs", "3", "--bench", target,
            "--features", "bench-metrics", "--target-dir", str(area / ("build-" + label)),
            "--message-format", "json-render-diagnostics"]
     with (area / (label + "-build.log")).open("w") as log:
@@ -104,7 +104,7 @@ def build(area):
     # Run the two crossing-boundary/selection contract tests, using their full names
     # after querying the freshly built test binary to avoid a zero-test pass.
     tree = area / "cut"
-    command = ["cargo", "+stable", "test", "--release", "--offline", "--locked", "--jobs", "3", "--lib",
+    command = ["cargo", "test", "--release", "--offline", "--locked", "--jobs", "3", "--lib",
                "--features", "bench-metrics", "--target-dir", str(area / "build-cut")]
     names = ["full_l0_claim_selects_the_same_cold_gap_after_disjoint_flushes",
              "one_prefix_cut_preserves_stripes_and_crossing_range_deletion"]

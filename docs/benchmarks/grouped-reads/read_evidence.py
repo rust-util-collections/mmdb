@@ -121,7 +121,7 @@ def metadata(args):
         "probe_sha256": hashes[0],
         "kernel": platform.release(),
         "architecture": platform.machine(),
-        "rustc": capture(["rustc", "+stable", "-vV"]),
+        "rustc": capture(["rustc", "-vV"]),
         "sst_bytes": tables[0].stat().st_size,
         "sst_sha256": hashes[1],
         "rows": int(args.fixture.with_suffix(".rows").read_text()),

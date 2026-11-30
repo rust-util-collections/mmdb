@@ -151,7 +151,7 @@ One independent issue, root cause, or behavior change → one commit:
   isolated, stop and report.
 - Run the Final repository gate in `commit-protocol.md` once after the last
   behavior commit (or once on `all` / before an eligible version bump).
-- Use explicit `cargo +stable` commands rather than `make` targets unless the
+- Use explicit `cargo` commands rather than `make` targets unless the
   user named a `make` target.
 - Fix unit-caused failures before committing. Report pre-existing out-of-scope
   failures with the exact command and compiler/test output; never claim a clean

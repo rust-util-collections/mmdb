@@ -35,7 +35,7 @@ fn main() -> mmdb::Result<()> {
 
 By default, `put` and `delete` flush the write-ahead log (WAL) to the OS.
 `sync_wal()` makes preceding WAL-enabled writes durable. Run
-`cargo +stable run --example basic` to sync a batch and scan its keys in a
+`cargo run --example basic` to sync a batch and scan its keys in a
 temporary directory. [Example source](examples/basic.rs) ·
 [Durability guarantees](https://github.com/rust-util-collections/mmdb/blob/master/docs/usage.md#write-and-choose-durability)
 
@@ -53,12 +53,12 @@ correctness guarantee.
 
 ## Build and test
 
-From the repository root, use the stable Rust toolchain (edition 2024).
+From the repository root, use the host's installed Rust toolchain (edition 2024).
 
 ```sh
-cargo +stable build
-cargo +stable test --test integration
-cargo +stable doc --no-deps --open
+cargo build
+cargo test --test integration
+cargo doc --no-deps --open
 ```
 
 The contributor guide lists the full suites and how to run tests with a low

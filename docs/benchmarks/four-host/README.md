@@ -187,7 +187,7 @@ with a >5% regression in individual pairs inside a wide A/A band as an
 uncertain guard. Report other stacks separately. A workload can use the
 existing setters to select a geometry with a measured local tradeoff.
 
-Run `cargo +stable run --example shard_buffers` to try both layouts in
+Run `cargo run --example shard_buffers` to try both layouts in
 temporary databases. Each uses the same 256 MiB-per-store cache pool and
 eight-byte prefix. The example prints the nominal write-buffer allowance
 for each layout, including its active memtable. [Rust configuration example](../../../examples/shard_buffers.rs)

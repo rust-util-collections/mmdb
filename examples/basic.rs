@@ -1,5 +1,5 @@
 //! List users from a snapshot taken before a deletion.
-//! Run with `cargo +stable run --example basic`.
+//! Run with `cargo run --example basic`.
 
 use mmdb::{DB, DbOptions, WriteBatch};
 

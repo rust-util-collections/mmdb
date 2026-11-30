@@ -31,9 +31,9 @@ by this invocation.
      and its `agents/openai.yaml` interface and explicit-only policy.
    - For changes to CI, Make targets or Cargo settings, compare the affected
      command, manifest, target and feature set to the Final repository gate.
-   - For Rust edits in the root crate, run `cargo +stable fmt --all -- --check`.
+   - For Rust edits in the root crate, run `cargo fmt --all -- --check`.
      If an owned `.rs` file needs formatting, run
-     `rustfmt +stable --edition 2024 --config skip_children=true <owned-paths>`
+     `rustfmt --edition 2024 --config skip_children=true <owned-paths>`
      and inspect the diff (`cargo fmt -- <paths>` still walks discovered module
      children and can touch unowned files). If an unowned file fails fmt check,
      report it without formatting it. Do not run `make fmt` or bare `cargo fmt`
@@ -50,7 +50,7 @@ by this invocation.
      `e2e_scenarios`, `proptest_db`, or `cold_read_and_options`). Confirm a
      named filter ran the intended test;
    - WAL / MANIFEST / flush / interrupted-write recovery →
-     `cargo +stable test --test crash_recovery`;
+     `cargo test --test crash_recovery`;
    - `src/memtable/` arena or skiplist `unsafe` → when `cargo +nightly miri` is
      installed locally, also run `cargo +nightly miri test --test arena_miri`
      (never install toolchains automatically; note if `miri` is absent);
@@ -84,7 +84,7 @@ Never amend an earlier commit; `clippy` runs in the Final repository gate.
 
 ## Final repository gate
 
-Use the installed official stable Rust toolchain via `cargo +stable` under the
+Use the host's installed Rust toolchain via plain `cargo` under the
 [project toolchain rules](../../AGENTS.md#build--test).
 
 Validation targets follow the [architecture support policy](workflow-policy.md#supported-architectures):
@@ -99,28 +99,28 @@ production library configuration without `[dev-dependencies]` enabling
 run the union and report the drift.
 
 ```bash
-cargo +stable fmt --all -- --check
-cargo +stable check --all-targets
-cargo +stable check --benches --features bench-metrics
-cargo +stable clippy --lib -- -D warnings
-cargo +stable clippy --lib --features bench-metrics -- -D warnings
-cargo +stable clippy --all-targets -- -D warnings
-cargo +stable clippy --all-targets --features bench-metrics -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo +stable doc --no-deps
-RUSTDOCFLAGS="-D warnings" cargo +stable doc --no-deps --features bench-metrics
-cargo +stable test --lib
-cargo +stable test --lib --features bench-metrics
-cargo +stable test --doc
-cargo +stable test --test crash_recovery
-cargo +stable test --test e2e_scenarios
-cargo +stable test --test integration
-cargo +stable test --test proptest_db
-cargo +stable test --test bidi_debug
-cargo +stable test --test lazy_delete
-cargo +stable test --test shared_cache
-cargo +stable test --test grouped_reads
-cargo +stable test --test read_only
-cargo +stable test --test cold_read_and_options
+cargo fmt --all -- --check
+cargo check --all-targets
+cargo check --benches --features bench-metrics
+cargo clippy --lib -- -D warnings
+cargo clippy --lib --features bench-metrics -- -D warnings
+cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --features bench-metrics -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features bench-metrics
+cargo test --lib
+cargo test --lib --features bench-metrics
+cargo test --doc
+cargo test --test crash_recovery
+cargo test --test e2e_scenarios
+cargo test --test integration
+cargo test --test proptest_db
+cargo test --test bidi_debug
+cargo test --test lazy_delete
+cargo test --test shared_cache
+cargo test --test grouped_reads
+cargo test --test read_only
+cargo test --test cold_read_and_options
 ```
 
 Notes on gate execution:
@@ -195,7 +195,7 @@ When eligible:
    `git show-ref --verify --quiet "refs/tags/$tag"`. If the tag already exists,
    stop and report the conflict before editing `Cargo.toml`. Otherwise increment
    `package.version` from `X.Y.Z` to `X.Y.(Z+1)` once.
-2. Run `cargo +stable metadata --no-deps --format-version 1` to verify manifest
+2. Run `cargo metadata --no-deps --format-version 1` to verify manifest
    parsing and the updated version.
 3. Stage only `Cargo.toml` and inspect `git diff --cached`.
 4. Commit `chore: bump version to <new>` as one separate final commit (the sole

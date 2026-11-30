@@ -36,29 +36,29 @@ make test         # debug/release suites, then library tests with bench-metrics
 make ci           # fmt check + clippy + the CI test set (no release, no scale_profile)
 make lint         # default and bench-metrics clippy, rustdoc
 make bench        # cargo bench with default features
-cargo +stable test --test integration
-cargo +stable test --test crash_recovery
-cargo +stable test --test e2e_scenarios
-cargo +stable test --test proptest_db
-cargo +stable test --test grouped_reads    # bounded pinned reads and snapshot visibility
-cargo +stable test --lib --features bench-metrics  # include opt-in diagnostic counters
+cargo test --test integration
+cargo test --test crash_recovery
+cargo test --test e2e_scenarios
+cargo test --test proptest_db
+cargo test --test grouped_reads    # bounded pinned reads and snapshot visibility
+cargo test --lib --features bench-metrics  # include opt-in diagnostic counters
 ```
 
-Agents use the cargo commands in [commit-protocol.md](docs/ai/commit-protocol.md) for their own checks. Run a `make` target only when the user asks for it. That includes `make fmt`, which formats the whole repository; agents format only their owned Rust files with `rustfmt +stable --edition 2024 --config skip_children=true <paths>`. Passing paths after `cargo fmt --` still formats discovered crate targets and does not isolate ownership.
+Agents use the cargo commands in [commit-protocol.md](docs/ai/commit-protocol.md) for their own checks. Run a `make` target only when the user asks for it. That includes `make fmt`, which formats the whole repository; agents format only their owned Rust files with `rustfmt --edition 2024 --config skip_children=true <paths>`. Passing paths after `cargo fmt --` still formats discovered crate targets and does not isolate ownership.
 
-Toolchain: official latest stable Rust (edition 2024) for development, CI, and
-releases, selected via `RUSTUP_TOOLCHAIN=stable` or `cargo +stable`. Do not run
-`rustup update stable` automatically during agent workflows unless the user asks
-for a toolchain update. Define no compatible Rust version range or minimum
-compiler; do not add `rust-version`, numeric toolchain pins, minimum-version CI
-jobs, or older-compiler compatibility shims.
+Toolchain: the host's installed Rust toolchain (edition 2024) for development, CI,
+and releases, used as-is through plain `cargo`. Do not check for newer official
+Rust releases, run `rustup update`, or select a channel via `+stable` /
+`RUSTUP_TOOLCHAIN`. Define no compatible Rust version range or minimum
+compiler; do not add `rust-version`, `rust-toolchain.toml`, numeric toolchain pins,
+minimum-version CI jobs, or older-compiler compatibility shims.
 
 The `make test` and `make ci` targets run tests through
 `tools/with-test-fds.sh`. Where the shell supports soft and hard descriptor
 limits, the wrapper tries to raise a low soft limit to 4,096 (or the hard
 limit if lower). If it stays below 4,096, the wrapper defaults to one test
 thread, preserving an explicit `RUST_TEST_THREADS` setting. For a focused
-run, use `sh tools/with-test-fds.sh cargo +stable test --lib`.
+run, use `sh tools/with-test-fds.sh cargo test --lib`.
 
 ## Architecture
 
