@@ -72,10 +72,12 @@
     "archive_sha256": "7d8362edc28da09d71ef981813352588c35db71f40f14d90fb6e120112019113",
     "archive_bytes": 198853,
     "local_file_sha256": {
-      "protocol.md": "4f01013b58b008336559536ae9c1fbfd9dcf277343ca7f41962438a399e0230f"
+      "protocol.md": "4f01013b58b008336559536ae9c1fbfd9dcf277343ca7f41962438a399e0230f",
+      "storage/Cargo.toml": "2a5af3fbc3c01646937645e9bcf8c6c71312199095fa4b943ac526f6d1f11729"
     },
     "original_file_sha256": {
-      "protocol.md": "1a912534d97afeff9b412a486cb63eb46efcaaae1a5610590c72316216b98ebd"
+      "protocol.md": "1a912534d97afeff9b412a486cb63eb46efcaaae1a5610590c72316216b98ebd",
+      "storage/Cargo.toml": "e5437d9f00cd92b1841d1d75a9116138e44f6736d77e9c10fae12f197119b446"
     }
   }
 }
