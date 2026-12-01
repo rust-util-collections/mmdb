@@ -24,11 +24,11 @@ None.
 - **What**: Compaction casts the configured `u64` target to `usize`. On a 32-bit target, `target_file_size_base = 1 << 32` becomes zero, so a rewrite requests an SST split at every distinct user-key boundary.
 - **Reason**: Confirmed by tracing the integer conversion and split predicate. The supported 64-bit ABIs preserve this value. The project accepts the 32-bit behavior under its [architecture policy](../README.md#supported-architectures).
 
-### [LOW] sst: Linux `advise_willneed` converts `posix_fadvise` arguments to `i64` instead of `libc::off_t`
+### [LOW] sst: some 32-bit Linux targets cannot compile `advise_willneed`'s `i64` `posix_fadvise` arguments
 
 - **Where**: `src/sst/table_reader/mod.rs` (`TableReader::advise_willneed`, the `i64::try_from` conversions passed to `libc::posix_fadvise`).
-- **What**: `advise_willneed` converts `offset` and `len` with `i64::try_from` and passes them directly to `libc::posix_fadvise`. On 32-bit GNU, uClibc, and Android Linux targets (`libc` `b32`), `libc::off_t` is `i32`, so compiling for those targets fails with `E0308` mismatched types.
-- **Reason**: Confirmed against `libc-0.2.191` target definitions (`off_t = i32` on 32-bit Linux ABIs vs `off_t = i64` on 64-bit Linux ABIs). Both supported architectures (`x86_64` and `aarch64` with 64-bit ABIs) define `libc::off_t` as `i64`, so 32-bit targets are outside the [supported architecture guarantee](../README.md#supported-architectures).
+- **What**: `advise_willneed` converts `offset` and `len` with `i64::try_from` and passes them directly to `libc::posix_fadvise`. On 32-bit GNU configurations that do not select `riscv32`, `gnu_time_bits64`, or `gnu_file_offset_bits64`, and on 32-bit uClibc configurations with a 32-bit `c_long`, `libc::off_t` is `i32`, so compilation fails with `E0308` mismatched types. The `target_os = "linux"` cfg excludes Android.
+- **Reason**: Confirmed against `libc-0.2.191` target definitions. The named GNU exceptions define `off_t = i64`; both supported architectures (`x86_64` and `aarch64` with 64-bit ABIs) also define it as `i64`. Affected 32-bit targets are outside the [supported architecture guarantee](../README.md#supported-architectures).
 
 ---
 

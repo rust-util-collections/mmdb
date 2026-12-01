@@ -70,14 +70,16 @@ range `[begin, end)`. The prefixed methods concatenate prefix and suffix. For
 
 | On successful return from… | What the caller can rely on |
 |---|---|
-| `DB::write`, or a write using `WalAsync` | The batch is visible. MMDB has flushed its WAL buffer to the OS. A power loss can still lose the batch. |
-| A write with `WalSync` | The batch is visible and MMDB has confirmed WAL data durability. |
-| A write with `DisableWal` | The batch is visible in memory. An interruption before durable SST installation can lose it. |
+| A nonempty `DB::write` or a nonempty write with `WalAsync` | The batch is visible. MMDB has flushed its WAL buffer to the OS. A power loss can still lose the batch. |
+| A nonempty write with `WalSync` | The batch is visible and MMDB has confirmed WAL data durability. |
+| A nonempty write with `DisableWal` | The batch is visible in memory. An interruption before durable SST installation can lose it. |
 | `DB::sync_wal()` | Preceding WAL-enabled writes are durable. The fence adds no record or sequence. For `DisableWal` data, use `flush`. |
 | `DB::flush()` | Writes through the generation captured by the call are in durably installed SSTs, including `DisableWal` writes. Concurrent later writes may still be in memory. |
 | `DB::close()` | A healthy writable handle has flushed its final generation, stopped its workers, and released its directory lock. Explicit close reports flush, sync, or earlier background failures. |
 
 Use `WalSync` when the write must be durable before the call returns.
+An empty batch does not fence earlier writes, even with `WalSync`. Use
+`DB::sync_wal()` to fence preceding WAL-enabled writes.
 
 ```rust
 use mmdb::{DurabilityMode, WriteOptions};
@@ -122,7 +124,7 @@ returns zero on a usable writable handle. [Ingestion and snapshot visibility](ar
 | Own a copy of a value | `get` returns `Option<Vec<u8>>`. A missing or deleted key yields `None`. |
 | Test whether a key is visible | `contains_key` checks existence without copying the value. |
 | Borrow stored bytes for one callback | `with_value` passes `Option<&[u8]>` to a closure without copying uncached uncompressed SST blocks or retaining a pin afterward. |
-| Borrow stored bytes beyond the read call | `get_pinned` returns `Option<PinnedSlice>`. A nonempty pin can retain a whole SST block or memtable through eviction, flush, and close. `into_vec()` lets the caller keep only the value bytes. |
+| Borrow stored bytes beyond the read call | `get_pinned` returns `Option<PinnedSlice>`. A nonempty pin normally retains a whole SST block or memtable through eviction, flush, and close; an uncached scalar read can instead copy just the value. `into_vec()` lets the caller keep only the value bytes. |
 | Read several keys at one sequence | `get_many_pinned` (or `get_many_pinned_into` for caller-provided slots) returns one slot per input key in input order. Duplicates occupy separate slots. Any lookup error fails the call. |
 
 ### Snapshots and grouped reads
@@ -201,7 +203,7 @@ deletion that must be visible when the call returns. [Compaction and snapshots](
 | API | Scope and unit |
 |---|---|
 | `get_property("num-files-at-level0")`, `get_property("total-sst-size")` | Number of installed L0 files, and total bytes in live SSTs. `stats.flushes_completed` counts completed memtable flushes. |
-| `get_property("block-cache-usage")` | Approximate **entry count** across the pool's evictable stores plus this DB's L0 pins. |
+| `get_property("block-cache-usage")` | Approximate **entry count** across the pool's evictable stores plus this DB's L0 pins while the handle is attached. A closed handle reports zero. |
 | `db.block_cache_pool().usage()` | Per-store byte capacities and approximate evictable weighted bytes. Sample once per shared pool. |
 | `db.memory_usage()` | Memtable byte estimates, immutable memtable count, and L0 pin payload bytes for this DB. These gauges reach zero after close. |
 

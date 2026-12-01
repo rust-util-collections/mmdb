@@ -42,7 +42,7 @@ the range-partition extents separately. [File-bound validation](../../src/sst/ta
 | `TableCache` and live versions | The cache coalesces opens of the same SST. A `TableReader` retains its file, Bloom filters, and partition directories. Live versions and iterators can keep readers beyond the table-cache entry limit. |
 | `BlockCachePool` | One segmented store and one overflow store hold evictable blocks. Keys include the DB member ID, file number, and block offset, so different databases can share a pool even when their file numbers match. Validated blocks retain the metadata needed to reuse them. |
 | Per-DB `BlockCache` | When `pin_l0_first_block_and_warm_index` is enabled and caching is active, flush can warm the first index leaf and pin the first data block of a new L0 SST. A range-only table has no point block to pin. The member's pin map is separate from the pool's weighted stores. |
-| Returned `PinnedSlice` | A nonempty pin keeps an SST data buffer or memtable arena alive. Evicting the cache entry, compacting the file, or closing the DB releases only the engine's references. The allocation can be freed after the last owner drops it. |
+| Returned `PinnedSlice` | A nonempty pin normally retains a reference to its SST data block or memtable arena; an uncached scalar read can instead own an inline copy of just the value and retain no such backing allocation. Evicting the cache entry, compacting the file, or closing the DB releases only the engine's references. Any retained allocation can be freed after the last owner drops it. |
 
 A pool with configured capacity `C` gives **each** evictable store a weighted
 capacity of `C`. A block heavier than one segment's share and within `C` goes
@@ -62,10 +62,11 @@ purging other members' entries. [Block cache and pin map](../../src/cache/block_
 |---|---|
 | `BlockCachePool::usage()` | Sample once per shared pool. Read `segmented_capacity_bytes` and `overflow_capacity_bytes` for configured limits, and the corresponding `*_weighted_bytes` for evictable charges. Each shard updates its byte charge synchronously under its write lock; a pool-wide sample under concurrent traffic reads shards at slightly different instants. |
 | `DB::memory_usage()` | Sample each DB. `active_memtable_bytes`, `immutable_memtable_count`, and `immutable_memtable_bytes` describe the published view. `l0_pin_bytes` samples the member pin map separately. A flush removes a retired generation from this view after durable install, even if a reader still owns it. |
-| `get_property("block-cache-usage")` | An approximate **entry count** including pool-wide evictable entries and this member's pins. Adding this property across members would count shared entries more than once. |
+| `get_property("block-cache-usage")` | An approximate **entry count** including pool-wide evictable entries and this member's pins while the handle is attached; a closed handle reports zero. Adding this property across members would count shared entries more than once. |
 | Process resident set size (RSS) | Includes resident memory outside those gauges, such as live table readers, retired blocks or arenas held by callers, and allocator overhead. The operating system's file-page residency is a separate measurement. |
 
 Pin a nonempty SST value with `get_pinned`, then call `close()`.
-`db.memory_usage()` now reports zero for every gauge. The pin still keeps
-its block alive, and other open DBs can still use the shared pool. [DB memory gauges](../../src/db/memory.rs) ·
+`db.memory_usage()` now reports zero for every gauge. A block-backed pin still
+keeps its block alive; an uncached scalar read can instead retain an inline
+value copy. Other open DBs can still use the shared pool. [DB memory gauges](../../src/db/memory.rs) ·
 [Cache capacity experiment](../benchmarks/cache-capacity/README.md)

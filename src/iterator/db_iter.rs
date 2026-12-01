@@ -645,8 +645,6 @@ impl DBIterator {
             .map(|(key, value)| (key.as_slice(), value.as_slice())))
     }
 
-    /// Borrow the previous visible row. On a new cursor the first reverse
-    /// step starts at the end. After a seek it consumes the positioned row.
     #[inline]
     fn clear_prev_overshoot(&mut self) {
         self.prev_ov_source = None;
@@ -670,6 +668,8 @@ impl DBIterator {
         }
     }
 
+    /// Borrow the previous visible row. On a new cursor the first reverse
+    /// step starts at the end. After a seek it consumes the positioned row.
     pub fn step_prev(&mut self) -> crate::Result<Option<(&[u8], &[u8])>> {
         if self.needs_advance {
             if let Some((key, val)) = self.current.take() {

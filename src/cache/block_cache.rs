@@ -22,9 +22,8 @@ type CacheKey = (u64, u64, u64);
 
 /// Fast non-cryptographic 64-bit mixer for internal integer cache keys.
 /// Keys are engine-assigned `(member_id, file_number, block_offset)` tuples,
-/// never caller-controlled strings. SplitMix64 finalization avalanches all 64
-/// bits so both moka's high-bit segment selector and low-bit bucket masks see
-/// uniform bit dispersion.
+/// never caller-controlled strings. SplitMix64 finalization mixes all 64 bits
+/// for segment selection and hash-table lookups.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct FastBuildHasher;
 
@@ -161,9 +160,8 @@ struct PinnedBlocks {
 
 /// Number of shards in the reverse index. Must be a power of two.
 ///
-/// With a single-mutex index, every insert (the read-miss path) and
-/// every eviction-listener callback of every member DB would serialize
-/// on one lock; sharding bounds that fan-in.
+/// Sharding lets inserts and evictions for different files update the reverse
+/// index without serializing every member on one lock.
 const FO_SHARDS: usize = 16;
 
 #[cfg(test)]
@@ -338,18 +336,15 @@ impl PaddedShard {
     }
 }
 
-/// Maximum number of internal segments in the pool's LRU store.
+/// Maximum number of segments in the pool's main Clock store.
 ///
-/// A pool concentrates the hit traffic of every member DB (e.g. 16
-/// engine shards x N reader threads) onto one cache instance; a plain
-/// `moka::sync::Cache` serializes enough of that on its internal
-/// read-op bookkeeping to regress all-hit concurrent reads measurably
+/// A shared pool serves the hit traffic of every member DB. Benchmarks of the
+/// previous moka implementation measured segment count on concurrent reads
 /// (vsdb Q1 bench, 8 threads x 16 members, 100%-hit uniform reads:
 /// +14.6% vs private caches unsegmented; +6.8% at 16 segments; noise
 /// at 64 segments, while the skewed-load win stays at -72%/-81%).
-/// `SegmentedCache` partitions by key hash, restoring the parallelism
-/// the private-per-DB layout had. Small caches use fewer segments so a
-/// normal block that fits the whole cache also fits one segment.
+/// The Clock store also partitions by key hash. Small caches use fewer
+/// segments to leave enough room for typical blocks in each segment.
 const MAX_LRU_SEGMENTS: usize = 64;
 /// Preserve at least 1 MiB of admission capacity per segment. This keeps
 /// the benchmarked 64-segment layout unchanged for the default 64 MiB cache.
@@ -370,10 +365,8 @@ fn lru_segments(capacity_bytes: u64) -> usize {
 /// One shard of the reverse index: `(member, file_number)` → offsets.
 type FoShard = Mutex<HashMap<(u64, u64), HashSet<u64, FastBuildHasher>, FastBuildHasher>>;
 
-/// Reverse index: which block offsets belong to each (member, file),
-/// used for bulk invalidation. Shared with the moka eviction listener
-/// so LRU-evicted offsets are pruned automatically (otherwise it would
-/// grow without bound).
+/// Maps each (member, file) to block offsets for bulk invalidation.
+/// Clock eviction removes offsets synchronously under the shard lock.
 struct FileOffsetsIndex {
     shards: [FoShard; FO_SHARDS],
 }

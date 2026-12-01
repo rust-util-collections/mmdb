@@ -99,7 +99,7 @@ window on direction changes so the same row is consumed only once.
 | `Snapshot` | Borrows the DB and registers a sequence under `DB::inner`. Compaction retains versions needed at that sequence until the registration ends. |
 | `ArcSnapshot` | Clones share one `SnapshotLease`. The lease holds a weak reference to `ReadState`. The last clone releases the registration. After DB close, a new read through a surviving clone returns `DbClosed`. |
 | `DBIterator` | Holds references to its scan sources. An already-created iterator can finish reading those sources after close. |
-| `PinnedSlice` | A nonempty result owns a reference to its SST data block or memtable arena. Its bytes survive flush, eviction, compaction, and close. An empty value uses inline empty bytes. |
+| `PinnedSlice` | A nonempty result normally owns a reference to its SST data block or memtable arena. An uncached scalar SST read can instead own an inline copy of just the value. Its bytes survive flush, eviction, compaction, and close. An empty value uses inline empty bytes. |
 
 Snapshot lifetime controls which versions a compaction must retain. Pin
 lifetime controls when the backing bytes can be freed.

@@ -2,7 +2,7 @@
 name = "mmdb"
 version = "6.0.7"
 edition = "2024"
-description = "The storage engine behind vsdb — a pure-Rust LSM-Tree key-value store"
+description = "The storage engine behind vsdb — an embedded Rust LSM-tree key-value store"
 license = "MIT"
 authors = ["hui.fan@mail.ru"]
 repository = "https://github.com/rust-util-collections/mmdb"

@@ -3,7 +3,8 @@
 use parking_lot::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// Upper bound on a single `thread::sleep` call issued by `request()`.
+/// Upper bound on one interruptible `Condvar::wait_until` interval used by
+/// `request()`.
 /// Requests larger than `rate_bytes_per_sec * MAX_SLEEP_SECS` are
 /// internally split into multiple chunks (see `next_chunk`). A chunk's own
 /// true wait can still exceed `MAX_SLEEP_SECS` when concurrent callers
@@ -134,10 +135,10 @@ impl RateLimiter {
     /// `bytes / MAX_SLEEP_SECS` regardless of `rate_bytes_per_sec`.
     ///
     /// Each chunk's own true wait (`ChunkPlan::wait_secs`) is slept off in
-    /// full, in increments of at most `MAX_SLEEP_SECS` per `thread::sleep`
-    /// call. The remaining wait for the current chunk is tracked in a
-    /// plain local variable rather than being recomputed from the shared
-    /// `available` counter between increments, so other threads
+    /// full, in increments of at most `MAX_SLEEP_SECS` per
+    /// `Condvar::wait_until` interval. The remaining wait for the current
+    /// chunk is tracked in a plain local variable rather than being recomputed
+    /// from the shared `available` counter between increments, so other threads
     /// concurrently debiting `available` in the meantime cannot shrink
     /// (or inflate) what this chunk still owes. This keeps every caller's
     /// wait proportional to its own fair share of the configured rate even

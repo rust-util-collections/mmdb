@@ -2657,9 +2657,10 @@ impl DB {
     /// - `"num-files-at-level{N}"` — number of SST files at level N
     /// - `"total-sst-size"` — total size of all SST files in bytes
     /// - `"block-cache-usage"` — approximate block cache entry count.
-    ///   When `DbOptions::block_cache` attaches this DB to a shared
-    ///   [`BlockCachePool`](crate::BlockCachePool), the count is the
-    ///   total across both pool stores for all members plus this DB's own pins.
+    ///   While this handle's cache member is attached to a shared
+    ///   [`BlockCachePool`](crate::BlockCachePool), the count is the total
+    ///   across both pool stores for all members plus this DB's own pins.
+    ///   A closed (detached) member reports zero.
     /// - `"compaction-pending"` — "1" if compaction is needed, "0" otherwise
     /// - `"stats.bytes_written"` — total user bytes written
     /// - `"stats.bytes_read"` — key and value bytes returned by point

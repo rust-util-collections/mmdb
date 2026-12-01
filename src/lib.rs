@@ -1,4 +1,4 @@
-//! MMDB — the pure-Rust LSM-Tree storage engine behind
+//! MMDB is the embedded Rust LSM-tree storage engine behind
 //! [vsdb](https://github.com/rust-util-collections/vsdb).
 //!
 //! Open a local directory with [`DB::open`] and [`DbOptions`]. A [`WriteBatch`]

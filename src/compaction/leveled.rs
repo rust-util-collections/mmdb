@@ -3,7 +3,8 @@
 //! L0 → L1: merge all overlapping L0 files with overlapping L1 files.
 //! Ln → Ln+1: pick a file from Ln, merge with overlapping files in Ln+1.
 //!
-//! After compaction, the old files are deleted and new files are installed.
+//! Compaction installs the new files and confirms MANIFEST durability
+//! before removing the superseded files.
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
@@ -110,8 +111,8 @@ pub struct CompactionOutput {
 pub struct PostCompactionCleanup {
     /// Old SST file numbers to delete from disk.
     pub files_to_delete: HashSet<u64>,
-    /// True when `log_and_apply` installed the compaction edit (false when a
-    /// stale/raced output was discarded).
+    /// True when the compaction edit was installed. A stale or raced output
+    /// is discarded.
     pub installed: bool,
 }
 
@@ -1240,7 +1241,7 @@ impl LeveledCompaction {
             // inputs. Otherwise a lone selected tombstone can trivial-move
             // to L1 while the point it covers stays behind at L0, and
             // level-aware tombstone lookups (which only let a tombstone
-            // cover keys at its own level or shallower) resurrect it.
+            // cover keys at its own level or deeper) resurrect it.
             input_l0 = overlapping_files_for_inputs(l0_files, &input_l0);
             let input_l1 = overlapping_files_for_inputs(version.level_files(1), &input_l0);
             return Some(CompactionTask {
@@ -1578,9 +1579,9 @@ impl LeveledCompaction {
         })
     }
 
-    /// Install the result of a compaction: apply the VersionEdit, evict
-    /// old files from cache, and delete old SST files from disk.
-    /// Requires `&mut VersionSet` (hold the lock for this short phase only).
+    /// Install the compaction edit and evict superseded files from the caches.
+    /// Run the returned disk cleanup after confirming MANIFEST durability.
+    /// Hold the DB lock for this install phase only.
     pub fn install_compaction(
         mut output: CompactionOutput,
         versions: &mut VersionSet,
@@ -1690,9 +1691,8 @@ impl LeveledCompaction {
     ///
     /// Runs under the DB lock: output extents come from the tombstone ranges
     /// captured at build time (`output.output_tombstones`) — no output SST is
-    /// opened or read here. Current-version files are checked through their
-    /// long-lived readers, whose range tombstones are cached after first
-    /// access (same pattern the pick phase uses).
+    /// opened or read here. Current-version files are checked using the
+    /// resident range-deletion partition extents in their readers.
     fn outputs_overlap_unexpected_current_files(
         output: &CompactionOutput,
         version: &Version,
