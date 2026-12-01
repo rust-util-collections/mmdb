@@ -7345,30 +7345,85 @@ mod tests {
         );
     }
 
+    struct GateFilter {
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl CompactionFilter for GateFilter {
+        fn filter(&self, _level: usize, _key: &[u8], _value: &[u8]) -> CompactionFilterDecision {
+            // Park only the first invocation: report entry, then wait for release.
+            if let Some(release) = self.release.lock().take() {
+                if let Some(entered) = self.entered.lock().take() {
+                    let _ = entered.send(());
+                }
+                let _ = release.recv_timeout(Duration::from_secs(10));
+            }
+            CompactionFilterDecision::Keep
+        }
+
+        fn is_noop(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn compact_waits_for_inflight_compaction_and_removes_dead_keys() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let options = DbOptions::default()
+            .with_num_levels(2)
+            .with_l0_compaction_trigger(2)
+            .with_compaction_filter(Some(Arc::new(GateFilter {
+                entered: Mutex::new(Some(entered_tx)),
+                release: Mutex::new(Some(release_rx)),
+            })));
+        let db = Arc::new(DB::open(options, dir.path()).unwrap());
+
+        // Install two L0 generations without running an opportunistic
+        // foreground drain. The background merge parks on its first row.
+        for start in [0u32, 10] {
+            for i in start..start + 10 {
+                db.put(&i.to_be_bytes(), &[i as u8; 64]).unwrap();
+            }
+            db.flush_generation().unwrap();
+        }
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("background compaction never reached the filter");
+
+        // The merge already passed the registration check for key 0.
+        // Explicit compaction must wait and then rewrite the result.
+        db.lazy_delete(&0u32.to_be_bytes());
+        let (done_tx, done_rx) = mpsc::channel();
+        let compacting_db = Arc::clone(&db);
+        let compact = thread::spawn(move || {
+            done_tx
+                .send(compacting_db.compact_range(None, None))
+                .unwrap();
+        });
+        wait_for_compaction_worker(|| db.compacting_files.waiters.load(Ordering::Acquire) == 1);
+        release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        compact.join().unwrap();
+
+        assert_eq!(db.get(&0u32.to_be_bytes()).unwrap(), None);
+        for i in 1u32..20 {
+            assert_eq!(db.get(&i.to_be_bytes()).unwrap(), Some(vec![i as u8; 64]));
+        }
+    }
+
     #[test]
     fn l0_stop_trigger_waits_while_compaction_holds_l0_claim() {
         // A compaction filter parks the in-flight L0 merge. The stop trigger
         // must not admit another write until that claim drops; otherwise
         // flushes keep adding L0 files for the whole compaction.
-        struct GateFilter {
-            entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
-            release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-        }
-        impl CompactionFilter for GateFilter {
-            fn filter(&self, _: usize, _: &[u8], _: &[u8]) -> CompactionFilterDecision {
-                if let Some(release) = self.release.lock().take() {
-                    if let Some(entered) = self.entered.lock().take() {
-                        let _ = entered.send(());
-                    }
-                    let _ = release.recv_timeout(Duration::from_secs(10));
-                }
-                CompactionFilterDecision::Keep
-            }
-            fn is_noop(&self) -> bool {
-                false
-            }
-        }
-
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let dir = tempfile::tempdir().unwrap();
@@ -7409,20 +7464,17 @@ mod tests {
         );
 
         let writer = Arc::clone(&db);
-        let finished = Arc::new(AtomicBool::new(false));
-        let finished_flag = Arc::clone(&finished);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
         let handle = thread::spawn(move || {
-            writer.put(b"stop-key", b"v").unwrap();
-            finished_flag.store(true, Ordering::Release);
+            done_tx.send(writer.put(b"stop-key", b"v")).unwrap();
         });
-        thread::sleep(Duration::from_millis(300));
-        assert!(
-            !finished.load(Ordering::Acquire),
-            "write returned while an L0 compaction still held the stop-trigger claim"
-        );
+        wait_for_compaction_worker(|| db.compacting_files.waiters.load(Ordering::Acquire) == 1);
         release_tx.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
         handle.join().unwrap();
-        assert!(finished.load(Ordering::Acquire));
         assert_eq!(
             db.get(b"stop-key").unwrap().as_deref(),
             Some(b"v".as_slice())
