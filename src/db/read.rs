@@ -10,12 +10,17 @@ use crate::{
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
 
+pub(super) const OPEN: u8 = 0;
+pub(super) const CLOSING: u8 = 1;
+pub(super) const CLOSED: u8 = 2;
+
 pub(super) struct ReadState {
     /// Whether this handle was opened without write capability.
     pub(super) read_only: bool,
     /// Last sequence number committed and visible to readers/snapshots.
     pub(super) committed_sequence: Arc<AtomicU64>,
-    pub(super) closed: AtomicBool,
+    pub(super) lifecycle: AtomicU8,
+    pub(super) builds: Arc<SstBuilds>,
     pub(super) db_id: u64,
     /// Fast-check flag for background errors (avoids Mutex lock on every read).
     pub(super) has_bg_error: Arc<AtomicBool>,
@@ -47,7 +52,7 @@ impl ReadState {
     ) -> Result<Option<V>> {
         // Pin storage before choosing the committed read sequence.
         let sv = self.get_super_version();
-        self.check_usable().ctx()?;
+        self.check_readable().ctx()?;
         let sequence = self.resolve_read_sequence(&sv, options.snapshot)?;
         let fill_index_cache = options.effective_fill_index_cache();
         let mut probe = PointProbe::new(key, sequence);
@@ -73,7 +78,7 @@ impl ReadState {
         f: impl FnOnce(Option<&[u8]>) -> R,
     ) -> Result<R> {
         let sv = self.get_super_version();
-        self.check_usable().ctx()?;
+        self.check_readable().ctx()?;
         let sequence = self.resolve_read_sequence(&sv, options.snapshot)?;
         let mut tomb_seq = self.max_covering_tombstone_seq(
             key,
@@ -142,7 +147,7 @@ impl ReadState {
         if let [key] = keys {
             return Ok(vec![self.point_lookup(options, key)?]);
         }
-        self.check_usable().ctx()?;
+        self.check_readable().ctx()?;
         if keys.len() > MAX_GROUPED_READ_KEYS {
             return Err(Error::invalid_argument(format!(
                 "grouped reads support at most {MAX_GROUPED_READ_KEYS} keys"
@@ -165,7 +170,7 @@ impl ReadState {
             return Ok(());
         }
         let view = self.get_super_version();
-        self.check_usable().ctx()?;
+        self.check_readable().ctx()?;
         if out.len() != keys.len() {
             return Err(Error::invalid_argument(format!(
                 "grouped output slice length ({}) does not match keys length ({})",
@@ -283,7 +288,7 @@ impl ReadState {
         // Retain the sources before choosing a visibility sequence. Compaction
         // can replace those sources and discard their old versions concurrently.
         let sv = self.get_super_version();
-        self.check_usable().ctx()?;
+        self.check_readable().ctx()?;
         let sequence = self.resolve_read_sequence(&sv, options.snapshot)?;
         let (lower, upper) = intersect_iter_bounds(options, lower, upper);
         if lower.zip(upper).is_some_and(|(lo, hi)| lo >= hi) {
@@ -488,14 +493,25 @@ impl ReadState {
         }
     }
 
+    pub(super) fn is_open(&self) -> bool {
+        self.lifecycle.load(Ordering::Acquire) == OPEN
+    }
+
     pub(super) fn check_usable(&self) -> Result<()> {
-        if self.closed.load(Ordering::Acquire) {
+        if !self.is_open() {
             return Err(Error::db_closed());
         }
-        if let Some(error) = self.fail_stop_error() {
-            return Err(error);
+        self.fail_stop_error().map_or(Ok(()), Err)
+    }
+
+    fn check_readable(&self) -> Result<()> {
+        let state = self.lifecycle.load(Ordering::Acquire);
+        // Explicit close drains registered SST callbacks before releasing
+        // their read view. This includes the collector on its final flush.
+        if state != OPEN && (state != CLOSING || !self.builds.contains_current_thread()) {
+            return Err(Error::db_closed());
         }
-        Ok(())
+        self.fail_stop_error().map_or(Ok(()), Err)
     }
 
     pub(super) fn current_sequence(&self) -> SequenceNumber {

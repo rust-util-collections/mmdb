@@ -84,8 +84,10 @@ write-stall compaction also publishes it before releasing claimed files, so
 another worker cannot pick those files and install a later edit.
 [Failure publication](../src/db.rs) · [MANIFEST durability checks](../src/manifest/version_set.rs)
 
-`DB::close()` marks the handle closed, drains active maintenance and the
+`DB::close()` stops admitting new operations, drains active maintenance and the
 write leader, and flushes the final generation on a healthy writable handle.
+Registered SST build callbacks can still read their store while close waits
+for them, including during the final flush.
 It joins workers, detaches the cache member, saves the final level properties,
 releases its table readers and directory lock, and reports failures. An
 implicit `Drop` attempts a WAL sync and cannot report an error. Pins and

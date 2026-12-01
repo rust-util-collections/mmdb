@@ -3,10 +3,7 @@ use super::{DB, DeadKeySweepScheduler, SnapshotList, read::ReadState};
 use crate::{DBIterator, Error, PinnedSlice, ReadOptions, Result, SequenceNumber, types};
 use std::{
     fmt,
-    sync::{
-        Arc, Weak,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Weak, atomic::AtomicU64},
 };
 
 pub(super) static NEXT_DB_ID: AtomicU64 = AtomicU64::new(1);
@@ -147,7 +144,7 @@ impl Drop for SnapshotLease {
     fn drop(&mut self) {
         self.snapshots.release(self.seq);
         if let Some(reader) = self.reader.upgrade()
-            && !reader.closed.load(Ordering::Acquire)
+            && reader.is_open()
             && self.sweep.retry_after_snapshot_release()
         {
             reader.signal_compaction();

@@ -959,7 +959,6 @@ pub struct DB {
     maintenance_cv: Condvar,
     block_cache: Arc<BlockCache>,
     table_cache: Arc<TableCache>,
-    builds: Arc<SstBuilds>,
     rate_limiter: Arc<RateLimiter>,
     /// Shutdown flag for compaction threads.
     compaction_shutdown: Arc<AtomicBool>,
@@ -2246,7 +2245,8 @@ impl DB {
             read: Arc::new(ReadState {
                 read_only,
                 committed_sequence,
-                closed: AtomicBool::new(false),
+                lifecycle: AtomicU8::new(read::OPEN),
+                builds,
                 db_id: NEXT_DB_ID
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                     .expect("database ID space exhausted"),
@@ -2279,7 +2279,6 @@ impl DB {
 
             block_cache,
             table_cache,
-            builds,
             rate_limiter,
             compaction_shutdown,
             compaction_handles: Mutex::new(compaction_handles),
@@ -2898,7 +2897,7 @@ impl DB {
                 dir_sync: &self.dir_sync,
                 manifest_poisoned: &self.read.manifest_poisoned,
                 options: &self.options,
-                builds: &self.builds,
+                builds: &self.read.builds,
                 rate_limiter: Some(&self.rate_limiter),
                 stats: Some(&self.read.stats),
                 active_snapshots: &active_snaps,
@@ -3297,9 +3296,10 @@ impl DB {
     /// Resources are released even when this returns a flush, sync, or
     /// previously recorded fail-stop error. A compaction filter or block
     /// property collector closing its own store receives `InvalidArgument`
-    /// because shutdown must wait for the callback to return.
+    /// because shutdown must wait for the callback to return. Those
+    /// callbacks can still read the store while close waits for them.
     pub fn close(&self) -> Result<()> {
-        if self.builds.contains_current_thread() {
+        if self.read.builds.contains_current_thread() {
             return Err(Error::invalid_argument(
                 "cannot close a store from its own SST build callback",
             ));
@@ -3307,7 +3307,17 @@ impl DB {
         // All close callers wait for worker shutdown and the directory unlock.
         // Workers never acquire this guard, including during their final install.
         let mut directory_lock = self.lock_file.lock();
-        if self.read.closed.swap(true, Ordering::AcqRel) {
+        if self
+            .read
+            .lifecycle
+            .compare_exchange(
+                read::OPEN,
+                read::CLOSING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
             return self.read.fail_stop_error().map_or(Ok(()), Err);
         }
         {
@@ -3326,6 +3336,7 @@ impl DB {
             first_error = result.err();
         }
         self.stop_background_and_detach_cache();
+        self.read.lifecycle.store(read::CLOSED, Ordering::Release);
         self.flush_queue.cleanup_standby_wal(&self.storage_path);
         let mut inner = self.inner.lock();
         let version = inner.versions.current();
@@ -3450,7 +3461,7 @@ impl DB {
     }
 
     fn check_writable(&self) -> Result<()> {
-        if self.builds.contains_current_thread() {
+        if self.read.builds.contains_current_thread() {
             return Err(Error::invalid_argument(
                 "cannot mutate a store from its own SST build callback",
             ));
@@ -4311,7 +4322,7 @@ impl DB {
             storage_path: self.storage_path.clone(),
             dir_sync: self.dir_sync.clone(),
             options: self.options.clone(),
-            builds: self.builds.clone(),
+            builds: self.read.builds.clone(),
             stats: self.read.stats.clone(),
             table_cache: self.table_cache.clone(),
             claims: self.compacting_files.clone(),
@@ -4423,7 +4434,7 @@ impl DB {
                 dir_sync: &self.dir_sync,
                 manifest_poisoned: &self.read.manifest_poisoned,
                 options: &force_opts,
-                builds: &self.builds,
+                builds: &self.read.builds,
                 rate_limiter: Some(&self.rate_limiter),
                 stats: Some(&self.read.stats),
                 active_snapshots: &active_snaps,
@@ -4530,7 +4541,7 @@ impl DB {
             dir_sync: &self.dir_sync,
             manifest_poisoned: &self.read.manifest_poisoned,
             options: &self.options,
-            builds: &self.builds,
+            builds: &self.read.builds,
             rate_limiter: Some(&self.rate_limiter),
             stats: Some(&self.read.stats),
             active_snapshots: &[],
@@ -4882,7 +4893,7 @@ impl DB {
     /// Simulate a crash: shut down background threads without flushing memtable.
     /// Useful for testing WAL recovery without lingering background compaction threads.
     pub fn simulate_crash(self) {
-        self.read.closed.store(true, Ordering::Release);
+        self.read.lifecycle.store(read::CLOSED, Ordering::Release);
         self.stop_background_and_detach_cache();
         self.flush_queue.abandon_standby_wal_for_crash();
         let mut inner = self.inner.lock();
@@ -4898,16 +4909,15 @@ impl DB {
 
 impl Drop for DB {
     fn drop(&mut self) {
-        if !self.read.closed.load(Ordering::Acquire) {
-            self.read.closed.store(true, Ordering::Release);
-            if let Some(ref mut wal) = self.inner.lock().wal_writer {
-                // Note: WAL sync errors in Drop cannot be propagated to the caller.
-                // Users should call db.close() explicitly to detect and handle sync errors.
-                let _ = wal.sync();
-            }
+        if self.read.lifecycle.swap(read::CLOSED, Ordering::AcqRel) == read::OPEN
+            && let Some(ref mut wal) = self.inner.lock().wal_writer
+        {
+            // Note: WAL sync errors in Drop cannot be propagated to the caller.
+            // Users should call db.close() explicitly to detect and handle sync errors.
+            let _ = wal.sync();
         }
         let current_id = thread::current().id();
-        let on_worker_or_callback = self.builds.contains_current_thread()
+        let on_worker_or_callback = self.read.builds.contains_current_thread()
             || self
                 .flush_worker
                 .lock()
@@ -6596,7 +6606,7 @@ mod tests {
                 dir_sync: &db.dir_sync,
                 manifest_poisoned: &db.read.manifest_poisoned,
                 options: &db.options,
-                builds: &db.builds,
+                builds: &db.read.builds,
                 rate_limiter: Some(&db.rate_limiter),
                 stats: Some(&db.read.stats),
                 active_snapshots: &snapshots,
@@ -7784,7 +7794,7 @@ mod tests {
             if let Some(ref mut wal) = db.inner.lock().wal_writer {
                 wal.sync().unwrap();
             }
-            db.read.closed.store(true, Ordering::Release);
+            db.read.lifecycle.store(read::CLOSED, Ordering::Release);
         }
 
         {
@@ -7874,7 +7884,7 @@ mod tests {
             if let Some(ref mut wal) = db.inner.lock().wal_writer {
                 wal.sync().unwrap();
             }
-            db.read.closed.store(true, Ordering::Release);
+            db.read.lifecycle.store(read::CLOSED, Ordering::Release);
         }
 
         {
@@ -9447,7 +9457,7 @@ mod tests {
             dir_sync: &db.dir_sync,
             manifest_poisoned: &db.read.manifest_poisoned,
             options: &db.options,
-            builds: &db.builds,
+            builds: &db.read.builds,
             rate_limiter: Some(&db.rate_limiter),
             stats: Some(&db.read.stats),
             active_snapshots: &[],

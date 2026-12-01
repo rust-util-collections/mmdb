@@ -921,7 +921,7 @@ mod tests {
                     dir_sync: &db.dir_sync,
                     manifest_poisoned: &db.read.manifest_poisoned,
                     options: &db.options,
-                    builds: &db.builds,
+                    builds: &db.read.builds,
                     stats: Some(&db.read.stats),
                     rate_limiter: None,
                     active_snapshots: &[],
@@ -953,7 +953,15 @@ mod tests {
             fn add(&mut self, key: &[u8]) {
                 let db = self.store.lock().upgrade().unwrap();
                 assert!(db.get(key).unwrap().is_some());
-                let _snap = db.snapshot();
+                assert!(
+                    db.with_value(&ReadOptions::default(), key, |value| value.is_some())
+                        .unwrap()
+                );
+                assert!(db.get_many_pinned(&[key, b"missing"]).unwrap()[0].is_some());
+                assert!(db.snapshot().contains_key(key).unwrap());
+                let snapshot = db.arc_snapshot();
+                assert!(snapshot.get_pinned(key).unwrap().is_some());
+                assert!(snapshot.iter().unwrap().any(|(row, _)| row == key));
                 for attempt in [
                     db.put(b"recursive", b"value"),
                     db.flush(),
@@ -997,6 +1005,34 @@ mod tests {
         received.recv_timeout(Duration::from_secs(3)).unwrap();
         db.flush().unwrap();
         assert_eq!(db.get(b"recursive").unwrap(), None);
+
+        // Keep this row in the active generation until close. With no WAL
+        // record, reopen also proves that the final flush installed it.
+        db.put_with_options(
+            &WriteOptions::default().with_durability(DurabilityMode::DisableWal),
+            b"final",
+            b"value",
+        )
+        .unwrap();
+        let (started, release) = pause_next_flush(&db, false);
+        let closing_db = Arc::clone(&db);
+        let (done_tx, done_rx) = mpsc::channel();
+        let close = thread::spawn(move || done_tx.send(closing_db.close()).unwrap());
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(db.get(b"final").unwrap_err().kind(), ErrorKind::DbClosed);
+        release.send(()).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("close never completed its final flush")
+            .unwrap();
+        close.join().unwrap();
+        received.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(db.get(b"final").unwrap_err().kind(), ErrorKind::DbClosed);
+        let reopened = DB::open(options(), dir.path()).unwrap();
+        assert_eq!(
+            reopened.get(b"final").unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
     }
 
     #[test]

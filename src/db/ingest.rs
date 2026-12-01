@@ -139,7 +139,7 @@ impl DB {
 
         // Input conversion, iteration, AsRef and destructors can run caller code
         // while we own write leadership. Cover them all with the callback guard.
-        let _build = self.builds.enter();
+        let _build = self.read.builds.enter();
         let mut iter = iter.into_iter();
         let Some(first_item) = iter.next() else {
             return Ok(0);
@@ -406,7 +406,7 @@ mod tests {
             type IntoIter = std::vec::IntoIter<Self::Item>;
 
             fn into_iter(self) -> Self::IntoIter {
-                assert!(self.0.builds.contains_current_thread());
+                assert!(self.0.read.builds.contains_current_thread());
                 assert_eq!(
                     self.0.close().unwrap_err().kind(),
                     ErrorKind::InvalidArgument
@@ -420,7 +420,7 @@ mod tests {
         db.put(b"source", b"v").unwrap();
         assert_eq!(db.ingest_sorted(Rows(&db)).unwrap(), 1);
         let first = std::iter::once_with(|| {
-            assert!(db.builds.contains_current_thread());
+            assert!(db.read.builds.contains_current_thread());
             assert_eq!(
                 db.put(b"nested", b"v").unwrap_err().kind(),
                 ErrorKind::InvalidArgument
