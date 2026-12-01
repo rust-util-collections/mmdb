@@ -266,6 +266,11 @@ impl Iterator for LevelIterator {
             return None;
         }
         loop {
+            // `file_index == files.len()` is the exhausted state; repeated
+            // advances must not move it past the end of the file list.
+            if self.current_iter.is_none() && self.file_index >= self.files.len() {
+                return None;
+            }
             // If no iterator is open yet, try to open the current file.
             if self.current_iter.is_none() && self.file_index < self.files.len() {
                 self.open_file_and_seek(None);
@@ -485,6 +490,9 @@ impl super::merge::SeekableIterator for LevelIterator {
             return false;
         }
         loop {
+            if self.current_iter.is_none() && self.file_index >= self.files.len() {
+                return false;
+            }
             if self.current_iter.is_none() && self.file_index < self.files.len() {
                 self.open_file_and_seek(None);
                 if self.current_iter.is_none() {
@@ -542,6 +550,9 @@ impl super::merge::SeekableIterator for LevelIterator {
             return false;
         }
         loop {
+            if self.current_iter.is_none() && self.file_index >= self.files.len() {
+                return false;
+            }
             if self.current_iter.is_none() && self.file_index < self.files.len() {
                 self.open_file_and_seek(None);
                 if self.current_iter.is_none() {
@@ -620,6 +631,28 @@ mod tests {
             assert!(it.current().is_none());
         });
         assert!(backward <= 2, "backward seek filtered {backward} files");
+    }
+
+    /// Two calls past exhaustion used to increment `file_index` beyond
+    /// `files.len()`, so a later `prev()` indexed the file list out of bounds.
+    #[test]
+    fn exhausted_level_iterator_keeps_file_index_in_bounds() {
+        let mut empty = LevelIterator::new(Vec::new());
+        assert!(empty.next().is_none());
+        assert!(empty.next().is_none());
+        assert!(empty.prev().is_none());
+        assert!(empty.iter_error().is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut it = LevelIterator::new(vec![build_sst(dir.path(), 1, 0, 3)]);
+        assert!(it.next().is_some());
+        while it.next().is_some() {}
+        assert!(it.next().is_none());
+        let (key, _) = it.prev().expect("reverse from an exhausted level");
+        assert_eq!(
+            key,
+            InternalKey::new(b"key_000002", 100, ValueType::Value).as_bytes()
+        );
     }
 
     fn build_sst(dir: &Path, file_num: u64, start: usize, end: usize) -> TableFile {
