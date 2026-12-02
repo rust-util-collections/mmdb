@@ -617,6 +617,15 @@ impl DBIterator {
             let k = std::mem::take(&mut self.scratch_key);
             let v = std::mem::replace(&mut self.scratch_val, LazyValue::empty());
             self.current = Some((k, v));
+        } else if self.has_failed() {
+            // A source read error surfaced while searching for the next row.
+            // Halt like `resolve_prev_user_key` does so `last_user_key` does
+            // not keep reporting a row the iterator can no longer continue
+            // from. A row already taken with a latched lookahead error is
+            // handled by the `found` branch and stays observable until the
+            // caller advances past it.
+            self.halt_on_error();
+            return false;
         }
         self.needs_advance = false;
         self.current.is_some()
@@ -704,9 +713,18 @@ impl DBIterator {
     }
 
     pub fn advance(&mut self) {
-        if self.ensure_current() {
-            self.needs_advance = true;
+        if !self.ensure_current() {
+            return;
         }
+        if self.has_failed() {
+            // Stepping off a row whose lookahead already latched a source read
+            // error must unpin `current` and clear `last_user_key`, matching
+            // `next_prefix` and the fallible lending steps. The row itself stays
+            // observable through `valid()`/`key()`/`value()` until this call.
+            self.halt_on_error();
+            return;
+        }
+        self.needs_advance = true;
     }
 
     /// Seek to the first key >= target.
@@ -2537,5 +2555,124 @@ mod tests {
         assert_eq!(corrupt.next(), None);
         assert!(corrupt.error().is_some());
         assert_eq!(corrupt.last_user_key(), None);
+    }
+
+    /// A forward source error that ends the scan must halt the cursor like a
+    /// backward or decode error: no stale `last_user_key`, no resumable state.
+    /// Covers clean, tombstone-aware, skip-point-filtered, and
+    /// backward-to-forward switch paths.
+    #[test]
+    fn forward_source_read_error_halts_and_clears_last_user_key() {
+        use crate::sst::table_reader::TableIterator;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1 & 2. Clean path and tombstone-aware `next_visible_into` path.
+        for clean in [true, false] {
+            let file = sst_with_corrupt_block(
+                &dir.path().join(format!("scan_{clean}.sst")),
+                &[
+                    make_entry(b"a", 10, ValueType::Value, b"va"),
+                    make_entry(b"b", 9, ValueType::Deletion, b""),
+                    make_entry(b"c", 8, ValueType::Value, b"vc"),
+                ],
+                2,
+            );
+            let mut iter = DBIterator::from_sources(
+                vec![IterSource::from_table_iter(TableIterator::new(file.reader)).with_level(1)],
+                20,
+            );
+            if !clean {
+                iter.set_range_tombstones(vec![(b"zz".to_vec(), b"zzz".to_vec(), 1)]);
+            }
+            assert_eq!(iter.next(), Some((b"a".to_vec(), b"va".to_vec())));
+            assert_eq!(iter.last_user_key(), Some(b"a".as_slice()));
+            assert_eq!(iter.next(), None, "clean={clean}");
+            assert!(
+                iter.error().is_some_and(|e| e.to_string().contains("CRC")),
+                "clean={clean}"
+            );
+            assert_eq!(iter.last_user_key(), None, "clean={clean}");
+            assert!(!iter.valid());
+            assert_eq!(iter.last_user_key(), None, "clean={clean}");
+        }
+
+        // 3. `skip_point`-filtered path hitting a corrupt block.
+        let filtered_file = sst_with_corrupt_block(
+            &dir.path().join("filtered.sst"),
+            &[
+                make_entry(b"a", 10, ValueType::Value, b"va"),
+                make_entry(b"b", 9, ValueType::Value, b"vb"),
+                make_entry(b"c", 8, ValueType::Value, b"vc"),
+            ],
+            2,
+        );
+        let mut filtered = DBIterator::from_sources(
+            vec![IterSource::from_table_iter(TableIterator::new(
+                filtered_file.reader,
+            ))],
+            20,
+        );
+        filtered.set_skip_point(Arc::new(|k: &[u8]| k == b"b"));
+        assert_eq!(filtered.next(), Some((b"a".to_vec(), b"va".to_vec())));
+        assert_eq!(filtered.last_user_key(), Some(b"a".as_slice()));
+        assert_eq!(filtered.next(), None);
+        assert!(filtered.error().is_some());
+        assert_eq!(filtered.last_user_key(), None);
+
+        // 4. Backward-to-forward switch hitting a corrupt successor block.
+        let switch_file = sst_with_corrupt_block(
+            &dir.path().join("switch.sst"),
+            &[
+                make_entry(b"a", 10, ValueType::Value, b"va"),
+                make_entry(b"b", 9, ValueType::Value, b"vb"),
+            ],
+            1,
+        );
+        let mut switched = DBIterator::from_sources(
+            vec![IterSource::from_table_iter(TableIterator::new(
+                switch_file.reader,
+            ))],
+            20,
+        );
+        switched.seek_for_prev(b"a");
+        assert_eq!(switched.next(), Some((b"a".to_vec(), b"va".to_vec())));
+        assert_eq!(switched.last_user_key(), Some(b"a".as_slice()));
+        assert_eq!(switched.next(), None);
+        assert!(switched.error().is_some());
+        assert_eq!(switched.last_user_key(), None);
+    }
+
+    /// `advance()` off an already-materialized row whose block lookahead
+    /// latched an error halts immediately, without losing the latched error.
+    #[test]
+    fn advance_off_valid_row_halts_on_latched_lookahead_error() {
+        use crate::sst::table_reader::TableIterator;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = sst_with_corrupt_block(
+            &dir.path().join("lookahead.sst"),
+            &[
+                make_entry(b"a", 2, ValueType::Value, b"va"),
+                make_entry(b"b", 1, ValueType::Value, b"vb"),
+            ],
+            1,
+        );
+        let mut iter = DBIterator::from_sources(
+            vec![IterSource::from_table_iter(TableIterator::new(file.reader)).with_level(1)],
+            100,
+        );
+        // Taking "a" performed the lookahead that latched the error, but the
+        // decoded row remains observable until the caller advances past it.
+        assert!(iter.valid());
+        assert_eq!(iter.key(), Some(b"a".as_slice()));
+        assert_eq!(iter.value(), Some(b"va".as_slice()));
+        assert_eq!(iter.last_user_key(), Some(b"a".as_slice()));
+        assert!(iter.error().is_some_and(|e| e.to_string().contains("CRC")));
+
+        iter.advance();
+        assert!(iter.error().is_some_and(|e| e.to_string().contains("CRC")));
+        assert_eq!(iter.last_user_key(), None);
+        assert!(!iter.valid());
     }
 }
