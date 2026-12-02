@@ -626,7 +626,15 @@ impl LevelRewrite<'_> {
                     claim,
                 )
             };
-            if task.target_level == level
+            // The background dead-key sweep may skip an in-place rewrite of a
+            // single file when it cannot change the file's logical contents
+            // (the filter has no work pending, or a snapshot retains every
+            // version). Foreground `compact()` / `compact_range(None, None)`
+            // must not skip: a lone L0 file is installed at the bottommost
+            // level by trivial move with its tombstones intact, and only the
+            // in-place rewrite reclaims those bytes and leftover versions.
+            if matches!(self.mode, RewriteMode::Background { .. })
+                && task.target_level == level
                 && task.input_files_level.len() == 1
                 && (!snapshots.is_empty()
                     || ctx
@@ -6003,6 +6011,117 @@ mod tests {
             .and_then(|source| source.downcast_ref::<io::Error>())
             .map(io::Error::kind);
         assert_eq!(io_kind, Some(io::ErrorKind::StorageFull), "{err}");
+    }
+
+    /// `DB::compact()` / `compact_range(None, None)` must rewrite a single
+    /// bottommost level file even when the compaction filter is a no-op. The
+    /// L0->L1 pass installs a lone L0 file by trivial move, so point and range
+    /// tombstones reach the bottommost level without ever being rewritten.
+    /// Skipping the in-place rewrite left the deleted rows on disk and made
+    /// `ingest_sorted` reject the logically empty key range.
+    #[test]
+    fn foreground_full_compaction_rewrites_single_bottommost_file() {
+        for num_levels in [2, DbOptions::default().num_levels] {
+            for via_range in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let db = DB::open(
+                    DbOptions {
+                        create_if_missing: true,
+                        num_levels,
+                        ..Default::default()
+                    },
+                    dir.path(),
+                )
+                .unwrap();
+                let mut batch = WriteBatch::new();
+                batch.put(b"a", b"va");
+                batch.put(b"m", b"vm");
+                batch.delete(b"m");
+                batch.delete_range(b"a", b"c");
+                db.write(batch).unwrap();
+                db.flush().unwrap();
+                assert_eq!(db.get_property("num-files-at-level0").as_deref(), Some("1"));
+                assert_eq!(db.get_property("num-files-at-level1").as_deref(), Some("0"));
+
+                if via_range {
+                    db.compact_range(None, None).unwrap();
+                } else {
+                    db.compact().unwrap();
+                }
+
+                assert_eq!(
+                    db.get_property("num-files-at-level1").as_deref(),
+                    Some("0"),
+                    "num_levels={num_levels} compact_range={via_range}: bottommost single-file level kept tombstoned rows"
+                );
+                assert_eq!(
+                    db.get_property("total-sst-size").as_deref(),
+                    Some("0"),
+                    "num_levels={num_levels} compact_range={via_range}: reclaimed SST bytes"
+                );
+                assert_eq!(db.get(b"a").unwrap(), None);
+                assert_eq!(db.get(b"m").unwrap(), None);
+                assert_eq!(db.ingest_sorted([(b"a", b"ingested")]).unwrap(), 1);
+                assert_eq!(
+                    db.get(b"a").unwrap().as_deref(),
+                    Some(b"ingested".as_slice())
+                );
+                db.close().unwrap();
+            }
+        }
+    }
+
+    /// After the last snapshot is released, a foreground full compaction must
+    /// reclaim a shadowed value and its point tombstone that the
+    /// snapshot-protected L0->L1 merge left in a single bottommost file.
+    #[test]
+    fn foreground_full_compaction_reclaims_snapshot_expired_single_bottommost_file() {
+        for via_range in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = DB::open(
+                DbOptions {
+                    create_if_missing: true,
+                    num_levels: 2,
+                    ..Default::default()
+                },
+                dir.path(),
+            )
+            .unwrap();
+            db.put(b"k", &[b'v'; 4096]).unwrap();
+            db.flush().unwrap();
+            let snapshot = db.snapshot();
+            db.delete(b"k").unwrap();
+            db.flush().unwrap();
+
+            db.compact().unwrap();
+            assert_eq!(
+                db.get_property("num-files-at-level1").as_deref(),
+                Some("1"),
+                "snapshot-protected merge should keep one L1 file"
+            );
+            let retained = db
+                .get_property("total-sst-size")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            assert!(retained > 0);
+
+            drop(snapshot);
+            if via_range {
+                db.compact_range(None, None).unwrap();
+            } else {
+                db.compact().unwrap();
+            }
+            assert_eq!(
+                db.get_property("num-files-at-level1").as_deref(),
+                Some("0"),
+                "compact_range={via_range}: dead version and tombstone survived"
+            );
+            assert_eq!(db.get_property("total-sst-size").as_deref(), Some("0"));
+            assert_eq!(db.get(b"k").unwrap(), None);
+            assert_eq!(db.ingest_sorted([(b"k", b"reused")]).unwrap(), 1);
+            db.close().unwrap();
+        }
     }
 
     /// Regression: every DB iterator cloned each L1+ `TableFile` (a reader

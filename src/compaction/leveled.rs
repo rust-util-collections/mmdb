@@ -1961,10 +1961,13 @@ mod tests {
         // A range tombstone's end key is not in SST smallest/largest metadata.
         // After the tombstone sits alone at L1, an L0 point inside [begin, end)
         // must pull that L1 file in. Metadata-only overlap misses it, install
-        // discards the output, and the same pick repeats.
+        // discards the output, and the same pick repeats. The snapshot keeps
+        // the bottommost tombstone across `compact()`; without it the
+        // foreground full-level rewrite legitimately collects it.
         let dir = tempfile::tempdir().unwrap();
         let db = DB::open(DbOptions::default(), dir.path()).unwrap();
         db.delete_range(b"a", b"z").unwrap();
+        let snapshot = db.snapshot();
         db.flush().unwrap();
         db.compact().unwrap();
         assert_eq!(db.get_property("num-files-at-level0").as_deref(), Some("0"));
@@ -1982,6 +1985,7 @@ mod tests {
             "newer point must survive the L1 range tombstone"
         );
         assert_eq!(db.get_property("num-files-at-level0").as_deref(), Some("0"));
+        drop(snapshot);
     }
 
     #[test]
