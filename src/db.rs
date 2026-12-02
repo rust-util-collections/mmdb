@@ -1219,11 +1219,18 @@ impl DB {
             ));
         }
 
-        // The slowdown window must precede the stop trigger. With
-        // slowdown > stop, normal writes block at the stop trigger before
-        // any slowdown delay can engage, so the configured window is
-        // unreachable — reject the misconfiguration loudly instead of
-        // silently reinterpreting it at write time.
+        // The slowdown window must be positive and precede the stop trigger.
+        // With slowdown == 0, every nonempty no_slowdown write fails with Busy
+        // even on an empty store and normal writes throttle at 0 L0 files. With
+        // slowdown > stop, normal writes block at the stop trigger before any
+        // slowdown delay can engage, so the configured window is unreachable —
+        // reject both misconfigurations loudly instead of silently
+        // reinterpreting them at write time.
+        if !read_only && options.l0_slowdown_trigger == 0 {
+            return Err(Error::invalid_argument(
+                "l0_slowdown_trigger must be positive",
+            ));
+        }
         if !read_only && options.l0_slowdown_trigger > options.l0_stop_trigger {
             return Err(Error::invalid_argument(format!(
                 "l0_slowdown_trigger ({}) must be <= l0_stop_trigger ({})",

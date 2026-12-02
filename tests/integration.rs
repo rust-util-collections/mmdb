@@ -933,6 +933,51 @@ fn test_open_rejects_slowdown_trigger_above_stop_trigger() {
 }
 
 #[test]
+fn test_open_rejects_zero_l0_throttle_triggers() {
+    let dir = tempfile::tempdir().unwrap();
+    for (slowdown, stop) in [(0, 12), (0, 0), (1, 0)] {
+        let err = match DB::open(
+            DbOptions::default()
+                .with_create_if_missing(true)
+                .with_l0_slowdown_trigger(slowdown)
+                .with_l0_stop_trigger(stop),
+            dir.path(),
+        ) {
+            Ok(_) => {
+                panic!("open must reject l0_slowdown_trigger={slowdown}, l0_stop_trigger={stop}")
+            }
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+        assert!(err.message().contains("l0_slowdown_trigger"));
+    }
+
+    // Minimum positive triggers succeed and allow no_slowdown writes on an empty DB.
+    let db = DB::open(
+        DbOptions::default()
+            .with_create_if_missing(true)
+            .with_l0_slowdown_trigger(1)
+            .with_l0_stop_trigger(1),
+        dir.path(),
+    )
+    .unwrap();
+    db.put_with_options(&WriteOptions::default().with_no_slowdown(true), b"k", b"v")
+        .unwrap();
+    db.close().unwrap();
+
+    // Read-only open ignores writer-only L0 throttle triggers.
+    let ro = DB::open_read_only_with_options(
+        DbOptions::default()
+            .with_l0_slowdown_trigger(0)
+            .with_l0_stop_trigger(0),
+        dir.path(),
+    )
+    .unwrap();
+    assert_eq!(ro.get(b"k").unwrap().as_deref(), Some(b"v".as_slice()));
+    ro.close().unwrap();
+}
+
+#[test]
 fn test_db_reopen_cycle() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
