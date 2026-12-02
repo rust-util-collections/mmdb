@@ -289,6 +289,16 @@ impl ReadState {
         // can replace those sources and discard their old versions concurrently.
         let sv = self.get_super_version();
         self.check_readable().ctx()?;
+        // Validate caller-supplied overlay input only after the lifecycle and
+        // fail-stop checks, so a closed or failed handle reports its state
+        // rather than an argument error.
+        if let Some(batch) = batch {
+            batch.check_valid().ctx()?;
+        }
+        // An empty batch contributes no entries or tombstones. Dropping it
+        // here keeps `has_batch_overlay` off, so source 0 remains the active
+        // memtable and commits after the captured read sequence stay hidden.
+        let batch = batch.filter(|batch| !batch.is_empty());
         let sequence = self.resolve_read_sequence(&sv, options.snapshot)?;
         let (lower, upper) = intersect_iter_bounds(options, lower, upper);
         if lower.zip(upper).is_some_and(|(lo, hi)| lo >= hi) {
@@ -688,6 +698,78 @@ mod tests {
             db.get_many_pinned(&keys).unwrap_err().kind(),
             crate::ErrorKind::Background
         );
+    }
+
+    /// An empty `WriteBatchWithIndex` contributes no overlay source. Passing it
+    /// through `iter_with_batch` must not mark source 0 (the active memtable)
+    /// as a batch overlay, which would expose commits made after the captured
+    /// read sequence in either scan direction.
+    #[test]
+    fn empty_batch_iterator_hides_future_commits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        db.put(b"base", b"visible").unwrap();
+        let empty = WriteBatchWithIndex::new();
+
+        let mut forward = db.iter_with_batch(&empty).unwrap();
+        let mut reverse = db.iter_with_batch(&empty).unwrap();
+        // Both scans captured the sequence before these commits.
+        db.put(b"z", b"future").unwrap();
+        db.delete_range(b"", b"zzz").unwrap();
+
+        let keys: Vec<_> = forward.by_ref().map(|(key, _)| key).collect();
+        assert_eq!(keys, [b"base".to_vec()]);
+        reverse.seek_to_last();
+        assert_eq!(reverse.key(), Some(b"base".as_slice()));
+        reverse.prev();
+        assert!(!reverse.valid());
+    }
+
+    /// Batch validity is an argument check: lifecycle and fail-stop state take
+    /// precedence, and an invalid batch with zero operations is still rejected
+    /// rather than normalized away as empty.
+    #[test]
+    fn iter_with_batch_reports_handle_state_before_batch_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        let mut invalid = WriteBatchWithIndex::new();
+        invalid.put(&vec![b'k'; MAX_USER_KEY_SIZE + 1], b"v");
+        assert!(invalid.check_valid().is_err());
+
+        let mut empty_invalid = WriteBatchWithIndex::new();
+        empty_invalid.delete_range(
+            &vec![b'a'; MAX_USER_KEY_SIZE + 1],
+            &vec![b'b'; MAX_USER_KEY_SIZE + 1],
+        );
+        assert!(empty_invalid.is_empty());
+        assert!(empty_invalid.check_valid().is_err());
+
+        for batch in [&invalid, &empty_invalid] {
+            assert_eq!(
+                db.iter_with_batch(batch).err().unwrap().kind(),
+                crate::ErrorKind::InvalidArgument
+            );
+        }
+
+        // Fail-stop state wins over batch validation.
+        let stopped_dir = tempfile::tempdir().unwrap();
+        let stopped = DB::open(DbOptions::default(), stopped_dir.path()).unwrap();
+        stopped.set_bg_error("forced storage failure".to_owned());
+        for batch in [&invalid, &empty_invalid] {
+            assert_eq!(
+                stopped.iter_with_batch(batch).err().unwrap().kind(),
+                crate::ErrorKind::Background
+            );
+        }
+
+        // Closed state wins over batch validation.
+        db.close().unwrap();
+        for batch in [&invalid, &empty_invalid] {
+            assert_eq!(
+                db.iter_with_batch(batch).err().unwrap().kind(),
+                crate::ErrorKind::DbClosed
+            );
+        }
     }
 
     #[test]

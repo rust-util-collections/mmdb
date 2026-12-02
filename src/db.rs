@@ -2611,14 +2611,8 @@ impl DB {
     /// in operation order. Later commits in the active memtable stay hidden,
     /// including commits with the same sequence as an overlay entry.
     pub fn iter_with_batch(&self, batch: &WriteBatchWithIndex) -> Result<DBIterator> {
-        batch.check_valid().ctx()?;
-        self.read.scan(
-            &ReadOptions::default(),
-            None,
-            None,
-            None,
-            (!batch.is_empty()).then_some(batch),
-        )
+        self.read
+            .scan(&ReadOptions::default(), None, None, None, Some(batch))
     }
 
     pub(crate) fn snapshot_seq(&self) -> SequenceNumber {
