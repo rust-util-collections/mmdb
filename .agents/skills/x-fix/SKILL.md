@@ -6,8 +6,8 @@ description: Explicitly invoke $x-fix to resolve Open MMDB audit findings sequen
 # Resolve MMDB Reliability Findings
 
 Resolve actionable `Open` findings in `docs/audit.md` sequentially and
-create a validated local commit per root cause. This workflow never pushes,
-bumps the version, or tags.
+create a validated local commit per root cause. This workflow does not push,
+bump the version, or tag unless the user explicitly requests it.
 
 ## Preflight
 

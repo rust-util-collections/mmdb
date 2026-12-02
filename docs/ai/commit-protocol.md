@@ -80,7 +80,8 @@ by this invocation.
 8. Confirm the commit succeeded and verify `git status --short` preserves the
    untouched baseline.
 
-Never amend an earlier commit; `clippy` runs in the Final repository gate.
+Do not amend an earlier commit unless the user explicitly requests it;
+`clippy` runs in the Final repository gate.
 
 ## Final repository gate
 
@@ -210,8 +211,9 @@ When eligible:
 
 Keep findings that break a public API or the persisted format `Open` and
 uncommitted until the user explicitly approves the break. An approved breaking
-change uses a major version bump with caller-facing upgrade notes. Never backfill missing tags, push, open a PR, publish, or
-force-add gitignored `Cargo.lock`.
+change uses a major version bump with caller-facing upgrade notes. Do not
+backfill missing tags, push, open a PR, or publish unless the user explicitly
+requests it; never force-add gitignored `Cargo.lock`.
 
 ## Final state
 

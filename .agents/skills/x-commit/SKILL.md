@@ -6,7 +6,8 @@ description: Explicitly invoke $x-commit to review intended MMDB worktree change
 # Self-Reviewing Commit for MMDB
 
 Review the intended worktree changes, fix confirmed defects, validate, and
-create new atomic local commits. Never push, bump, or tag.
+create new atomic local commits. Do not push, bump, or tag unless the user
+explicitly requests it.
 
 ## Preflight
 
@@ -49,7 +50,7 @@ Reads may run in parallel; edits and commits are strictly sequential.
 ### 3. Validate and commit
 
 Follow `commit-protocol.md` per-unit validation and staging for each unit.
-Never amend prior commits.
+Do not amend prior commits unless the user explicitly requests it.
 
 ### 4. Gate
 

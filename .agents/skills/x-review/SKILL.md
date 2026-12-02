@@ -7,7 +7,8 @@ description: Explicitly invoke $x-review to inspect an MMDB scope and update doc
 
 Review data-structure, MVCC, persistence, and concurrency invariants in the
 requested scope. The sole writable output is `docs/audit.md`. Fixes belong
-to `$x-fix` or `$x-overhaul`. This workflow creates no commits or tags.
+to `$x-fix` or `$x-overhaul`. This workflow creates no commits or tags
+unless the user explicitly requests it.
 
 ## Preflight
 

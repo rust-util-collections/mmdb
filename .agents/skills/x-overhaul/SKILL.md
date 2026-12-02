@@ -8,8 +8,8 @@ description: Review scoped MMDB changes, prove each defect with a failing regres
 Review the requested scope, prove each confirmed defect with a test that
 fails before the fix, and fix its sibling variants in atomic local commits.
 Finalize at most one eligible patch bump and tag its version commit locally.
-Work on the current branch. Never create a branch, push, open a PR, publish,
-or rewrite history.
+Work on the current branch. Do not create a branch, push, open a PR, publish,
+or rewrite history unless the user explicitly requests it.
 
 ## Preflight
 
