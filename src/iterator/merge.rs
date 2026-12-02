@@ -577,7 +577,7 @@ impl<C: KeyComparator> MergingIterator<C> {
     /// For single-source: clears peeked flag and re-peeks (reuses buffer capacity).
     /// For multi-source: pops heap top, advances source, sifts down.
     ///
-    /// Does NOT update current_key — only take_entry() and next_entry()/prev_entry()
+    /// Does NOT update current_key — only take_entry_into() and next_entry()/prev_entry()
     /// do that. Direction switching always uses explicit seek (seek_for_prev, seek)
     /// which re-positions independently of current_key.
     #[inline]

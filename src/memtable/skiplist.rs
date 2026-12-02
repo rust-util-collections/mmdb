@@ -139,7 +139,7 @@ pub struct MemTableCursorIter {
     /// `None`) — this flag disambiguates the two so repeated `prev()` calls
     /// don't wrap around to the last entry. Cleared by every method that
     /// repositions the cursor by other means (`next()`/`next_into()`/
-    /// `next_lazy()`, `seek_to`, `seek_to_first`, `seek_to_last`,
+    /// `advance_key()`, `seek_to`, `seek_to_first`, `seek_to_last`,
     /// `seek_for_prev`).
     exhausted_backward: bool,
 }

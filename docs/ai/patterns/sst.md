@@ -28,7 +28,7 @@ tombstone can end beyond the file's `largest_key`. [Point lookup](../../../src/d
 
 **S7 Compression, `fill_cache`, & `fill_index_cache`** — verify `crc32(payload || [compression_byte])` before decompression and cap decoded LZ4/Zstd sizes at `64 MiB` before allocation. Thread `fill_index_cache` (`ReadOptions::effective_fill_index_cache()`) through `index_leaf_block`, `lookup_point_index_entry` (`point_value_with_probe` / `visit_point_with_probe`), `grouped_point_value`, and `TableIterator::with_fill_index_cache`, while threading `fill_cache` through data blocks (`point_in_data_block`, `indexed_point_block`), `covering_sequence`, `visit_ranges`, and `TableIterator::with_fill_cache`.
 
-**S8 Bounded iterator partition I/O & error latching** — `TableIterator` checks `iterate_upper_bound` and `index_pos == usize::MAX` *before* `select_partition` / `ensure_index` so out-of-bounds `seek` / `seek_for_prev` / `next` never read, cache, or fail on excluded index leaves; once `self.err` is set, every forward/backward/re-seek method stays latched.
+**S8 Bounded iterator partition I/O & error latching** — `TableIterator` checks `iterate_upper_bound` and `index_pos == usize::MAX` *before* `select_partition` / `ensure_index` when the target is already outside the bound, so a forward `seek` at or past `upper` returns early without loading a leaf. Because the point directory stores only each partition's last separator, a partition whose first key is at or beyond the upper bound is not distinguishable without reading its leaf; an in-bound `seek` past the preceding partition's separator, `seek_for_prev`'s clamped target, and `load_next_block`'s successor partition whose predecessor separator `< upper` can therefore probe one excluded index leaf, cache it, or surface a `Corruption` error. Once `self.err` is set, every forward/backward/re-seek method stays latched.
 
 ### Grouped point reads
 
@@ -56,5 +56,5 @@ alternate, including a third table with only a post-snapshot record.
 - [ ] `shorten_separator` preserves equal-user-key boundaries and unshortened final point block
 - [ ] `covering_sequence` reads ≤ 1 `rangedel` leaf; `DB::admit_group_budgets` + `META_BLOCK_SPLIT_THRESHOLD` keep all meta blocks < 64 MiB
 - [ ] `filter.format = 2` + 64B line alignment validated; `Deletion` user keys included in Bloom and `BlockPropertyCollector`
-- [ ] `TableIterator` checks `upper` / exhaustion before loading index leaves and latches `self.err` across all movements
+- [ ] `TableIterator` checks `upper` / exhaustion before loading an index leaf the resident directory proves excluded, and latches `self.err` across all movements
 - [ ] LZ4/Zstd allocation capped at `MAX_DECOMPRESSED_BLOCK_SIZE` after CRC check

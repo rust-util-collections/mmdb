@@ -353,7 +353,7 @@ fn register_seq_scan_group(
 }
 
 fn bench_readseq(c: &mut Criterion) {
-    // Warm: 10K entries, large cache; small cache: 5K entries, multi-level SST.
+    // Warm: 10K entries, large cache; small cache: 5K entries in one compacted SST.
     register_seq_scan_group(c, "readseq", 100, 10_000, 5_000);
 }
 
@@ -605,7 +605,7 @@ fn bench_compression(c: &mut Criterion) {
 // ── large scan: warm vs small cache ────────────────────────────────────
 
 fn bench_scan_large(c: &mut Criterion) {
-    // Warm: 100K entries, large cache; small cache: 10K entries, multi-level SST.
+    // Warm: 100K entries, large cache; small cache: 10K entries in one compacted SST.
     register_seq_scan_group(c, "scan_large", 128, 100_000, 10_000);
 }
 

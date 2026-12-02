@@ -64,7 +64,7 @@ pub struct DBIterator {
     prev_best_key: Vec<u8>,
     prev_best_val: LazyValue,
     /// True when the last operation was a backward resolution (prev/seek_to_last).
-    /// On the next forward iteration (next_visible), the merger must be re-seeked
+    /// On the next forward iteration (next_visible_into), the merger must be re-seeked
     /// past the current user key to resume forward scanning correctly.
     backward_positioned: bool,
     /// Optional callback: if it returns `true` for a user key, that entry is skipped.
@@ -74,7 +74,7 @@ pub struct DBIterator {
     /// full re-seeking all sources.
     last_seek_key: Option<Vec<u8>>,
     /// Fast path: true when no range tombstones and no skip_point callback.
-    /// Enables next_visible_clean() which skips tombstone checks.
+    /// Enables next_visible_clean_into() which skips tombstone checks.
     clean_read: bool,
     /// Semantic corruption while decoding an internal key (short trailer /
     /// unknown type). Surfaced via [`Self::error`] so callers do not treat it
@@ -297,7 +297,7 @@ impl DBIterator {
             return;
         };
         // `current` already holds a user key (internal key was truncated
-        // in next_visible), so do NOT call user_key() again.
+        // in next_visible_into), so do NOT call user_key() again.
         if key.len() < prefix_len {
             self.advance();
             return;
@@ -358,7 +358,8 @@ impl DBIterator {
             }
         }
         // Decisions extracted from peek_key() to avoid borrow conflicts.
-        // peek_key() borrows self.merger; we need self.is_range_deleted() etc.
+        // peek_key() borrows self.merger; we need
+        // self.range_tombstones.max_covering_tombstone_seq_for_level(..) etc.
         enum Action {
             Skip,
             Take {
@@ -508,7 +509,7 @@ impl DBIterator {
         }
     }
 
-    /// Streamlined next_visible for the common case: no range tombstones,
+    /// Streamlined next_visible_clean_into for the common case: no range tombstones,
     /// no skip_point callback. Populates `self.scratch_key` and `self.scratch_val`
     /// with zero steady-state heap allocations.
     #[inline(always)]
@@ -1410,9 +1411,9 @@ mod tests {
         // test_db_iterator_deeper_level_tombstone_does_not_cover_key: the
         // same cross-level tombstone pruning must hold when the key is
         // reached via seek_to_last()/prev() (resolve_prev_user_key's
-        // collection loop), not just forward next_visible(). Before the fix,
-        // resolve_prev_user_key always called is_range_deleted_no_level_filter
-        // (level_filter=None), so this deeper tombstone would have incorrectly
+        // collection loop), not just forward next_visible_into(). Before the fix,
+        // resolve_prev_user_key always queried covering tombstones with
+        // level_filter=None, so this deeper tombstone would have incorrectly
         // hidden the key during backward traversal despite being correctly
         // excluded during forward traversal.
         let key_source = sort_lex(vec![make_entry(
@@ -2571,7 +2572,8 @@ mod tests {
         );
 
         // 3. Cursor API (`valid()` / `key()` / `value()` / `advance()`) must also
-        //    recycle `current_key` / `current_value` with 0 heap allocations, and
+        //    recycle `current` / `scratch_key` / `scratch_val` with 0 heap
+        //    allocations, and
         //    lazy `iter_with_prefix` + `seek` must return exact rows.
         let mut cursor_iter = db.iter().unwrap();
         for _ in 0..4 {

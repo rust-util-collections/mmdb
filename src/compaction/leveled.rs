@@ -1033,7 +1033,7 @@ impl LeveledCompaction {
     /// Opportunistic callers treat that as nothing-to-do (the in-flight
     /// compaction is already draining L0), while the explicit full-compaction
     /// path waits for the claim to clear and re-picks (`DB::drain_l0` with
-    /// `wait_for_inflight`).
+    /// `L0Drain::WaitForClaims`).
     pub(crate) fn pick_l0_compaction(
         version: &Version,
         in_flight: &HashSet<u64>,
@@ -2038,7 +2038,7 @@ mod tests {
         versions.log_and_apply(edit).unwrap();
 
         // Conflicting file #2 at L2 spanning [a, z] — simulates a concurrent
-        // install (e.g. a force_merge_level hull output) landing while the
+        // install (e.g. a `LevelRewrite` hull output) landing while the
         // trivial move below was in its unlocked pick→install window.
         let meta2 = build_sst(dir.path(), 2, b"a", b"z");
         let mut edit = VersionEdit::new();
@@ -2851,7 +2851,7 @@ mod tests {
     #[test]
     fn test_execute_compaction_io_actually_parallelizes_with_max_subcompactions() {
         // Regression test: db.compact()/db.compact_range(None, None) always
-        // route through force_compact_all -> force_merge_level, which never
+        // route through force_compact_all -> LevelRewrite, which never
         // reads max_subcompactions and never takes execute_compaction_io's
         // `thread::scope` parallel branch. Prior "sub_compaction"-named
         // tests in this file only exercised that always-serial path despite

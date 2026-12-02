@@ -9,7 +9,7 @@ the [write and flush stages](../../architecture/writes.md).
 
 Derive edges from live code (`src/db.rs`, `src/db/flush.rs`, `src/db/read.rs`, `src/db/snapshot.rs`):
 
-`lock_file` → `maintenance` / `write_queue` → `inner` → `compacting_files` → `{snapshot_list, manifest_writer, dir_sync, flush_queue.progress, table_cache, block_cache, dead_keys, read_compaction_hints}` → `{compaction_notify, bg_error, builds}`.
+`lock_file` → `maintenance` / `write_queue` → `inner` → `compacting_files` → `{snapshot_list, manifest_writer, dir_sync, flush_queue.progress, flush_queue.standby_wal, table_cache, block_cache, dead_keys, read_compaction_hints}` → `{compaction_notify, bg_error, builds}`.
 
 `parking_lot` locks are non-reentrant. Group commit holds `inner` while
 appending and flushing or syncing the WAL and applying the group to memory.
@@ -33,7 +33,7 @@ subsequent write. It must still see the pre-ingest state. Latest-state
 mutations revalidate their inputs under `DB::inner`.
 [Read path](../../../src/db/read.rs) · [Ingestion race tests](../../../src/db/ingest.rs)
 
-**CC2 Group commit & post-commit boundary** — cap batch groups by `MAX_WRITE_BATCH_GROUP_BYTES` (always admitting entry 0), reserve contiguous sequences, append vectored WAL records in group order (`DisableWal` skipped; a fence with an outstanding target requires `sync_data()` even with 0 ops), `sync_data()` / `flush()`, insert into `active_memtable` in the same order, publish `committed_sequence` (`Release`), and advance `synced_wal_seq` on sync. Once `committed_sequence` is published, any post-commit failure (`append_error` on later batches or `submit_active()` auto-freeze error) must still return `Ok(())` to already-committed callers while latching fail-stop for subsequent calls.
+**CC2 Group commit & post-commit boundary** — cap batch groups by `(write_buffer_size / 2).min(MAX_WRITE_BATCH_GROUP_BYTES)` (always admitting entry 0), reserve contiguous sequences, append vectored WAL records in group order (`DisableWal` skipped; a fence with an outstanding target requires `sync_data()` even with 0 ops), `sync_data()` / `flush()`, insert into `active_memtable` in the same order, publish `committed_sequence` (`Release`), and advance `synced_wal_seq` on sync. Once `committed_sequence` is published, any post-commit failure (`append_error` on later batches or `submit_active()` auto-freeze error) must still return `Ok(())` to already-committed callers while latching fail-stop for subsequent calls.
 
 **CC3 Unlocked WAL rotation & FIFO `FlushQueue`** — only the active `write_queue` leader (or `close()` after draining writers and `maintenance`) enters `freeze_memtable`, so taking `wal_writer = None` across unlocked seal/create cannot race another writer; on seal/create error, restore `old_wal` and fail-stop. `immutable_memtables` pushes newest-first (`push_front`), `SuperVersion` reads front-to-back, and `mmdb-flush` pops oldest (`pop_back`) only *after* `confirm_manifest_durable` succeeds. A valid nonempty `no_slowdown` batch receives `ErrorKind::Busy` from a full
 immutable queue or when L0 reaches its slowdown threshold (including stop

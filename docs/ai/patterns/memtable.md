@@ -14,7 +14,7 @@
 
 **M4 `approximate_size()` & same-key metadata admission** — `MemTable::put` and `put_batch` charge full newly reserved slab bytes from `Arena::allocate` (upfront-charging any abandoned active-slab tail on growth plus exact dedicated-slab layouts), `(new_cap - old_cap) * size_of::<MemRangeTombstone>() + begin.len() + end.len()` for valid `RangeDeletion`s, and `tombstone_index_bytes` (`ActiveTombstoneIndex::retained_bytes()` while active, replaced by `FragmentedRangeTombstoneList::approximate_heap_bytes()` once frozen). Separate admission counters charge `separator + 40` (`max(key, val) + 40` for `RangeDeletion`, `key + 40` for points) identically in `WriteBatch::append`, `MemTable::put` / `put_batch` (`metadata_buckets`), `SkipListMemTable::same_key_metadata`, and `DB::admit_group_budgets` (`META_BLOCK_SPLIT_THRESHOLD`).
 
-**M5 Bidirectional cursor** — `MemTableCursorIter` tracks `exhausted_backward` to distinguish before-the-start `null` from past-the-end `null` across `prev()`, `seek_for_prev()`, and forward resumption (`next` / `next_into` / `next_lazy`).
+**M5 Bidirectional cursor** — `MemTableCursorIter` tracks `exhausted_backward` to distinguish before-the-start `null` from past-the-end `null` across `prev()`, `seek_for_prev()`, and forward resumption (`next` / `next_into` / `advance_key`).
 
 ## Checklist
 

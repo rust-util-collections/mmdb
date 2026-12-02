@@ -245,9 +245,9 @@ fn lazy_delete_batch_accepts_slices() {
 
 /// Dead keys at L1 with a single SST file must still be removed: after the
 /// first compaction drains L0 to L1 (creating one output file), L0 is empty.
-/// A subsequent compaction has nothing to drain — it must apply the filter
-/// via `force_merge_level`, which must process a single-file level when the
-/// filter is not a no-op.
+/// A subsequent compaction has nothing to drain — the full-level
+/// `LevelRewrite` must process a single-file level when the filter is not a
+/// no-op.
 #[test]
 fn lazy_delete_single_file_at_l1_removed_by_compact() {
     let dir = tempfile::tempdir().unwrap();
@@ -263,18 +263,19 @@ fn lazy_delete_single_file_at_l1_removed_by_compact() {
 
     // Register dead keys AFTER the first compaction — these keys are now
     // sitting in a single L1 SST, so drain_l0 (next compact) finds nothing
-    // to do. force_merge_level must process that single file.
+    // to do. `LevelRewrite` must process that single file.
     let dead: Vec<Vec<u8>> = (0u32..5).map(|i| i.to_be_bytes().to_vec()).collect();
     db.lazy_delete_batch(&dead);
     assert_eq!(db.dead_key_count(), 5);
 
-    // Second compaction: L0 is empty, force_merge_level must apply the filter.
+    // Second compaction: L0 is empty, the full-level rewrite must apply the
+    // filter.
     db.compact_range(None::<&[u8]>, None::<&[u8]>).unwrap();
 
     for i in 0u32..5 {
         assert!(
             db.get(&i.to_be_bytes()).unwrap().is_none(),
-            "key {} at L1 should have been removed by force_merge_level filter",
+            "key {} at L1 should have been removed by the full-level rewrite",
             i
         );
     }
