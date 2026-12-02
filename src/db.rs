@@ -3328,6 +3328,11 @@ impl DB {
         {
             return self.read.fail_stop_error().map_or(Ok(()), Err);
         }
+        // Wake in-flight compaction rate-limit sleeps before draining
+        // maintenance operations (compact, compact_range, post-flush L0
+        // drain) and the write barrier (write-stall L0 drain) so shutdown
+        // does not stall behind multi-minute RateLimiter waits.
+        self.rate_limiter.stop();
         {
             let mut maintenance = self.maintenance.lock();
             maintenance.closing = true;
@@ -9027,6 +9032,226 @@ mod tests {
         close_rx
             .recv_timeout(Duration::from_millis(800))
             .expect("DB::close stalled behind uninterruptible RateLimiter sleep");
+    }
+
+    #[test]
+    fn close_interrupts_rate_limited_compact_sleep() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DbOptions::default()
+            .with_compression(crate::CompressionType::None)
+            .with_l0_compaction_trigger(usize::MAX)
+            .with_rate_limiter_bytes_per_sec(100);
+        let db = Arc::new(DB::open(opts, dir.path()).unwrap());
+        db.put(b"k", &[b'a'; 32 * 1024]).unwrap();
+        db.flush_generation().unwrap();
+        db.put(b"k", &[b'b'; 32 * 1024]).unwrap();
+        db.flush_generation().unwrap();
+
+        let (compact_tx, compact_rx) = std::sync::mpsc::channel();
+        let db_compact = Arc::clone(&db);
+        let compact_handle = thread::spawn(move || {
+            let res = db_compact.compact();
+            let _ = compact_tx.send(res);
+        });
+
+        let enter_deadline = Instant::now() + Duration::from_secs(5);
+        while !db.rate_limiter.has_inflight_debt() {
+            assert!(
+                Instant::now() < enter_deadline,
+                "compact() never entered rate-limiter sleep"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let (close_tx, close_rx) = std::sync::mpsc::channel();
+        let db_close = Arc::clone(&db);
+        let close_handle = thread::spawn(move || {
+            let res = db_close.close();
+            let _ = close_tx.send(res);
+        });
+
+        let close_res = match close_rx.recv_timeout(Duration::from_millis(800)) {
+            Ok(res) => res,
+            Err(_) => {
+                db.rate_limiter.stop();
+                panic!("DB::close stalled waiting on rate-limited compact()");
+            }
+        };
+        close_res.unwrap();
+        compact_rx
+            .recv_timeout(Duration::from_millis(800))
+            .expect("compact() did not finish promptly after DB::close")
+            .unwrap();
+        close_handle.join().unwrap();
+        compact_handle.join().unwrap();
+    }
+
+    #[test]
+    fn close_interrupts_rate_limited_compact_range_sleep() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DbOptions::default()
+            .with_compression(crate::CompressionType::None)
+            .with_l0_compaction_trigger(usize::MAX)
+            .with_rate_limiter_bytes_per_sec(100);
+        let db = Arc::new(DB::open(opts, dir.path()).unwrap());
+        db.put(b"k", &[b'a'; 32 * 1024]).unwrap();
+        db.flush_generation().unwrap();
+        db.put(b"k", &[b'b'; 32 * 1024]).unwrap();
+        db.flush_generation().unwrap();
+
+        let (compact_tx, compact_rx) = std::sync::mpsc::channel();
+        let db_compact = Arc::clone(&db);
+        let compact_handle = thread::spawn(move || {
+            let res = db_compact.compact_range(Some(b"a"), Some(b"z"));
+            let _ = compact_tx.send(res);
+        });
+
+        let enter_deadline = Instant::now() + Duration::from_secs(5);
+        while !db.rate_limiter.has_inflight_debt() {
+            assert!(
+                Instant::now() < enter_deadline,
+                "compact_range() never entered rate-limiter sleep"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let (close_tx, close_rx) = std::sync::mpsc::channel();
+        let db_close = Arc::clone(&db);
+        let close_handle = thread::spawn(move || {
+            let res = db_close.close();
+            let _ = close_tx.send(res);
+        });
+
+        let close_res = match close_rx.recv_timeout(Duration::from_millis(800)) {
+            Ok(res) => res,
+            Err(_) => {
+                db.rate_limiter.stop();
+                panic!("DB::close stalled waiting on rate-limited compact_range()");
+            }
+        };
+        close_res.unwrap();
+        compact_rx
+            .recv_timeout(Duration::from_millis(800))
+            .expect("compact_range() did not finish promptly after DB::close")
+            .unwrap();
+        close_handle.join().unwrap();
+        compact_handle.join().unwrap();
+    }
+
+    #[test]
+    fn close_interrupts_rate_limited_write_stall_sleep() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DbOptions::default()
+            .with_compression(crate::CompressionType::None)
+            .with_l0_compaction_trigger(usize::MAX)
+            .with_l0_slowdown_trigger(2)
+            .with_l0_stop_trigger(2)
+            .with_rate_limiter_bytes_per_sec(100);
+        let db = Arc::new(DB::open(opts, dir.path()).unwrap());
+        db.put(b"k", &[b'a'; 32 * 1024]).unwrap();
+        db.flush_generation().unwrap();
+        db.put(b"k", &[b'b'; 32 * 1024]).unwrap();
+        db.flush_generation().unwrap();
+
+        let (write_tx, write_rx) = std::sync::mpsc::channel();
+        let db_write = Arc::clone(&db);
+        let write_handle = thread::spawn(move || {
+            let res = db_write.put(b"k2", b"v2");
+            let _ = write_tx.send(res);
+        });
+
+        let enter_deadline = Instant::now() + Duration::from_secs(5);
+        while !db.rate_limiter.has_inflight_debt() {
+            assert!(
+                Instant::now() < enter_deadline,
+                "write-stall drain_l0 never entered rate-limiter sleep"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let (close_tx, close_rx) = std::sync::mpsc::channel();
+        let db_close = Arc::clone(&db);
+        let close_handle = thread::spawn(move || {
+            let res = db_close.close();
+            let _ = close_tx.send(res);
+        });
+
+        let close_res = match close_rx.recv_timeout(Duration::from_millis(800)) {
+            Ok(res) => res,
+            Err(_) => {
+                db.rate_limiter.stop();
+                panic!("DB::close stalled waiting on rate-limited write-stall L0 drain");
+            }
+        };
+        close_res.unwrap();
+        let write_err = write_rx
+            .recv_timeout(Duration::from_millis(800))
+            .expect("stalled writer did not finish promptly after DB::close")
+            .unwrap_err();
+        assert_eq!(write_err.kind(), ErrorKind::DbClosed);
+        close_handle.join().unwrap();
+        write_handle.join().unwrap();
+    }
+
+    #[test]
+    fn close_interrupts_compact_waiting_on_rate_limited_background_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let opts = DbOptions::default()
+            .with_compression(crate::CompressionType::None)
+            .with_l0_compaction_trigger(2)
+            .with_rate_limiter_bytes_per_sec(100);
+        let db = Arc::new(DB::open(opts, dir.path()).unwrap());
+        db.put(b"k", &[b'a'; 32 * 1024]).unwrap();
+        db.flush_generation().unwrap();
+        db.put(b"k", &[b'b'; 32 * 1024]).unwrap();
+        db.flush_generation().unwrap();
+
+        let enter_deadline = Instant::now() + Duration::from_secs(5);
+        while !db.rate_limiter.has_inflight_debt() {
+            assert!(
+                Instant::now() < enter_deadline,
+                "background compaction never entered rate-limiter sleep"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let (compact_tx, compact_rx) = std::sync::mpsc::channel();
+        let db_compact = Arc::clone(&db);
+        let compact_handle = thread::spawn(move || {
+            let res = db_compact.compact();
+            let _ = compact_tx.send(res);
+        });
+
+        let enter_maint = Instant::now() + Duration::from_secs(5);
+        while db.maintenance.lock().active == 0 {
+            assert!(
+                Instant::now() < enter_maint,
+                "compact() never entered maintenance"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let (close_tx, close_rx) = std::sync::mpsc::channel();
+        let db_close = Arc::clone(&db);
+        let close_handle = thread::spawn(move || {
+            let res = db_close.close();
+            let _ = close_tx.send(res);
+        });
+
+        let close_res = match close_rx.recv_timeout(Duration::from_millis(800)) {
+            Ok(res) => res,
+            Err(_) => {
+                db.rate_limiter.stop();
+                panic!("DB::close stalled while compact() waited on rate-limited background job");
+            }
+        };
+        close_res.unwrap();
+        compact_rx
+            .recv_timeout(Duration::from_millis(800))
+            .expect("compact() did not finish promptly after DB::close")
+            .unwrap();
+        close_handle.join().unwrap();
+        compact_handle.join().unwrap();
     }
 
     #[test]
