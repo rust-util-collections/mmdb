@@ -1,6 +1,7 @@
 //! One worker installs immutable generations in WAL order. Progress is
 //! published only after the corresponding MANIFEST edit is durable.
 use super::*;
+use crate::error::ErrorKind;
 
 #[cfg(test)]
 type FlushNotifyHook = Box<dyn FnOnce(&FlushContext)>;
@@ -93,7 +94,15 @@ impl FlushQueue {
         let mut p = self.progress.lock();
         loop {
             if let Some(e) = &p.error {
-                return Err(e.clone());
+                // Admission on a fail-stopped handle reports `Background`: the
+                // direct flush/build error (I/O, invalid properties) stays
+                // available to the flush caller through `wait`, which runs on
+                // the generation that failed.
+                return Err(if e.kind() == ErrorKind::Background {
+                    e.clone()
+                } else {
+                    Error::background(e.to_string())
+                });
             }
             if p.shutdown {
                 return Err(Error::db_closed());
@@ -410,8 +419,8 @@ impl FlushContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DurabilityMode;
     use crate::wal::writer::FAIL_NEXT_SYNC;
-    use crate::{DurabilityMode, ErrorKind};
     use std::sync::mpsc;
 
     fn options() -> DbOptions {
@@ -1489,5 +1498,202 @@ mod tests {
         assert_eq!(wait_err.kind(), ErrorKind::DbClosed);
         cap_handle.join().unwrap();
         wait_handle.join().unwrap();
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(std::time::Instant::now() < deadline, "condition timed out");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn submitted_generation() -> FrozenMemtable {
+        FrozenMemtable {
+            old_mem: Arc::new(MemTable::new()),
+            file_numbers: Arc::new(FileNumbers::new(2)),
+            old_wal_number: 1,
+            new_wal_number: 2,
+            last_sequence: 1,
+            snapshots: Vec::new(),
+        }
+    }
+
+    /// Capacity admission on a failed queue reports the fail-stop kind both on
+    /// the lock-free fast path and for a writer parked in the slow path, while
+    /// `wait` keeps the direct flush error for the caller of the failing
+    /// generation.
+    #[test]
+    fn fail_stop_capacity_errors_are_background_but_wait_stays_direct() {
+        let queue = FlushQueue::default();
+        queue.fail(Error::io(std::io::Error::other("injected flush I/O")));
+        assert_eq!(
+            queue.check_capacity(1, false).unwrap_err().kind(),
+            ErrorKind::Background
+        );
+        assert_eq!(
+            queue.check_capacity(1, true).unwrap_err().kind(),
+            ErrorKind::Background
+        );
+        assert_eq!(queue.wait(1).unwrap_err().kind(), ErrorKind::Io);
+
+        // A writer already parked in the slow capacity path sees the same
+        // mapping when the failure is published.
+        let queue = Arc::new(FlushQueue::default());
+        let target = queue.submit(submitted_generation());
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = Arc::clone(&queue);
+        let handle = thread::spawn(move || {
+            done_tx
+                .send(waiter.check_capacity(1, false).map_err(|e| e.kind()))
+                .unwrap();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !queue.changed.notify_one() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "capacity waiter did not park"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        queue.fail(Error::invalid_argument("injected flush failure"));
+        assert_eq!(
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("capacity waiter did not observe the failure")
+                .unwrap_err(),
+            ErrorKind::Background
+        );
+        handle.join().unwrap();
+        assert_eq!(
+            queue.wait(target).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+    }
+
+    /// A flush worker failure with a non-`Background` I/O error: the direct
+    /// error reaches the flush caller, and a writer parked on immutable-queue
+    /// capacity (plus later writes) reports `Background`.
+    #[test]
+    fn flush_worker_io_failure_maps_write_admission_to_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(options().with_max_immutable_memtables(1), dir.path()).unwrap();
+        let (running, release) = pause_next_flush(&db, true);
+        db.put(b"first", &[1; (8 << 10) + 1]).unwrap();
+        running.recv_timeout(Duration::from_secs(2)).unwrap();
+        let target = db.flush_queue.target();
+
+        // Park both a direct `flush()` waiter and a `put()` blocked on the full
+        // immutable queue before releasing the failing flush worker.
+        let (direct, parked_put) = thread::scope(|scope| {
+            let flush = scope.spawn(|| db.flush());
+            let writer = scope.spawn(|| db.put(b"parked", b"v"));
+            wait_until(|| {
+                let mut woke = 0;
+                if db.flush_queue.notify_waiter_for_test() {
+                    woke += 1;
+                }
+                if db.flush_queue.notify_waiter_for_test() {
+                    woke += 1;
+                }
+                woke == 2
+            });
+            release.send(()).unwrap();
+            (flush.join().unwrap(), writer.join().unwrap())
+        });
+        assert_eq!(direct.unwrap_err().kind(), ErrorKind::Io);
+        assert_eq!(parked_put.unwrap_err().kind(), ErrorKind::Background);
+        assert_eq!(
+            db.flush_queue.wait(target).unwrap_err().kind(),
+            ErrorKind::Io
+        );
+        assert_eq!(
+            db.flush_queue
+                .check_capacity(usize::MAX, false)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Background
+        );
+        assert_eq!(
+            db.flush_queue
+                .check_capacity(usize::MAX, true)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Background
+        );
+        assert_eq!(
+            db.put(b"later", b"v").unwrap_err().kind(),
+            ErrorKind::Background
+        );
+    }
+
+    struct NamedOversizedProperty(String);
+
+    impl crate::options::BlockPropertyCollector for NamedOversizedProperty {
+        fn add(&mut self, _user_key: &[u8]) {}
+
+        fn finish_block(&mut self) -> Vec<u8> {
+            vec![7; u16::MAX as usize]
+        }
+
+        fn name(&self) -> &str {
+            &self.0
+        }
+    }
+
+    /// A flush build failure with `InvalidArgument` (oversized block-property
+    /// metadata): same split as the I/O case, including a writer parked on
+    /// immutable-queue capacity.
+    #[test]
+    fn flush_worker_invalid_argument_maps_write_admission_to_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let factories: Vec<
+            Arc<dyn Fn() -> Box<dyn crate::options::BlockPropertyCollector> + Send + Sync>,
+        > = (0..1024)
+            .map(|i| {
+                let name = format!("p{i:04}");
+                let factory = move || -> Box<dyn crate::options::BlockPropertyCollector> {
+                    Box::new(NamedOversizedProperty(name.clone()))
+                };
+                Arc::new(factory)
+                    as Arc<
+                        dyn Fn() -> Box<dyn crate::options::BlockPropertyCollector> + Send + Sync,
+                    >
+            })
+            .collect();
+        let db = DB::open(
+            options()
+                .with_max_immutable_memtables(1)
+                .with_block_property_collectors(factories),
+            dir.path(),
+        )
+        .unwrap();
+        let (running, release) = pause_next_flush(&db, false);
+        db.put(b"first", &[1; (8 << 10) + 1]).unwrap();
+        running.recv_timeout(Duration::from_secs(2)).unwrap();
+        let target = db.flush_queue.target();
+
+        let parked_put = thread::scope(|scope| {
+            let writer = scope.spawn(|| db.put(b"parked", b"v"));
+            wait_until(|| db.flush_queue.notify_waiter_for_test());
+            release.send(()).unwrap();
+            writer.join().unwrap()
+        });
+        assert_eq!(parked_put.unwrap_err().kind(), ErrorKind::Background);
+        assert_eq!(
+            db.flush_queue.wait(target).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            db.flush_queue
+                .check_capacity(usize::MAX, false)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Background
+        );
+        assert_eq!(
+            db.put(b"later", b"v").unwrap_err().kind(),
+            ErrorKind::Background
+        );
     }
 }
