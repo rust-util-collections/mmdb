@@ -37,8 +37,14 @@ pub struct DBIterator {
     scratch_key: Vec<u8>,
     /// Recycled `LazyValue` wrapper updated in place across consecutive steps.
     scratch_val: LazyValue,
-    /// Whether we've already consumed current via advance().
+    /// Whether the buffered `current` (if any) is consumed and the next
+    /// `ensure_current()` must move the merger forward.
     needs_advance: bool,
+    /// A deferred forward reposition (`seek`, `seek_to_first`, `advance`, or a
+    /// `next_prefix` jump) is waiting for `ensure_current()`. `step_prev`
+    /// materializes it first so the first reverse step after it consumes the
+    /// positioned row, like the first reverse step after a seek.
+    pending_position: bool,
     /// Pre-fragmented, immutable range tombstone index for O(log T) coverage
     /// checks in any direction. Loaded upfront at creation time from all
     /// sources' cached tombstones — no inline collection or full-scan preload.
@@ -106,6 +112,7 @@ impl DBIterator {
             scratch_key: Vec::new(),
             scratch_val: LazyValue::empty(),
             needs_advance: true,
+            pending_position: false,
             range_tombstones: FragmentedRangeTombstoneList::empty(),
             config: IterConfig::empty(),
             prev_ov_key: Vec::new(),
@@ -222,6 +229,7 @@ impl DBIterator {
         self.has_dedup_key = false;
         self.has_last_key = false;
         self.needs_advance = true;
+        self.pending_position = false;
         self.needs_lower_prime = false;
         self.prev_ov_source = None;
         self.prefix_exhausted = false;
@@ -249,6 +257,7 @@ impl DBIterator {
         self.has_dedup_key = false;
         self.has_last_key = false;
         self.needs_advance = false;
+        self.pending_position = false;
         self.needs_lower_prime = false;
         self.prev_ov_source = None;
         self.backward_positioned = false;
@@ -311,6 +320,7 @@ impl DBIterator {
                 self.has_dedup_key = false;
                 self.has_last_key = false;
                 self.needs_advance = true;
+                self.pending_position = true;
                 self.recycle_current();
                 self.prev_ov_source = None;
                 self.backward_positioned = false;
@@ -322,6 +332,7 @@ impl DBIterator {
         self.prefix_exhausted = true;
         self.recycle_current();
         self.needs_advance = false;
+        self.pending_position = false;
         self.prev_ov_source = None;
         self.backward_positioned = false;
     }
@@ -600,6 +611,10 @@ impl DBIterator {
             self.seek_to_first();
             self.last_seek_key = None;
         }
+        // Cleared after the deferred lower-bound seek above: that seek sets a
+        // fresh pending position, and each `ensure_current` materializes exactly
+        // one forward position.
+        self.pending_position = false;
         if self.has_failed() {
             self.halt_on_error();
             return false;
@@ -677,19 +692,24 @@ impl DBIterator {
         }
     }
 
-    /// Borrow the previous visible row. On a new cursor the first reverse
-    /// step starts at the end. After a seek it consumes the positioned row.
+    /// Borrow the previous visible row.
+    ///
+    /// On a fresh cursor the first reverse step starts at the end. A deferred
+    /// forward reposition (`seek`, `seek_to_first`, `advance`, or a
+    /// `next_prefix` jump) is materialized first, so the first reverse step
+    /// after it consumes the positioned row; later calls run strictly
+    /// backward from there.
     pub fn step_prev(&mut self) -> crate::Result<Option<(&[u8], &[u8])>> {
         if self.needs_advance {
-            if let Some((key, val)) = self.current.take() {
+            if self.pending_position {
+                self.ensure_current();
+            } else if let Some((key, val)) = self.current.take() {
                 self.recycle_current_for_prev(key, val);
                 self.resolve_prev_user_key(true);
             } else if self.has_last_key {
                 self.prev_bound_buf.clear();
                 self.prev_bound_buf.extend_from_slice(&self.last_user_key);
                 self.resolve_prev_user_key(true);
-            } else if self.last_seek_key.is_some() {
-                self.ensure_current();
             } else {
                 self.needs_lower_prime = false;
                 self.seek_to_last();
@@ -725,6 +745,7 @@ impl DBIterator {
             return;
         }
         self.needs_advance = true;
+        self.pending_position = true;
     }
 
     /// Seek to the first key >= target.
@@ -750,6 +771,7 @@ impl DBIterator {
         self.has_dedup_key = false;
         self.has_last_key = false;
         self.needs_advance = true;
+        self.pending_position = true;
         self.recycle_current();
         self.clear_prev_overshoot();
         self.backward_positioned = false;
@@ -778,6 +800,7 @@ impl DBIterator {
         self.has_dedup_key = false;
         self.has_last_key = false;
         self.needs_advance = true;
+        self.pending_position = true;
         self.recycle_current();
         self.clear_prev_overshoot();
         self.last_seek_key = Some(Vec::new());
@@ -796,6 +819,7 @@ impl DBIterator {
         }
         self.prefix_exhausted = false;
         self.last_seek_key = None;
+        self.pending_position = false;
         if self.config.lower.as_deref().is_some_and(|lb| target < lb) {
             self.recycle_current();
             self.needs_advance = false;
@@ -1006,6 +1030,7 @@ impl DBIterator {
             return;
         }
         self.prefix_exhausted = false;
+        self.pending_position = false;
 
         let has_bound = if let Some(ref ub) = self.config.upper {
             self.prev_bound_buf.clear();
@@ -1562,6 +1587,207 @@ mod tests {
         assert!(iter.valid());
         assert_eq!(iter.key().unwrap(), b"a");
         assert_eq!(iter.value().unwrap(), b"l0_a");
+    }
+
+    fn prev_key(iter: &mut DBIterator) -> Option<Vec<u8>> {
+        iter.step_prev().unwrap().map(|(key, _)| key.to_vec())
+    }
+
+    fn scan_source(keys: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        sort_lex(
+            keys.iter()
+                .enumerate()
+                .map(|(seq, key)| make_entry(key, seq as u64 + 1, ValueType::Value, b"value"))
+                .collect(),
+        )
+    }
+
+    /// `advance()` consumes the buffered row and leaves a deferred forward
+    /// position. The next reverse step must materialize that position and lend
+    /// it, not resolve backward from the already-consumed row.
+    #[test]
+    fn step_prev_materializes_pending_advance_position() {
+        let source = scan_source(&[b"a", b"b", b"c", b"d"]);
+
+        // After `valid()` has materialized `a`, `advance` moves to `b`.
+        let mut iter = DBIterator::new(vec![source.clone()], 10);
+        assert!(iter.valid());
+        assert_eq!(iter.key(), Some(b"a".as_slice()));
+        iter.advance();
+        assert_eq!(prev_key(&mut iter), Some(b"b".to_vec()));
+        assert_eq!(prev_key(&mut iter), Some(b"a".to_vec()));
+        assert_eq!(prev_key(&mut iter), None);
+
+        // On an unpositioned cursor `advance` materializes and consumes `a`.
+        let mut iter = DBIterator::new(vec![source], 10);
+        iter.advance();
+        assert_eq!(prev_key(&mut iter), Some(b"b".to_vec()));
+        assert_eq!(prev_key(&mut iter), Some(b"a".to_vec()));
+        assert_eq!(prev_key(&mut iter), None);
+    }
+
+    /// A `valid()` observation between `advance()` and `step_prev()` must not
+    /// change which row the reverse step returns, including when it observes
+    /// forward end-of-scan.
+    #[test]
+    fn step_prev_after_advance_is_independent_of_valid_observation() {
+        let source = scan_source(&[b"a", b"b", b"c"]);
+        for observe in [false, true] {
+            let mut iter = DBIterator::new(vec![source.clone()], 10);
+            assert!(iter.valid());
+            assert_eq!(iter.key(), Some(b"a".as_slice()));
+            iter.advance();
+            if observe {
+                assert!(iter.valid());
+                assert_eq!(iter.key(), Some(b"b".as_slice()));
+            }
+            assert_eq!(prev_key(&mut iter), Some(b"b".to_vec()));
+            assert_eq!(prev_key(&mut iter), Some(b"a".to_vec()));
+            assert_eq!(prev_key(&mut iter), None);
+        }
+
+        // Advancing past the last key stays exhausted on a reverse step with or
+        // without an interposed EOF observation.
+        for observe in [false, true] {
+            let mut iter = DBIterator::new(vec![source.clone()], 10);
+            iter.seek_to_last();
+            assert_eq!(iter.key(), Some(b"c".as_slice()));
+            iter.advance();
+            if observe {
+                assert!(!iter.valid());
+            }
+            assert_eq!(prev_key(&mut iter), None);
+            assert!(!iter.valid());
+        }
+    }
+
+    /// A lower bound primed by `iter_with_prefix`/`iter_with_range`/read
+    /// options must not turn the pending position into a throwaway forward
+    /// seek that then resolves below the bound.
+    #[test]
+    fn step_prev_after_advance_honors_primed_lower_bounds() {
+        let source = scan_source(&[b"aaa", b"pre1", b"pre2"]);
+
+        // Fresh reverse step starts at the last in-prefix row.
+        let mut iter = DBIterator::from_sources_with_prefix(
+            vec![IterSource::new(source.clone())],
+            10,
+            b"pre".to_vec(),
+        );
+        assert_eq!(prev_key(&mut iter), Some(b"pre2".to_vec()));
+        assert_eq!(prev_key(&mut iter), Some(b"pre1".to_vec()));
+        assert_eq!(prev_key(&mut iter), None);
+
+        // Advancing a fresh prefix cursor consumes the first in-prefix row and
+        // leaves the next in-prefix row pending.
+        let mut iter = DBIterator::from_sources_with_prefix(
+            vec![IterSource::new(source.clone())],
+            10,
+            b"pre".to_vec(),
+        );
+        iter.advance();
+        assert_eq!(prev_key(&mut iter), Some(b"pre2".to_vec()));
+        assert_eq!(prev_key(&mut iter), Some(b"pre1".to_vec()));
+        assert_eq!(prev_key(&mut iter), None);
+
+        // Same through DB-level range bounds and `ReadOptions`.
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::DB::open(crate::DbOptions::default(), dir.path()).unwrap();
+        for key in [b"a".as_slice(), b"b", b"c", b"d"] {
+            db.put(key, key).unwrap();
+        }
+        let mut iter = db
+            .iter_with_range(&crate::ReadOptions::default(), Some(b"b"), None)
+            .unwrap();
+        iter.advance();
+        assert_eq!(prev_key(&mut iter), Some(b"c".to_vec()));
+        assert_eq!(prev_key(&mut iter), Some(b"b".to_vec()));
+        assert_eq!(prev_key(&mut iter), None);
+
+        let options = crate::ReadOptions::default().with_iterate_lower_bound(b"b");
+        let mut iter = db.iter_with_options(&options).unwrap();
+        iter.advance();
+        assert_eq!(prev_key(&mut iter), Some(b"c".to_vec()));
+        assert_eq!(prev_key(&mut iter), Some(b"b".to_vec()));
+        assert_eq!(prev_key(&mut iter), None);
+
+        db.put(b"pre1", b"1").unwrap();
+        db.put(b"pre2", b"2").unwrap();
+        let mut iter = db
+            .iter_with_prefix(b"pre", &crate::ReadOptions::default())
+            .unwrap();
+        iter.advance();
+        assert_eq!(prev_key(&mut iter), Some(b"pre2".to_vec()));
+        assert_eq!(prev_key(&mut iter), Some(b"pre1".to_vec()));
+        assert_eq!(prev_key(&mut iter), None);
+    }
+
+    /// Every consumption path leaves the next reverse step on the strictly
+    /// previous visible key, matching the documented lending contract.
+    #[test]
+    fn step_prev_after_consumption_paths_returns_previous_key() {
+        let source = scan_source(&[b"a", b"b", b"c"]);
+        for path in 0..4 {
+            let mut iter = DBIterator::new(vec![source.clone()], 10);
+            iter.seek_to_first();
+            match path {
+                0 => {
+                    assert_eq!(
+                        iter.step_next().unwrap().map(|(k, _)| k),
+                        Some(b"a".as_slice())
+                    );
+                    assert_eq!(
+                        iter.step_next().unwrap().map(|(k, _)| k),
+                        Some(b"b".as_slice())
+                    );
+                }
+                1 => {
+                    assert!(iter.lend_next(true).unwrap().is_some());
+                    assert!(iter.lend_next(true).unwrap().is_some());
+                }
+                2 => {
+                    assert!(iter.next_lazy().is_some());
+                    assert!(iter.next_lazy().is_some());
+                }
+                _ => {
+                    assert_eq!(iter.next().map(|(k, _)| k), Some(b"a".to_vec()));
+                    assert_eq!(iter.next().map(|(k, _)| k), Some(b"b".to_vec()));
+                }
+            }
+            assert_eq!(prev_key(&mut iter), Some(b"a".to_vec()));
+            assert_eq!(prev_key(&mut iter), None);
+        }
+    }
+
+    /// Explicit forward repositions leave a pending position that the first
+    /// reverse step consumes; a configuration reset makes the cursor fresh, so
+    /// the first reverse step starts at the end again.
+    #[test]
+    fn step_prev_follows_forward_repositions_and_config_resets() {
+        let source = scan_source(&[b"a", b"b", b"c", b"d"]);
+
+        let mut iter = DBIterator::new(vec![source.clone()], 10);
+        iter.seek(b"c");
+        assert_eq!(prev_key(&mut iter), Some(b"c".to_vec()));
+        assert_eq!(prev_key(&mut iter), Some(b"b".to_vec()));
+        assert_eq!(prev_key(&mut iter), Some(b"a".to_vec()));
+        assert_eq!(prev_key(&mut iter), None);
+
+        let mut iter = DBIterator::new(vec![source.clone()], 10);
+        iter.seek_to_first();
+        assert_eq!(prev_key(&mut iter), Some(b"a".to_vec()));
+        assert_eq!(prev_key(&mut iter), None);
+
+        let mut iter = DBIterator::new(vec![scan_source(&[b"aaa1", b"aaa2", b"bbb1"])], 10);
+        iter.next_prefix(3);
+        assert_eq!(prev_key(&mut iter), Some(b"bbb1".to_vec()));
+        assert_eq!(prev_key(&mut iter), Some(b"aaa2".to_vec()));
+
+        let mut iter = DBIterator::new(vec![source], 10);
+        iter.seek(b"b");
+        iter.set_config(Arc::new(IterConfig::default()));
+        assert_eq!(prev_key(&mut iter), Some(b"d".to_vec()));
+        assert_eq!(prev_key(&mut iter), Some(b"c".to_vec()));
     }
 
     /// Pins half-open range tombstone boundaries during heap-backed backward
