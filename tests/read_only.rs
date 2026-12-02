@@ -210,29 +210,7 @@ fn descriptor_path(argument: &str) -> Option<&Path> {
     Some(Path::new(rest.split_once('>')?.0))
 }
 
-fn store_mutating_syscall(line: &str, store: &str) -> bool {
-    let Some((prefix, args)) = line.split_once('(') else {
-        return false;
-    };
-    let syscall = prefix.split_whitespace().last().unwrap_or("");
-    let args = args.split_once(") =").map_or(args, |(args, _)| args);
-    match syscall {
-        "write" | "writev" | "pwrite64" | "pwritev" | "pwritev2" | "ftruncate" | "fsync"
-        | "fdatasync" => return descriptor_path(args).is_some_and(|path| path.starts_with(store)),
-        "open" | "openat" => {
-            // Flags follow the quoted pathname. A filename may contain flag names.
-            let flags = args.rsplit('"').next().unwrap_or("");
-            if !["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"]
-                .iter()
-                .any(|flag| flags.contains(flag))
-            {
-                return false;
-            }
-        }
-        "creat" | "truncate" | "rename" | "renameat" | "renameat2" | "unlink" | "unlinkat"
-        | "mkdir" | "mkdirat" | "rmdir" => {}
-        _ => return false,
-    }
+fn args_touch_store(args: &str, store: &str) -> bool {
     // For *at calls, resolve each relative pathname against its annotated
     // directory descriptor. An absolute pathname ignores that descriptor.
     let mut fields = args.split('"');
@@ -247,6 +225,47 @@ fn store_mutating_syscall(line: &str, store: &str) -> bool {
         }
     }
     false
+}
+
+fn open_has_write_intent(args: &str) -> bool {
+    // Flags follow the quoted pathname. A filename may contain flag names.
+    let flags = args.rsplit('"').next().unwrap_or("");
+    ["O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"]
+        .iter()
+        .any(|flag| flags.contains(flag))
+}
+
+fn store_mutating_syscall(line: &str, store: &str) -> bool {
+    let Some((prefix, args)) = line.split_once('(') else {
+        return false;
+    };
+    let syscall = prefix.split_whitespace().last().unwrap_or("");
+    let args = args.split_once(") =").map_or(args, |(args, _)| args);
+    match syscall {
+        "write" | "writev" | "pwrite64" | "pwritev" | "pwritev2" | "ftruncate" | "fsync"
+        | "fdatasync" => return descriptor_path(args).is_some_and(|path| path.starts_with(store)),
+        "open" | "openat" => {
+            if !open_has_write_intent(args) {
+                return false;
+            }
+        }
+        "creat" | "truncate" | "rename" | "renameat" | "renameat2" | "unlink" | "unlinkat"
+        | "mkdir" | "mkdirat" | "rmdir" => {}
+        _ => return false,
+    }
+    args_touch_store(args, store)
+}
+
+fn store_read_only_open(line: &str, store: &str) -> bool {
+    let Some((prefix, args)) = line.split_once('(') else {
+        return false;
+    };
+    let syscall = prefix.split_whitespace().last().unwrap_or("");
+    if !matches!(syscall, "open" | "openat") {
+        return false;
+    }
+    let args = args.split_once(") =").map_or(args, |(args, _)| args);
+    !open_has_write_intent(args) && args_touch_store(args, store)
 }
 
 #[test]
@@ -295,6 +314,22 @@ fn read_only_trace_rejects_descriptor_write_intent() {
             "unrelated syscall: {line}"
         );
     }
+    assert!(store_read_only_open(
+        r#"123 openat(AT_FDCWD, "/tmp/mmdb-store/LOCK", O_RDONLY) = 3</tmp/mmdb-store/LOCK>"#,
+        store,
+    ));
+    assert!(store_read_only_open(
+        r#"123 openat(3</tmp/mmdb-store>, "CURRENT", O_RDONLY|O_CLOEXEC) = 4</tmp/mmdb-store/CURRENT>"#,
+        store,
+    ));
+    assert!(!store_read_only_open(
+        r#"123 openat(AT_FDCWD, "/tmp/mmdb-store/LOCK", O_RDWR) = -1 EACCES"#,
+        store,
+    ));
+    assert!(!store_read_only_open(
+        r#"123 openat(AT_FDCWD, "/tmp/mmdb-store-other/LOCK", O_RDONLY) = 3</tmp/mmdb-store-other/LOCK>"#,
+        store,
+    ));
 }
 
 #[cfg(target_os = "linux")]
@@ -312,8 +347,12 @@ fn read_only_uses_no_store_mutating_syscalls() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("current");
-    let corrupt_path = dir.path().join("corrupt");
+    // Canonicalize the store root so strace -yy descriptor annotations and
+    // DB::open_read_only's canonicalized paths always match `store`, even when
+    // TMPDIR traverses a symlink.
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("current");
+    let corrupt_path = root.join("corrupt");
     fs::create_dir(&corrupt_path).unwrap();
     fs::write(corrupt_path.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
     fs::write(corrupt_path.join("MANIFEST-000001"), []).unwrap();
@@ -344,13 +383,19 @@ fn read_only_uses_no_store_mutating_syscalls() {
     );
 
     let trace = fs::read_to_string(trace_file.path()).unwrap();
-    let store = dir.path().to_string_lossy();
+    let store = root.to_string_lossy();
+    let mut observed_store_open = false;
     for line in trace.lines() {
         assert!(
             !store_mutating_syscall(line, &store),
             "read-only probe issued a mutating syscall: {line}"
         );
+        observed_store_open |= store_read_only_open(line, &store);
     }
+    assert!(
+        observed_store_open,
+        "strace output recorded no read-only open under {store}"
+    );
 }
 
 #[cfg(target_os = "linux")]
