@@ -470,6 +470,7 @@ impl super::merge::SeekableIterator for LevelIterator {
             table_iter.seek_to_last();
             if let Some(e) = table_iter.iter_error() {
                 self.error = Some(e.clone());
+                self.file_index = 0;
                 self.current_iter = None;
                 return;
             }
@@ -483,6 +484,7 @@ impl super::merge::SeekableIterator for LevelIterator {
                 return;
             }
         }
+        self.file_index = 0;
     }
 
     fn next_into(&mut self, key_buf: &mut Vec<u8>, value_buf: &mut Vec<u8>) -> bool {
@@ -1046,5 +1048,38 @@ mod tests {
         iter.seek_to_first();
         assert!(iter.iter_error().is_some());
         assert!(iter.next().is_none());
+    }
+
+    #[test]
+    fn seek_to_last_miss_resets_file_index() {
+        use super::super::merge::SeekableIterator;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = vec![
+            build_sst(dir.path(), 1, 0, 10),
+            build_sst(dir.path(), 2, 10, 20),
+            build_sst(dir.path(), 3, 20, 30),
+        ];
+
+        for (lower, upper) in [
+            (None, Some(b"key_000000".as_slice())),
+            (Some(b"key_999999".as_slice()), None),
+        ] {
+            let mut iter = LevelIterator::new(files.clone());
+            // Exhaust forward so file_index == files.len().
+            while iter.next().is_some() {}
+            iter.set_bounds(lower, upper);
+
+            iter.seek_to_last();
+            assert!(iter.current().is_none());
+
+            FILES_FILTERED.with(|n| n.set(0));
+            assert!(iter.prev().is_none());
+            assert_eq!(
+                FILES_FILTERED.with(|n| n.get()),
+                0,
+                "prev() after an exhausted seek_to_last() must not re-scan files"
+            );
+        }
     }
 }
