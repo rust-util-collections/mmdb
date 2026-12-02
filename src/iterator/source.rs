@@ -316,6 +316,7 @@ impl IterSource {
                     *pos += 1;
                     true
                 } else {
+                    *pos = 0;
                     false
                 }
             }
@@ -449,6 +450,8 @@ impl IterSource {
                     self.has_peeked = true;
                     self.value_materialized = true;
                     *pos += 1;
+                } else {
+                    *pos = 0;
                 }
             }
             IterSourceInner::Memtable { iter } => {
@@ -536,6 +539,8 @@ impl IterSource {
                     self.has_peeked = true;
                     self.value_materialized = true;
                     *pos += 1;
+                } else {
+                    *pos = 0;
                 }
             }
             IterSourceInner::Memtable { iter } => {
@@ -582,5 +587,41 @@ impl IterSource {
     pub fn skip_peeked(&mut self) {
         self.has_peeked = false;
         self.value_materialized = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vec_seek_for_prev_miss_and_backward_exhaustion_reset_position() {
+        let mut src = IterSource::new(vec![
+            (b"b".to_vec(), b"1".to_vec()),
+            (b"c".to_vec(), b"2".to_vec()),
+        ]);
+
+        src.seek_to_last_impl();
+        assert_eq!(src.peek_key_only(), Some(b"c".as_slice()));
+
+        src.seek_for_prev_to(b"a", &|x: &[u8], y: &[u8]| x.cmp(y));
+        assert!(!src.has_peeked);
+        assert!(
+            !src.prev_advance(),
+            "prev_advance after a missed seek_for_prev_to must stay exhausted"
+        );
+
+        src.seek_to_first_impl();
+        assert_eq!(src.peek_key_only(), Some(b"b".as_slice()));
+
+        src.seek_for_prev_to(b"a", &|x: &[u8], y: &[u8]| x.cmp(y));
+        assert!(!src.has_peeked);
+        assert_eq!(src.peek_key_only(), Some(b"b".as_slice()));
+
+        // Exhausting backward past index 0 also resets `pos` to 0.
+        src.seek_to_first_impl();
+        assert!(!src.prev_advance());
+        assert!(!src.prev_advance());
+        assert_eq!(src.peek_key_only(), Some(b"b".as_slice()));
     }
 }
