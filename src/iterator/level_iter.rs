@@ -56,6 +56,11 @@ enum FileFilter {
 thread_local! {
     /// Files checked against the range and prefix filters on this thread.
     static FILES_FILTERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Repositioning calls made through [`LevelIterator::seek_to`] on this
+    /// thread. Tests use it to prove a merging step that already exhausted a
+    /// source does not fall back to a redundant seek (and disk read).
+    pub(crate) static SEEK_TO_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 pub struct LevelIterator {
@@ -193,6 +198,8 @@ impl LevelIterator {
 
     /// Seek to the first entry >= target.
     fn seek_impl(&mut self, target: &[u8]) {
+        #[cfg(test)]
+        SEEK_TO_CALLS.with(|n| n.set(n.get() + 1));
         if self.latch_current_error_and_check() {
             return;
         }

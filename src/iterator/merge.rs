@@ -503,7 +503,11 @@ impl<C: KeyComparator> MergingIterator<C> {
                         // The fallback seek below would clear the failure.
                         return;
                     } else {
-                        break; // exhausted
+                        // Clean exhaustion: no later entry exists, so a
+                        // fallback seek could only re-open and re-read the
+                        // source (mirrors the single-source path above).
+                        reached = true;
+                        break;
                     }
                     if stepped >= MAX_STEPS {
                         break;
@@ -1068,5 +1072,114 @@ mod tests {
         );
         assert!(m3.error().is_some());
         assert!(m3.next_entry().is_none());
+    }
+
+    /// Regression: multi-source incremental stepping treated a cleanly
+    /// exhausted source as "not yet at target" and ran a full `seek_to`,
+    /// re-opening and re-reading an SST whose entries had just been consumed.
+    /// With `fill_cache = false` that is an extra storage read; the
+    /// single-source path already stops without the fallback seek. The source
+    /// keeps a key past its iteration upper bound so the redundant seek cannot
+    /// be rejected from file metadata alone: it must actually read a block.
+    #[test]
+    fn seek_opt_does_not_reseek_a_source_that_stepped_to_exhaustion() {
+        use std::sync::Arc;
+
+        use crate::iterator::level_iter::{LevelIterator, SEEK_TO_CALLS};
+        use crate::manifest::version::TableFile;
+        use crate::manifest::version_edit::FileMetaData;
+        use crate::sst::table_builder::{TableBuildOptions, TableBuilder};
+        use crate::sst::table_reader::{AFTER_BLOCK_READ, TableReader};
+        use crate::types::{InternalKey, ValueType, compare_internal_key};
+
+        fn build_level(
+            dir: &std::path::Path,
+            number: u64,
+            keys: &[&[u8]],
+            upper: Option<&[u8]>,
+        ) -> IterSource {
+            let path = dir.join(format!("{number:06}.sst"));
+            let mut builder = TableBuilder::new(
+                &path,
+                TableBuildOptions {
+                    bloom_bits_per_key: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut smallest = Vec::new();
+            let mut largest = Vec::new();
+            for (index, key) in keys.iter().enumerate() {
+                let ikey = InternalKey::new(key, 10, ValueType::Value);
+                if index == 0 {
+                    smallest = ikey.as_bytes().to_vec();
+                }
+                largest = ikey.as_bytes().to_vec();
+                builder.add(ikey.as_bytes(), b"v").unwrap();
+            }
+            builder.finish().unwrap();
+            let file_size = std::fs::metadata(&path).unwrap().len();
+            let reader = Arc::new(TableReader::open(&path).unwrap());
+            let mut level = LevelIterator::new(vec![TableFile {
+                meta: FileMetaData {
+                    number,
+                    file_size,
+                    smallest_key: smallest,
+                    largest_key: largest,
+                    has_range_deletions: false,
+                },
+                reader,
+            }])
+            .with_fill_cache(false);
+            if let Some(upper) = upper {
+                level = level.with_range_hints(None, Some(upper.to_vec()));
+            }
+            IterSource::from_level_iter(level)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        // Source A runs out one step into the incremental advance: its bound
+        // excludes `y`, but its file metadata still spans past the target, so
+        // a fallback seek would have to read a data block. Source B reaches
+        // the target within the step budget either way.
+        let sources = vec![
+            build_level(dir.path(), 1, &[b"a", b"b", b"y"], Some(b"x")),
+            build_level(dir.path(), 2, &[b"c", b"d", b"e"], None),
+        ];
+        let mut merger = MergingIterator::new(sources, compare_internal_key);
+        assert_eq!(
+            merger.next_entry().unwrap().0,
+            InternalKey::new(b"a", 10, ValueType::Value).as_bytes()
+        );
+
+        let extra_block_reads = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let counter = std::rc::Rc::clone(&extra_block_reads);
+        AFTER_BLOCK_READ.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || counter.set(counter.get() + 1)));
+        });
+        SEEK_TO_CALLS.with(|n| n.set(0));
+        merger.seek_opt(
+            InternalKey::new(b"d", 10, ValueType::Value).as_bytes(),
+            true,
+        );
+        let block_reads = extra_block_reads.get();
+        AFTER_BLOCK_READ.with(|hook| hook.borrow_mut().take());
+        let fallback_seeks = SEEK_TO_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            (fallback_seeks, block_reads),
+            (0, 0),
+            "stepping into clean exhaustion must not fall back to a seek \
+             (fallback seeks, extra block reads)"
+        );
+        assert!(!merger.has_failed());
+        assert_eq!(
+            merger.next_entry().unwrap().0,
+            InternalKey::new(b"d", 10, ValueType::Value).as_bytes()
+        );
+        assert_eq!(
+            merger.next_entry().unwrap().0,
+            InternalKey::new(b"e", 10, ValueType::Value).as_bytes()
+        );
+        assert!(merger.next_entry().is_none());
     }
 }
