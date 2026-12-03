@@ -1,6 +1,6 @@
 # Storage-Engine Review Findings
 
-> Maintained by `$x-fix`, `$x-commit` and `$x-overhaul`. Forms and severities: `docs/ai/review-core.md`.
+> Maintained by `$x-review`, `$x-fix`, `$x-commit` and `$x-overhaul`. Forms and severities: `docs/ai/review-core.md`.
 >
 > Severities: CRITICAL, HIGH, MEDIUM, LOW.
 >
@@ -12,7 +12,7 @@
 
 ## Open
 
-None.
+*None.*
 
 ---
 
@@ -39,25 +39,35 @@ None.
 - **Claim**: With keys `a,b,c,d,e`, passing an iterator positioned by `seek_to_last(); prev()` to `BidiIterator::lazy`, consuming `e,d` through `next_back()`, then calling `next()` should return `c,b,a` rather than `None`.
 - **Reason**: `lazy` preserves the input iterator's remaining forward entries. After this positioning, the current key is `d` and direct forward collection returns `d,e`. Consuming both from the back exhausts that range; `c,b,a` are outside it. For an unpositioned iterator, consuming `e,d` from the back leaves `a,b,c` in forward order. Public integration tests `test_bidi_reverse_primed_preserves_remaining_entries` and `test_bidi_backward_then_forward_reads_remaining_in_order` cover both cases; the reverse-primed case checks every two-read direction combination against the directly collected sequence in memtable and flushed/compacted storage.
 
+---
+
 ### SST: an index separator that is a range-deletion key makes point lookups miss a visible entry
 - **Where**: `src/sst/table_builder.rs` (`shorten_separator`), `src/sst/table_reader/mod.rs` (`point_value_with_probe`, `partition_point_index_leaf`)
 - **Claim**: An index separator encoded with `ValueType::RangeDeletion` can exceed a visible data key in its block or skip a block that holds the target.
 - **Reason**: `RangeDeletion` entries route directly to `add_range_fragment` without touching `data_block`, and `shorten_separator` emits `InternalKey::new(&prefix, MAX_SEQUENCE_NUMBER, ValueType::RangeDeletion)` only when `lo < prefix < hi` strictly as user keys (equal-user-key boundaries retain the full unshortened `last_key`). Thus `last_key < separator < next_first_key` holds in internal-key order without crossing any data key's user key, and `ReadState::point_lookup` folds covering range tombstones independently via `covering_sequence`.
+
+---
 
 ### write path: `close`/`compact_range`/stop-drain holding `write_queue` across install can deadlock a group-commit leader
 - **Where**: `src/db.rs` (`acquire_write_barrier`, `release_write_leadership`, `maybe_throttle_writes`, `prune_settled_dead_keys`)
 - **Claim**: A barrier waiting for a leader holds `write_queue` across that wait, preventing the leader from finishing, or re-enters the mutex during pruning.
 - **Reason**: The barrier releases the mutex in `write_cv.wait`. The leader clears `leader_active` under the mutex and notifies waiting barriers. Throttling runs before enqueue, and the flush, compaction and group-completion paths release their write guards before pruning.
 
+---
+
 ### WAL: `WalWriter` needs a `Drop` impl to avoid losing buffered records
 - **Where**: `src/wal/writer.rs`
 - **Claim**: `BufWriter` discards its buffer on drop, so a `WalWriter` dropped without an explicit flush silently loses up to one buffer of records.
 - **Reason**: `std::io::BufWriter` attempts to flush its buffer on drop and ignores errors. For WAL-enabled batches processed by a write group, the explicit flush or sync establishes the acknowledgement boundary. Increasing the buffer capacity preserves this behavior.
 
+---
+
 ### memtable: range tombstones evade `approximate_size` accounting
 - **Where**: `src/memtable/mod.rs`, `src/types.rs`
 - **Claim**: valid `delete_range(begin, end)` entries with `begin < end` are nearly free in `approximate_size()`, so their volume never triggers a flush.
 - **Reason**: Valid range deletions charge arena slabs, the raw range vector, endpoint bytes, and tombstone-index heap (`tombstone_index_bytes`) across `MemTable::put`, `put_batch`, and frozen fragmentation. Those charges accumulate toward rotation.
+
+---
 
 ### write path: group-commit queue depth is unbounded
 - **Where**: `src/db.rs` (`WriteQueueState`)
