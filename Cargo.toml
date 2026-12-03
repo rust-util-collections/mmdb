@@ -1,6 +1,6 @@
 [package]
 name = "mmdb"
-version = "6.0.7"
+version = "6.0.8"
 edition = "2024"
 description = "The storage engine behind vsdb — an embedded Rust LSM-tree key-value store"
 license = "MIT"
