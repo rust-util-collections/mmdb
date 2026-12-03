@@ -253,11 +253,16 @@ pub struct WriteReport {
     pub group_id: u64,
     /// Number of batches admitted and applied in this write group (`0` for an empty batch).
     pub group_size: usize,
-    /// `true` when this caller drove the group commit (or is the sole admitted
-    /// batch representative when a `WalFence` drove the group; `false` for
-    /// followers and empty no-op batches). When only a subset of writers opt
-    /// into [`DB::write_with_report`], deduplicate shared `wal_sync` timings by
-    /// `group_id` rather than relying on `is_leader` alone.
+    /// `true` when this report's request is the group's report leader: the
+    /// group driver's own batch when that batch was admitted, otherwise the
+    /// first admitted batch in the group. A `WalFence` driver (which carries
+    /// no batch) and a driver batch rejected by `no_slowdown` capacity checks
+    /// or the group admission budgets therefore mark the group's first
+    /// admitted batch as leader. `false` for other admitted follower batches
+    /// and for empty no-op batches, which bypass group commit. When only a
+    /// subset of writers opt into [`DB::write_with_report`], deduplicate
+    /// shared `wal_sync` timings by `group_id` rather than relying on
+    /// `is_leader` alone.
     pub is_leader: bool,
     /// Highest sequence number assigned to this caller's batch, or the
     /// current committed sequence for an empty batch.

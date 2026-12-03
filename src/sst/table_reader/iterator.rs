@@ -1169,6 +1169,12 @@ impl TableIterator {
                 self.index_pos = usize::MAX;
                 return false;
             }
+            // The directory stores each partition's last separator, not the
+            // successor's first key, so a current separator below `upper`
+            // does not prove the successor is out of range. Load its index
+            // leaf; its first-key check stops the scan on or past `upper`.
+            // A read or CRC failure there stays latched rather than being
+            // reported as clean exhaustion.
             self.select_partition(part + 1);
         }
     }
