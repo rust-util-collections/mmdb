@@ -28,7 +28,7 @@ design changes. Workflows that create commits also use the commit protocol.
 
 `$x-review` and `$x-overhaul` take one optional scope and nothing else. Read
 the scope from the user's invocation text; empty means the latest commit.
-Reject unknown tokens, multiple scopes, and `--fix` rather than guessing.
+Reject options, unknown revisions and multiple scopes.
 
 | Input | Scope |
 |-------|-------|
@@ -43,14 +43,16 @@ Reject unknown tokens, multiple scopes, and `--fix` rather than guessing.
 Freeze resolved commits at invocation start. Quote revisions, reject option-like
 tokens, and place pathspecs after `--`. Compare a single commit (including the
 empty default) against its first parent, or the empty tree for a root commit.
-Validate `HEAD~N` for numeric counts; clarify if an all-digit token also
+For a positive count N, verify that the first-parent history has at least N commits.
+Use the empty tree when the oldest selected commit is the root. Otherwise use
+`HEAD~N` as the base; clarify if an all-digit token also
 resolves as a commit hash. Reject invalid or out-of-range counts rather than
 broadening scope.
 
 Historical scopes fix only defects rooted in that diff that remain present at
 `HEAD`. That includes an incomplete fix: a sibling path that breaks the same
-invariant a reviewed `fix(...)` commit establishes. Record independent variants
-found outside the frozen scope as `Open` instead of fixing them. Empty is never
+invariant a reviewed `fix(...)` commit establishes. Report independent variants outside the frozen scope separately. A repair
+workflow may record an actionable variant under `Open` for later work. Empty is never
 the full repository; full repository requires `all`.
 
 ## Supported architectures
@@ -177,10 +179,8 @@ passing gate.
 | `Rejected` | Material claim disproven by code or tests (no severity label; omit routine noise) |
 | *omit* | Feature request, documented contract, or pure style preference |
 
-`$x-review` may add or prune `Open`, add `Rejected`, move a stale `Won't Fix`
-to `Open` or `Rejected`, and delete entries shown never to have been defects. During review,
-the sole reason to add a new `Won't Fix` is a confirmed defect confined to
-unsupported architectures. Cost and regression-risk decisions remain with
+A standalone review reports the recommended disposition. When updating the
+registry, record a defect confined to unsupported architectures under `Won't Fix`. Cost and regression-risk decisions remain with
 `$x-fix` and `$x-overhaul` during fix triage. Never relabel an active defect merely to empty
 `Open`. Formats and severities follow `review-core.md`, with no dates or "last
 reviewed" markers.

@@ -1,10 +1,10 @@
 # Storage-Engine Review Findings
 
-> Maintained by `$x-review`, `$x-fix`, and `$x-overhaul`. Forms and severities: `docs/ai/review-core.md`.
+> Maintained by `$x-fix`, `$x-commit` and `$x-overhaul`. Forms and severities: `docs/ai/review-core.md`.
 >
 > Severities: CRITICAL, HIGH, MEDIUM, LOW.
 >
-> **Won't Fix** records confirmed defects accepted under the [disposition rules](ai/workflow-policy.md#5-finding-dispositions). During review, record defects confined to unsupported architectures here with the affected target and evidence. Re-check entries when their code or assumptions change and during full audits.
+> **Won't Fix** records confirmed defects accepted under the [disposition rules](ai/workflow-policy.md#5-finding-dispositions). When updating the registry, record defects confined to unsupported architectures here with the affected target and evidence. Re-check entries when their code or assumptions change and during full audits.
 >
 > **Rejected** is a disproven claim, not a deferred defect. Re-check it only when its cited code or invariant changes.
 >

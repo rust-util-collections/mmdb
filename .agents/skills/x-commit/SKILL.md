@@ -1,65 +1,61 @@
 ---
 name: x-commit
-description: Explicitly invoke $x-commit to review intended MMDB worktree changes, fix confirmed issues, validate and commit locally without a version bump.
+description: Validate intended worktree changes and create atomic local commits. Use only when the user explicitly invokes $x-commit.
 ---
 
-# Self-Reviewing Commit for MMDB
+# Commit intended changes
 
-Review the intended worktree changes, fix confirmed defects, validate, and
-create new atomic local commits. Do not push, bump, or tag unless the user
-explicitly requests it.
+Resolve all paths from the Git top level; Markdown links are relative to this
+file. Read the invocation arguments from the user prompt.
+
+Validate and commit the selected changes locally. Follow the repository's
+release policy for any required version update or local tag.
+
+Registry path: `docs/audit.md` unless the project instructions name another.
+
+## Input
+
+Optional Git pathspecs from the user prompt. Given pathspecs → only matching
+changes are candidates and everything else is baseline. Empty → all intended
+changes. Reject option-like input and unknown flags; place pathspecs after `--`
+when running Git commands. An unmatched pathspec selects nothing. A summary
+supplied in ordinary prompt text describes the intended commit. Keep explicit
+path restrictions even when the user also supplies a summary.
 
 ## Preflight
 
-Run `git status --short --branch` and `git rev-parse HEAD` before editing.
-Apply the shared workflow policy and freeze the owned paths and commit units
-in the ledger. [Preflight](../../../docs/ai/workflow-policy.md#1-preflight) ·
-[Invocation ledger](../../../docs/ai/commit-protocol.md#invocation-ledger)
+Run `git status --short --branch` and record the staged, unstaged, and
+untracked baseline plus the starting `HEAD` and the current version. Identify
+owned paths and hunks; preserve staged boundaries and unrelated work. If
+nothing is intended and no version step is owed, report that and stop.
 
 ## Protocol
 
-### 1. Scope
+1. **Freeze units.** Split the intended diff into coherent units by root cause
+   or behavior, each with its tests and documentation. Freeze each unit's
+   paths and hunks before editing.
+2. **Review each unit.** Read full implementations, callers, and the owning
+   contracts. Check invariants, boundary and failure paths, concurrency and
+   global state, feature isolation, and public or persisted compatibility.
+   Refute candidates against the evidence before acting; merge same-root
+   findings.
+3. **Defer repairs.** Report confirmed defects with their locations
+   and leave the affected unit for repair. Where a registry exists, record an
+   actionable finding according to its rules. Continue with independent units.
+4. **Validate.** Run the repository's formatting, lint, build, and test
+   gates for the affected surface. Validate in a disposable worktree when
+   other dirty baseline could affect the result. Format only owned files.
+5. **Commit.** Stage exact paths or hunks, inspect `git diff --cached`
+   (including `--check`), and commit with the repository's configured identity
+   and message style. One root cause per commit. Preserve unrelated staged hunks:
+   use an isolated index or worktree if other changes are already staged.
+   When overlap cannot be separated safely, leave it untouched, report it, and
+   continue with independent units.
+6. **Finalize.** Review the aggregate diff once, then complete the owed version
+   or release step under the repository's policy. Reuse unchanged-state
+   results; a composing `$x-overhaul` owns finalization for its invocation.
 
-1. Inspect `git status --short`, full diffs, and user-intended untracked
-   source/test files and explicitly requested untracked documentation (`git diff HEAD` misses untracked files). Leave untracked
-   design drafts or scratch notes untouched unless
-   the user asked to commit them.
-2. Nothing intended → report "nothing to commit" and stop.
-3. Freeze owned paths before edits. Stage only that set plus this invocation's
-   in-unit fix and rustfmt paths.
-4. Split units by independent issue, root cause, or behavior change; keep
-   matching tests, docs, and any resolved `docs/audit.md` hunk with the unit.
-   Preserve a pre-staged boundary unless the user asks to reorganize it.
-5. Unrelated baseline overlap in the same hunk, or unstaged edits on a staged
-   file that invalidate worktree Cargo checks → stop and report without
-   `stash`, `restore`, or absorbing unowned lines.
+## Report
 
-### 2. Review and fix (per unit)
-
-For documentation and skill changes, use the [documentation map](../../../docs/ai/review-core.md#documentation-map)
-and the [per-unit validation rules](../../../docs/ai/commit-protocol.md#per-unit-validate-and-commit).
-For code, trace the complete changed operation and error or cleanup path.
-Select the relevant [storage contract checks](../../../docs/ai/review-core.md#storage-contract-checks)
-and subsystem guide. A change in a benchmark driver or validator needs
-verification against its input, marker for the measured path and output metric.
-Fix confirmed defects in the owned unit and cover behavior changes with a
-focused regression test. Report a baseline overlap before editing unowned lines.
-
-Reads may run in parallel; edits and commits are strictly sequential.
-
-### 3. Validate and commit
-
-Follow `commit-protocol.md` per-unit validation and staging for each unit.
-Do not amend prior commits unless the user explicitly requests it.
-
-### 4. Gate
-
-After the last behavior commit, run the Final repository gate in
-`commit-protocol.md` once (skip for docs-only commits). Fix any gate regression
-in a new atomic commit and re-run the gate. No version bump or tag.
-
-## Output
-
-Report committed files and subsystems, defects fixed during review, executed
-validation commands, new commit hashes and subjects, and untouched baseline
-paths.
+Scope, units held for repair, validation run, compatibility impact, commit hashes and
+subjects, version outcome, and the baseline left untouched.

@@ -24,8 +24,8 @@ are separate developer-tooling actions with their own runtime controls.
 MMDB guarantees correct behavior on 64-bit ARM (AArch64, `aarch64`) and
 64-bit x86 (`x86_64`), using a 64-bit ABI. Other architectures are outside
 the project’s tested correctness guarantee.
-Record confirmed defects confined to other architectures, including 32-bit
-targets, under `Won't Fix` in [the audit registry](docs/audit.md#wont-fix).
+When maintaining the registry, record confirmed defects confined to other
+architectures, including 32-bit targets, under `Won't Fix` in [the audit registry](docs/audit.md#wont-fix).
 A defect that also affects a supported target follows normal review and fix triage.
 
 ## Build & Test
@@ -78,10 +78,11 @@ commands explicitly. Each skill's `agents/openai.yaml` preserves explicit-only
 selection with `allow_implicit_invocation: false`.
 
 - [`$x-tidy-docs`](.agents/skills/x-tidy-docs/SKILL.md) — tidy all project documentation or the specified paths in the working tree
-- [`$x-review`](.agents/skills/x-review/SKILL.md) — review a scope (default: latest commit). Updates `docs/audit.md` only
+- [`$x-review`](.agents/skills/x-review/SKILL.md) — review a scope (default: latest commit) and report findings in the response
 - [`$x-fix`](.agents/skills/x-fix/SKILL.md) — resolve Open findings, one validated commit each. No version bump
 - [`$x-commit`](.agents/skills/x-commit/SKILL.md) — review and commit the current worktree. No version bump
-- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — same scopes as `$x-review` (empty = latest commit; `all` = full repo), then check documentation, review code, prove each fix with a test that fails before it, sweep sibling variants, and create atomic local commits. When shipped library changes qualify for a patch bump, bump once and tag the version commit locally. Push or open a PR only when the user explicitly requests it.
+- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — same scopes as `$x-review` (empty = latest commit; `all` = full repo), then reconcile documentation, review code, prove each fix with a test that fails before it, sweep sibling variants, and create atomic local commits. When shipped library changes qualify for a patch bump, bump once and tag the version commit locally. Push or open a PR only when the user explicitly requests it.
+- [`$x-tidy-code`](.agents/skills/x-tidy-code/SKILL.md) — merge duplicated and redundant code into its owner without changing behavior; no commit
 
 Project skills follow [workflow-policy.md](docs/ai/workflow-policy.md):
 specify local storage operations, invariants, and expected vs observed results,
@@ -97,7 +98,7 @@ Supporting docs (`docs/ai/`):
 - [false-positive-guide.md](docs/ai/false-positive-guide.md) — check existing guarantees before recording findings
 - [commit-protocol.md](docs/ai/commit-protocol.md) — validate → commit → version bump → local version tag
 
-The [audit registry](docs/audit.md) is maintained by `$x-review`, `$x-fix`, and `$x-overhaul`. Open is actionable; Won't Fix is an accepted defect; Rejected is a disproven claim.
+The [audit registry](docs/audit.md) is maintained by `$x-fix`, `$x-commit`, and `$x-overhaul`. Open is actionable; Won't Fix is an accepted defect; Rejected is a disproven claim.
 
 ## Conventions
 
