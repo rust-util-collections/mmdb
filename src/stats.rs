@@ -47,8 +47,6 @@ impl ReaderStatsShard {
 /// same stripe still share its cache line.
 #[repr(C)]
 pub struct DbStats {
-    #[cfg(feature = "bench-metrics")]
-    pub(crate) l0_profile: parking_lot::Mutex<crate::compaction::profile::L0CompactionProfile>,
     /// Total bytes written by the user.
     pub bytes_written: AtomicU64,
     _pad_write: [u8; 56],
@@ -66,13 +64,16 @@ pub struct DbStats {
     read_compaction_samples: AtomicU64,
     /// Per-level read sample counters.
     pub read_level_samples: [AtomicU64; MAX_LEVELS],
+    /// Background compaction diagnostics. Keep this after the per-thread
+    /// counters: with `bench-metrics` it must not share a cache line with
+    /// `bytes_written` or a reader shard.
+    #[cfg(feature = "bench-metrics")]
+    pub(crate) l0_profile: parking_lot::Mutex<crate::compaction::profile::L0CompactionProfile>,
 }
 
 impl DbStats {
     pub fn new() -> Self {
         Self {
-            #[cfg(feature = "bench-metrics")]
-            l0_profile: Default::default(),
             bytes_written: AtomicU64::new(0),
             _pad_write: [0; 56],
             reader_shards: std::array::from_fn(|_| ReaderStatsShard::new()),
@@ -81,6 +82,8 @@ impl DbStats {
             flushes_completed: AtomicU64::new(0),
             read_compaction_samples: AtomicU64::new(0),
             read_level_samples: std::array::from_fn(|_| AtomicU64::new(0)),
+            #[cfg(feature = "bench-metrics")]
+            l0_profile: Default::default(),
         }
     }
 
@@ -240,6 +243,28 @@ mod tests {
         assert_eq!(stats.bytes_read(), expected_bytes);
         assert_eq!(stats.block_cache_misses(), expected_misses);
         assert_eq!(stats.block_cache_hits(), expected_hits);
+    }
+
+    #[test]
+    fn hot_writer_and_background_counters_use_separate_cache_lines() {
+        // `_pad_write` assumes `bytes_written` owns its own first cache line;
+        // a feature-gated field declared before it would shift the writer and
+        // reader counters into the background profile's line.
+        let writer = std::mem::offset_of!(DbStats, bytes_written);
+        assert_eq!(writer % 64, 0);
+        assert_eq!(std::mem::offset_of!(DbStats, reader_shards) % 64, 0);
+        #[cfg(feature = "bench-metrics")]
+        {
+            let profile = std::mem::offset_of!(DbStats, l0_profile);
+            let profile_len = std::mem::size_of::<
+                parking_lot::Mutex<crate::compaction::profile::L0CompactionProfile>,
+            >();
+            assert!(
+                profile / 64 != writer / 64
+                    && (writer + 64 <= profile || profile + profile_len <= writer),
+                "background L0 profile shares a cache line with the writer counter"
+            );
+        }
     }
 
     #[test]
