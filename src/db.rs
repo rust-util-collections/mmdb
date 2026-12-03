@@ -503,6 +503,8 @@ enum RewriteMode<'a> {
         has_bg_error: &'a AtomicBool,
         manifest_poisoned: &'a AtomicBool,
         on_error: &'a dyn Fn(&Error),
+        /// Non-locking fail-stop publisher used while a panic unwinds.
+        on_panic: &'a dyn Fn(String),
     },
 }
 
@@ -574,6 +576,36 @@ impl LevelRewrite<'_> {
                     });
                 }
                 let mut claimed = self.claims.lock();
+                // The lock-free pre-check above can race a failing worker
+                // that publishes fail-stop without `inner` and then releases
+                // its claim. Re-check under the claim lock, which
+                // synchronizes with that release, before picking the
+                // released inputs again.
+                match self.mode {
+                    RewriteMode::Foreground(read) => {
+                        if let Some(fatal) = read.fail_stop_error() {
+                            return Err(fatal);
+                        }
+                    }
+                    RewriteMode::Background {
+                        shutdown,
+                        has_bg_error,
+                        manifest_poisoned,
+                        ..
+                    } => {
+                        if has_bg_error.load(Ordering::Acquire)
+                            || manifest_poisoned.load(Ordering::Acquire)
+                        {
+                            return Err(Error::background("database stopped"));
+                        }
+                        if shutdown.load(Ordering::Acquire) {
+                            return Ok(LevelRewriteOutcome {
+                                swept: false,
+                                blocked_by_snapshot: true,
+                            });
+                        }
+                    }
+                }
                 let task = if level == 0 && move_l0 {
                     LeveledCompaction::pick_l0_compaction(&version, &claimed)
                 } else {
@@ -626,6 +658,11 @@ impl LevelRewrite<'_> {
                     claim,
                 )
             };
+            let panic_publisher = match &self.mode {
+                RewriteMode::Background { on_panic, .. } => Some(*on_panic),
+                RewriteMode::Foreground(_) => None,
+            };
+            let _publish_panic = PublishFailStopOnPanic(panic_publisher);
             // The background dead-key sweep may skip an in-place rewrite of a
             // single file when it cannot change the file's logical contents
             // (the filter has no work pending, or a snapshot retains every
@@ -861,6 +898,11 @@ struct CompactionClaims {
     released: Condvar,
     #[cfg(test)]
     waiters: AtomicUsize,
+    /// Runs once on the next pick-phase lock acquisition, before the guard is
+    /// taken. Lets a test publish fail-stop or shutdown exactly while a picker
+    /// is paused between its lock-free check and the claim lock.
+    #[cfg(test)]
+    before_lock: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl CompactionClaims {
@@ -870,12 +912,23 @@ impl CompactionClaims {
             released: Condvar::new(),
             #[cfg(test)]
             waiters: AtomicUsize::new(0),
+            #[cfg(test)]
+            before_lock: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn on_next_lock(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_lock.lock() = Some(Box::new(hook));
     }
 
     /// Lock the claimed-file set. Pick phases insert claims while holding
     /// this guard, atomically with the pick itself.
     fn lock(&self) -> MutexGuard<'_, HashSet<u64>> {
+        #[cfg(test)]
+        if let Some(hook) = self.before_lock.lock().take() {
+            hook();
+        }
         self.files.lock()
     }
 
@@ -924,6 +977,29 @@ struct CompactionClaim {
 impl Drop for CompactionClaim {
     fn drop(&mut self) {
         self.claims.release(&self.numbers);
+    }
+}
+
+/// Fail-stop message published while a background panic unwinds, before the
+/// worker's `catch_unwind` boundary can extract the payload. That boundary
+/// replaces this placeholder with the real panic detail.
+const PANIC_FAIL_STOP_PLACEHOLDER: &str = "compaction thread panicked";
+
+/// Publishes a background fail-stop when a panic unwinds out of a claimed
+/// compaction job. Declare it after the job's `CompactionClaim`: locals drop
+/// in reverse order, so the fail-stop is visible before the claim releases
+/// its inputs and wakes claim waiters. `None` disables it for foreground
+/// rewrites, whose panics propagate to the caller instead of fail-stopping
+/// the handle.
+struct PublishFailStopOnPanic<'a>(Option<&'a dyn Fn(String)>);
+
+impl Drop for PublishFailStopOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking()
+            && let Some(publish) = self.0
+        {
+            publish(PANIC_FAIL_STOP_PLACEHOLDER.to_string());
+        }
     }
 }
 
@@ -1729,6 +1805,22 @@ impl DB {
                                 set_error(msg);
                             }
                         };
+                        // Publish fail-stop while a panic unwinds without
+                        // logging: the outer `catch_unwind` arm extracts the
+                        // payload, logs it once, and upgrades this placeholder
+                        // when no earlier root cause is latched.
+                        let publish_panic = |msg: String| {
+                            bg_error_msg.lock().get_or_insert(msg.clone());
+                            bg_has_error.store(true, Ordering::Release);
+                            bg_flush_queue.fail(Error::background(msg));
+                        };
+
+                        // Declaring a `PublishFailStopOnPanic` after a
+                        // `CompactionClaim` makes a panic in a user filter or
+                        // collector publish fail-stop before the claim releases
+                        // its inputs and wakes claim waiters. The outer
+                        // `catch_unwind` arm then observes an already latched
+                        // error instead of racing a woken drain.
 
                         let should_stop = || {
                             shutdown.load(Ordering::Acquire)
@@ -1837,6 +1929,8 @@ impl DB {
                                                 claims: Arc::clone(&bg_compacting_files),
                                                 numbers: claimed_numbers,
                                             };
+                                            let _publish_panic =
+                                                PublishFailStopOnPanic(Some(&publish_panic));
 
                                             // Phase 2: I/O (no lock held)
                                             let ctx = CompactionContext {
@@ -1992,6 +2086,8 @@ impl DB {
                                                         claims: Arc::clone(&bg_compacting_files),
                                                         numbers: claimed_numbers,
                                                     };
+                                                    let _publish_panic =
+                                                        PublishFailStopOnPanic(Some(&publish_panic));
                                                     let ctx = CompactionContext {
                                                         db_path: &bg_path,
                                                         table_cache: Some(&bg_table_cache),
@@ -2127,6 +2223,7 @@ impl DB {
                                                     has_bg_error: &bg_has_error,
                                                     manifest_poisoned: &bg_manifest_poisoned,
                                                     on_error: &on_sweep_error,
+                                                    on_panic: &publish_panic,
                                                 },
                                             };
                                             let outcome = rewrite
@@ -2203,14 +2300,41 @@ impl DB {
                                     let msg = if let Some(s) =
                                         panic_payload.downcast_ref::<String>()
                                     {
-                                        format!("compaction thread panicked: {}", s)
+                                        format!("{PANIC_FAIL_STOP_PLACEHOLDER}: {s}")
                                     } else if let Some(s) = panic_payload.downcast_ref::<&str>() {
-                                        format!("compaction thread panicked: {}", s)
+                                        format!("{PANIC_FAIL_STOP_PLACEHOLDER}: {s}")
                                     } else {
-                                        "compaction thread panicked with unknown payload"
-                                            .to_string()
+                                        format!(
+                                            "{PANIC_FAIL_STOP_PLACEHOLDER} with unknown payload"
+                                        )
                                     };
-                                    set_error(msg);
+                                    // The unwinding guard already latched a
+                                    // payload-less placeholder before the
+                                    // claim released. Log the panic exactly
+                                    // once, then upgrade only that placeholder:
+                                    // an earlier root-cause error stays first.
+                                    tracing::error!("{}", msg);
+                                    let upgraded = {
+                                        let mut slot = bg_error_msg.lock();
+                                        if slot.as_deref() == Some(PANIC_FAIL_STOP_PLACEHOLDER) {
+                                            *slot = Some(msg.clone());
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if upgraded {
+                                        bg_flush_queue.upgrade_panic_error(
+                                            PANIC_FAIL_STOP_PLACEHOLDER,
+                                            Error::background(msg),
+                                        );
+                                    } else if !bg_has_error.load(Ordering::Acquire) {
+                                        // The panic escaped outside any claimed
+                                        // job, so no guard published it.
+                                        bg_error_msg.lock().get_or_insert(msg.clone());
+                                        bg_has_error.store(true, Ordering::Release);
+                                        bg_flush_queue.fail(Error::background(msg));
+                                    }
                                     break;
                                 }
                             }
@@ -2872,6 +2996,14 @@ impl DB {
                         let claimed_inputs: Vec<_> =
                             all_inputs.iter().map(|tf| tf.meta.number).collect();
                         let mut claimed = self.compacting_files.lock();
+                        // Re-check under the claim lock: a worker that
+                        // published fail-stop without `inner` releases its
+                        // claim before waking us, so this acquisition
+                        // observes the store failure before any input is
+                        // re-claimed or rewritten.
+                        if let Some(fatal) = self.read.fail_stop_error() {
+                            return Err(fatal);
+                        }
                         if claimed_inputs.iter().any(|n| claimed.contains(n)) {
                             drop(claimed);
                             drop(inner);
@@ -4380,6 +4512,12 @@ impl DB {
                 }
                 let version = inner.versions.current();
                 let mut claimed = self.compacting_files.lock();
+                // The pre-check above can race an unlocked fail-stop store
+                // followed by the failing job's claim release. Re-check under
+                // the claim lock before picking those released inputs again.
+                if let Some(fatal) = self.read.fail_stop_error() {
+                    return Err(fatal);
+                }
                 match LeveledCompaction::pick_l0_compaction(&version, &claimed) {
                     Some(task) => {
                         let l0_inputs: Vec<u64> = task
@@ -4441,6 +4579,14 @@ impl DB {
                 claims: Arc::clone(&self.compacting_files),
                 numbers: claimed_numbers,
             };
+            // A write stall blocks writer admission on this job. A panicking
+            // callback must publish fail-stop before the claim releases the
+            // inputs, so no woken drain or worker re-picks and rewrites them.
+            // Opportunistic and explicit foreground drains keep propagating
+            // the panic without fail-stopping the handle.
+            let publish_panic = |msg: String| self.set_bg_error(msg);
+            let _publish_panic = (mode == L0Drain::WriteStall)
+                .then_some(PublishFailStopOnPanic(Some(&publish_panic)));
 
             // Phase 2: I/O (no lock held)
             let ctx = CompactionContext {
@@ -9932,5 +10078,471 @@ mod tests {
         assert_eq!(v2.level_files(1)[0].meta.number, l0_num2);
         assert!(dir2.path().join(format!("{l0_num2:06}.sst")).exists());
         assert_eq!(db2.get(b"m").unwrap().as_deref(), Some(b"val".as_slice()));
+    }
+
+    #[test]
+    fn background_compaction_panic_publishes_fail_stop_before_releasing_claims() {
+        use crate::options::{CompactionFilter, CompactionFilterDecision};
+        use std::sync::mpsc;
+
+        type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+        struct GatedPanicFilter {
+            gate: Mutex<Option<Gate>>,
+        }
+        impl CompactionFilter for GatedPanicFilter {
+            fn filter(&self, _: usize, _: &[u8], _: &[u8]) -> CompactionFilterDecision {
+                if let Some((entered, release)) = self.gate.lock().take() {
+                    entered.send(()).unwrap();
+                    release
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("test never allowed the callback to panic");
+                    panic!("filter panic");
+                }
+                CompactionFilterDecision::Keep
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let stalled = DbOptions {
+            l0_compaction_trigger: usize::MAX,
+            l0_slowdown_trigger: usize::MAX,
+            l0_stop_trigger: usize::MAX,
+            ..Default::default()
+        };
+        {
+            let db = DB::open(stalled.clone(), dir.path()).unwrap();
+            for generation in 0..3 {
+                for i in 0..32u8 {
+                    db.put(&[b'a' + i], &[generation; 64]).unwrap();
+                }
+                db.flush().unwrap();
+            }
+            db.close().unwrap();
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let filter = Arc::new(GatedPanicFilter {
+            gate: Mutex::new(Some((entered_tx, release_rx))),
+        });
+        let db = Arc::new(
+            DB::open(
+                DbOptions {
+                    l0_compaction_trigger: 1,
+                    compaction_filter: Some(filter as Arc<dyn CompactionFilter>),
+                    ..stalled
+                },
+                dir.path(),
+            )
+            .unwrap(),
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("compaction never reached the filter");
+
+        let claimed_at_failure = Arc::new(AtomicBool::new(false));
+        let fail_hook_ran = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&claimed_at_failure);
+        let hook_ran = Arc::clone(&fail_hook_ran);
+        let claims = Arc::clone(&db.compacting_files);
+        db.flush_queue.on_next_fail(move || {
+            observed.store(!claims.lock().is_empty(), Ordering::Release);
+            hook_ran.store(true, Ordering::Release);
+        });
+
+        release_tx.send(()).unwrap();
+        wait_for_compaction_worker(|| {
+            db.compaction_handles
+                .lock()
+                .iter()
+                .all(|handle| handle.is_finished())
+        });
+        assert!(
+            fail_hook_ran.load(Ordering::Acquire),
+            "panic path must publish fail-stop"
+        );
+        let error = db.read.fail_stop_error().unwrap();
+        assert_eq!(
+            error.message(),
+            "compaction thread panicked: filter panic",
+            "fail-stop must preserve the extracted panic payload"
+        );
+        assert_eq!(
+            db.flush_queue
+                .latched_error()
+                .expect("flush queue must latch the fail-stop")
+                .message(),
+            "compaction thread panicked: filter panic",
+            "flush waiters must observe the extracted panic payload"
+        );
+        assert!(
+            claimed_at_failure.load(Ordering::Acquire),
+            "panic path must publish fail-stop before releasing CompactionClaim"
+        );
+        stop_background_workers(&db);
+        assert_eq!(db.close().unwrap_err().kind(), ErrorKind::Background);
+    }
+
+    #[test]
+    fn background_dead_key_sweep_panic_publishes_fail_stop_before_releasing_claims() {
+        use crate::options::{CompactionFilter, CompactionFilterDecision};
+        use std::sync::mpsc;
+
+        type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+        struct GatedPanicFilter {
+            gate: Mutex<Option<Gate>>,
+        }
+        impl CompactionFilter for GatedPanicFilter {
+            fn filter(&self, _: usize, _: &[u8], _: &[u8]) -> CompactionFilterDecision {
+                if let Some((entered, release)) = self.gate.lock().take() {
+                    entered.send(()).unwrap();
+                    release
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("test never allowed the callback to panic");
+                    panic!("sweep filter panic");
+                }
+                CompactionFilterDecision::Keep
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let filter = Arc::new(GatedPanicFilter {
+            gate: Mutex::new(Some((entered_tx, release_rx))),
+        });
+        let db = Arc::new(
+            DB::open(
+                DbOptions {
+                    num_levels: 2,
+                    lazy_delete_compaction_threshold: 1,
+                    l0_compaction_trigger: usize::MAX,
+                    l0_slowdown_trigger: usize::MAX,
+                    l0_stop_trigger: usize::MAX,
+                    compaction_filter: Some(filter as Arc<dyn CompactionFilter>),
+                    ..Default::default()
+                },
+                dir.path(),
+            )
+            .unwrap(),
+        );
+        db.ingest_sorted([(b"a", b"v"), (b"b", b"v")]).unwrap();
+
+        let claimed_at_failure = Arc::new(AtomicBool::new(false));
+        let fail_hook_ran = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&claimed_at_failure);
+        let hook_ran = Arc::clone(&fail_hook_ran);
+        let claims = Arc::clone(&db.compacting_files);
+        db.flush_queue.on_next_fail(move || {
+            observed.store(!claims.lock().is_empty(), Ordering::Release);
+            hook_ran.store(true, Ordering::Release);
+        });
+
+        db.lazy_delete(b"missing");
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dead-key sweep never reached the filter");
+
+        release_tx.send(()).unwrap();
+        wait_for_compaction_worker(|| {
+            db.compaction_handles
+                .lock()
+                .iter()
+                .all(|handle| handle.is_finished())
+        });
+        assert!(
+            fail_hook_ran.load(Ordering::Acquire),
+            "sweep panic must publish fail-stop"
+        );
+        let error = db.read.fail_stop_error().unwrap();
+        assert_eq!(
+            error.message(),
+            "compaction thread panicked: sweep filter panic",
+            "sweep fail-stop must preserve the extracted panic payload"
+        );
+        assert_eq!(
+            db.flush_queue
+                .latched_error()
+                .expect("flush queue must latch the fail-stop")
+                .message(),
+            "compaction thread panicked: sweep filter panic"
+        );
+        assert!(
+            claimed_at_failure.load(Ordering::Acquire),
+            "sweep panic must publish fail-stop before releasing CompactionClaim"
+        );
+        stop_background_workers(&db);
+        assert_eq!(db.close().unwrap_err().kind(), ErrorKind::Background);
+    }
+
+    #[test]
+    fn background_compaction_panic_does_not_overwrite_earlier_root_cause() {
+        use crate::options::{CompactionFilter, CompactionFilterDecision};
+        use std::sync::mpsc;
+
+        type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+        struct GatedPanicFilter {
+            gate: Mutex<Option<Gate>>,
+        }
+        impl CompactionFilter for GatedPanicFilter {
+            fn filter(&self, _: usize, _: &[u8], _: &[u8]) -> CompactionFilterDecision {
+                if let Some((entered, release)) = self.gate.lock().take() {
+                    entered.send(()).unwrap();
+                    release
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("test never allowed the callback to panic");
+                    panic!("late filter panic");
+                }
+                CompactionFilterDecision::Keep
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let stalled = DbOptions {
+            l0_compaction_trigger: usize::MAX,
+            l0_slowdown_trigger: usize::MAX,
+            l0_stop_trigger: usize::MAX,
+            ..Default::default()
+        };
+        {
+            let db = DB::open(stalled.clone(), dir.path()).unwrap();
+            for generation in 0..3 {
+                for i in 0..32u8 {
+                    db.put(&[b'a' + i], &[generation; 64]).unwrap();
+                }
+                db.flush().unwrap();
+            }
+            db.close().unwrap();
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let filter = Arc::new(GatedPanicFilter {
+            gate: Mutex::new(Some((entered_tx, release_rx))),
+        });
+        let db = Arc::new(
+            DB::open(
+                DbOptions {
+                    l0_compaction_trigger: 1,
+                    compaction_filter: Some(filter as Arc<dyn CompactionFilter>),
+                    ..stalled
+                },
+                dir.path(),
+            )
+            .unwrap(),
+        );
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("compaction never reached the filter");
+
+        db.set_bg_error("root cause error".to_string());
+        release_tx.send(()).unwrap();
+        wait_for_compaction_worker(|| {
+            db.compaction_handles
+                .lock()
+                .iter()
+                .all(|handle| handle.is_finished())
+        });
+        assert_eq!(
+            db.read.fail_stop_error().unwrap().message(),
+            "root cause error",
+            "a later panic must not overwrite the first root cause"
+        );
+        assert_eq!(
+            db.flush_queue
+                .latched_error()
+                .expect("root cause must stay latched")
+                .message(),
+            "root cause error"
+        );
+        stop_background_workers(&db);
+        assert_eq!(db.close().unwrap_err().kind(), ErrorKind::Background);
+    }
+
+    fn publish_fail_stop_on_next_claim_lock(db: &DB) {
+        let read = Arc::clone(&db.read);
+        let queue = Arc::clone(&db.flush_queue);
+        db.compacting_files.on_next_lock(move || {
+            read.bg_error
+                .lock()
+                .get_or_insert("injected fail-stop".to_string());
+            read.has_bg_error.store(true, Ordering::Release);
+            queue.fail(Error::background("injected fail-stop"));
+        });
+    }
+
+    fn open_picker_test_db(dir: &Path) -> DB {
+        struct KeepFilter;
+        impl CompactionFilter for KeepFilter {
+            fn filter(&self, _: usize, _: &[u8], _: &[u8]) -> CompactionFilterDecision {
+                CompactionFilterDecision::Keep
+            }
+        }
+
+        let db = DB::open(
+            DbOptions {
+                num_levels: 2,
+                l0_compaction_trigger: usize::MAX,
+                l0_slowdown_trigger: usize::MAX,
+                l0_stop_trigger: usize::MAX,
+                compaction_filter: Some(Arc::new(KeepFilter)),
+                ..Default::default()
+            },
+            dir,
+        )
+        .unwrap();
+        stop_background_workers(&db);
+        db
+    }
+
+    #[test]
+    fn drain_l0_rechecks_fail_stop_after_taking_the_claim_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_picker_test_db(dir.path());
+        publish_fail_stop_on_next_claim_lock(&db);
+        let err = db.drain_l0(L0Drain::WaitForClaims).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Background);
+        assert!(err.message().contains("injected fail-stop"));
+        assert_eq!(db.close().unwrap_err().kind(), ErrorKind::Background);
+    }
+
+    #[test]
+    fn compact_range_rechecks_fail_stop_after_taking_the_claim_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_picker_test_db(dir.path());
+        db.put(b"a", b"v").unwrap();
+        db.flush_generation().unwrap();
+        publish_fail_stop_on_next_claim_lock(&db);
+        let err = db.compact_range(Some(b"a"), Some(b"z")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Background);
+        assert_eq!(
+            db.read
+                .stats
+                .compaction_bytes_written
+                .load(Ordering::Relaxed),
+            0,
+            "compact_range ran I/O after observing the fail-stop"
+        );
+        assert_eq!(db.close().unwrap_err().kind(), ErrorKind::Background);
+    }
+
+    #[test]
+    fn level_rewrite_rechecks_fail_stop_after_taking_the_claim_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_picker_test_db(dir.path());
+        publish_fail_stop_on_next_claim_lock(&db);
+        let ctx = CompactionContext {
+            db_path: &db.storage_path,
+            table_cache: Some(&db.table_cache),
+            dir_sync: &db.dir_sync,
+            manifest_poisoned: &db.read.manifest_poisoned,
+            options: &db.options,
+            builds: &db.read.builds,
+            rate_limiter: Some(&db.rate_limiter),
+            stats: Some(&db.read.stats),
+            active_snapshots: &[],
+        };
+        let err = db.level_rewrite().run(1, &ctx, false).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::Background);
+        assert_eq!(db.close().unwrap_err().kind(), ErrorKind::Background);
+    }
+
+    #[test]
+    fn write_stall_panic_publishes_fail_stop_before_releasing_claims() {
+        use crate::options::{CompactionFilter, CompactionFilterDecision};
+
+        struct PanicFilter;
+        impl CompactionFilter for PanicFilter {
+            fn filter(&self, _: usize, _: &[u8], _: &[u8]) -> CompactionFilterDecision {
+                panic!("write-stall filter panic");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            DbOptions {
+                num_levels: 2,
+                l0_compaction_trigger: usize::MAX,
+                l0_slowdown_trigger: usize::MAX,
+                l0_stop_trigger: usize::MAX,
+                compaction_filter: Some(Arc::new(PanicFilter)),
+                ..Default::default()
+            },
+            dir.path(),
+        )
+        .unwrap();
+        stop_background_workers(&db);
+        db.put(b"k", b"v").unwrap();
+        db.flush_generation().unwrap();
+
+        let claimed_at_failure = Arc::new(AtomicBool::new(false));
+        let fail_hook_ran = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&claimed_at_failure);
+        let hook_ran = Arc::clone(&fail_hook_ran);
+        let claims = Arc::clone(&db.compacting_files);
+        db.flush_queue.on_next_fail(move || {
+            observed.store(!claims.lock().is_empty(), Ordering::Release);
+            hook_ran.store(true, Ordering::Release);
+        });
+
+        let result = catch_unwind(AssertUnwindSafe(|| db.drain_l0(L0Drain::WriteStall)));
+        assert!(
+            result.is_err(),
+            "the write-stall panic must still propagate"
+        );
+        assert!(
+            fail_hook_ran.load(Ordering::Acquire),
+            "write-stall panic must publish fail-stop"
+        );
+        assert!(
+            claimed_at_failure.load(Ordering::Acquire),
+            "write-stall panic must publish before releasing CompactionClaim"
+        );
+        assert_eq!(
+            db.read.fail_stop_error().unwrap().message(),
+            PANIC_FAIL_STOP_PLACEHOLDER,
+            "the write path has no catch_unwind boundary to extract the payload"
+        );
+        assert_eq!(db.close().unwrap_err().kind(), ErrorKind::Background);
+    }
+
+    #[test]
+    fn foreground_drain_panic_does_not_publish_fail_stop() {
+        use crate::options::{CompactionFilter, CompactionFilterDecision};
+
+        struct PanicFilter;
+        impl CompactionFilter for PanicFilter {
+            fn filter(&self, _: usize, _: &[u8], _: &[u8]) -> CompactionFilterDecision {
+                panic!("foreground filter panic");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            DbOptions {
+                num_levels: 2,
+                l0_compaction_trigger: usize::MAX,
+                l0_slowdown_trigger: usize::MAX,
+                l0_stop_trigger: usize::MAX,
+                compaction_filter: Some(Arc::new(PanicFilter)),
+                ..Default::default()
+            },
+            dir.path(),
+        )
+        .unwrap();
+        stop_background_workers(&db);
+        db.put(b"k", b"v").unwrap();
+        db.flush_generation().unwrap();
+
+        let result = catch_unwind(AssertUnwindSafe(|| db.drain_l0(L0Drain::WaitForClaims)));
+        assert!(result.is_err(), "foreground drain panic must propagate");
+        assert!(
+            db.read.fail_stop_error().is_none(),
+            "a foreground drain panic must not latch fail-stop"
+        );
+        db.close().unwrap();
     }
 }

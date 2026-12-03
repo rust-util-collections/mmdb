@@ -50,6 +50,12 @@ impl FlushQueue {
         *self.on_fail.lock() = Some(Box::new(hook));
     }
 
+    /// The latched flush/background error, if any (test observation).
+    #[cfg(test)]
+    pub(super) fn latched_error(&self) -> Option<Error> {
+        self.progress.lock().error.clone()
+    }
+
     pub(super) fn submit(&self, frozen: FrozenMemtable) -> u64 {
         let mut p = self.progress.lock();
         p.submitted += 1;
@@ -76,6 +82,27 @@ impl FlushQueue {
         #[cfg(test)]
         if let Some(hook) = self.on_fail.lock().take() {
             hook();
+        }
+    }
+
+    /// Replace the payload-less panic placeholder latched while a background
+    /// panic unwound with the extracted panic message. An earlier root-cause
+    /// error is preserved, and the failure hook does not run a second time.
+    pub(super) fn upgrade_panic_error(&self, placeholder: &str, error: Error) {
+        let replaced = {
+            let mut p = self.progress.lock();
+            if p.error
+                .as_ref()
+                .is_some_and(|current| current.message() == placeholder)
+            {
+                p.error = Some(error);
+                true
+            } else {
+                false
+            }
+        };
+        if replaced {
+            self.changed.notify_all();
         }
     }
 
