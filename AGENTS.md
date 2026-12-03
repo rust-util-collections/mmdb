@@ -79,26 +79,12 @@ selection with `allow_implicit_invocation: false`.
 
 - [`$x-tidy-docs`](.agents/skills/x-tidy-docs/SKILL.md) — tidy all project documentation or the specified paths in the working tree
 - [`$x-review`](.agents/skills/x-review/SKILL.md) — review a scope (default: latest commit) and report findings in the response
-- [`$x-fix`](.agents/skills/x-fix/SKILL.md) — resolve Open findings, one validated commit each. No version bump
-- [`$x-commit`](.agents/skills/x-commit/SKILL.md) — review and commit the current worktree. No version bump
-- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — same scopes as `$x-review` (empty = latest commit; `all` = full repo), then reconcile documentation, review code, prove each fix with a test that fails before it, sweep sibling variants, and create atomic local commits. When shipped library changes qualify for a patch bump, bump once and tag the version commit locally. Push or open a PR only when the user explicitly requests it.
+- [`$x-fix`](.agents/skills/x-fix/SKILL.md) — resolve Open findings, one validated commit each
+- [`$x-commit`](.agents/skills/x-commit/SKILL.md) — review and commit the selected changes
+- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — review, repair and locally commit one scope (default: latest commit).
 - [`$x-tidy-code`](.agents/skills/x-tidy-code/SKILL.md) — merge duplicated and redundant code into its owner without changing behavior; no commit
 
-Project skills follow [workflow-policy.md](docs/ai/workflow-policy.md):
-specify local storage operations, invariants, and expected vs observed results,
-and use the scoped handoff in [review-core.md](docs/ai/review-core.md) when
-delegating read-only subsystem checks while preserving exact Rust/API
-identifiers and finding severities.
-
-Supporting docs (`docs/ai/`):
-
-- [workflow-policy.md](docs/ai/workflow-policy.md) — scope resolution, embedded-storage specification, scoped handoffs, worktree ownership, atomic commits
-- [review-core.md](docs/ai/review-core.md) — [subsystem checklists](docs/ai/review-core.md#subsystem-map), finding evidence, handoffs and [performance priorities](docs/ai/review-core.md#performance-priorities)
-- [design-patterns.md](docs/ai/design-patterns.md) — cross-subsystem design checks
-- [false-positive-guide.md](docs/ai/false-positive-guide.md) — check existing guarantees before recording findings
-- [commit-protocol.md](docs/ai/commit-protocol.md) — validate → commit → version bump → local version tag
-
-The [audit registry](docs/audit.md) is maintained by `$x-fix`, `$x-commit`, and `$x-overhaul`. Open is actionable; Won't Fix is an accepted defect; Rejected is a disproven claim.
+The [MMDB skill rules](.agents/skill-rules/) link the storage, validation and release contracts.
 
 ## Conventions
 
