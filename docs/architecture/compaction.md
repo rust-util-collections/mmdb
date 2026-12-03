@@ -12,8 +12,8 @@ while the replacement edit's durability is being confirmed.
 |---|---|
 | Automatic L0 compaction or a foreground L0 write stall | Pick the entire current L0 set for the L0-to-L1 job and include overlapping L1 files. L0 files can overlap each other. This move runs as one range. |
 | Deeper-level budget or read-sampling hint | Pick files from a source level and include overlapping files from the target level. The automatic size-based picker uses level scores and target overlap. |
-| `DB::compact()` | Wait for previously queued flushes and perform a full compaction of the installed SST levels. |
-| `DB::compact_range(begin, end)` | For a nonempty interval, flush the captured generation and select files that overlap `[begin, end)`. Unbounded ends are allowed. File selection may extend beyond the requested keys. |
+| `DB::compact()` | Wait for previously queued flushes, drain L0 into L1, then rewrite populated levels L1 and deeper in place. With no live snapshot active the pass also applies the compaction filter; it drops bottommost tombstones and releases versions no snapshot can see. |
+| `DB::compact_range(begin, end)` | For a nonempty interval, flush the captured generation and select files that overlap `[begin, end)` across levels, ending with a bottommost rewrite pass. An empty or inverted interval does nothing, including `[None, Some(b""))`, because no key sorts before the empty key. Unbounded ends select every file, so `(None, None)` runs the same passes as an empty begin. File selection may extend beyond the requested keys. |
 
 The picker considers file-key bounds and resident range-deletion partition
 extents. This catches a tombstone that reaches beyond its file's last
@@ -64,7 +64,10 @@ A new value written while its key is still registered can also be removed
 by a later rewrite. Pending registrations are lost at restart. A positive
 `lazy_delete_compaction_threshold` schedules a sweep when registrations reach
 the threshold. The scheduler can retry after snapshots drop. Flush and
-maintenance passes prune registrations once the keys are gone.
+`DB::compact()` prune registrations across the store once the keys are gone;
+`DB::compact_range(begin, end)` prunes registrations inside `[begin, end)`,
+leaving any out-of-range keys removed from wider overlapping files to later
+flushes or a full `DB::compact()`.
 [Filter contract](../../src/options.rs) · [Lazy-delete tests](../../tests/lazy_delete.rs)
 
 ## Install and retire files

@@ -2751,6 +2751,65 @@ fn empty_and_inverted_compact_range_do_not_flush_or_rewrite_spanning_ssts() {
     assert_eq!(db.get(b"z").unwrap().as_deref(), Some(b"vz".as_slice()));
 }
 
+/// No user key sorts below the empty key, so `[None, Some(b""))` is empty.
+/// `compact_range` must return before flushing the active memtable or
+/// selecting files, exactly like `(Some(b""), Some(b""))`.
+#[test]
+fn unbounded_lower_empty_compact_range_does_not_flush_or_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = make_db(dir.path());
+    db.put(b"", b"empty").unwrap();
+    db.put(b"a", b"va").unwrap();
+
+    assert_eq!(
+        db.get_property("stats.flushes_completed").as_deref(),
+        Some("0")
+    );
+
+    db.compact_range(None, Some(b"")).unwrap();
+
+    assert_eq!(
+        db.get_property("stats.flushes_completed").as_deref(),
+        Some("0"),
+        "empty [None, Some(b\"\")) must not flush the active memtable"
+    );
+    assert_eq!(
+        db.get_property("stats.compactions_completed").as_deref(),
+        Some("0"),
+        "empty [None, Some(b\"\")) must not compact files"
+    );
+    assert_eq!(db.get(b"").unwrap().as_deref(), Some(b"empty".as_slice()));
+    assert_eq!(db.get(b"a").unwrap().as_deref(), Some(b"va".as_slice()));
+
+    // Repeat with an installed spanning SST and an unflushed key at its
+    // lower edge: the call must neither flush nor rewrite the SST.
+    db.flush().unwrap();
+    db.put(b"", b"replacement").unwrap();
+    assert_eq!(
+        db.get_property("stats.flushes_completed").as_deref(),
+        Some("1")
+    );
+
+    db.compact_range(None, Some(b"")).unwrap();
+
+    assert_eq!(
+        db.get_property("stats.flushes_completed").as_deref(),
+        Some("1"),
+        "empty [None, Some(b\"\")) must not flush the active memtable"
+    );
+    assert_eq!(
+        db.get_property("stats.compactions_completed").as_deref(),
+        Some("0"),
+        "empty [None, Some(b\"\")) must not rewrite the spanning SST"
+    );
+    assert_eq!(db.get_property("num-files-at-level0").as_deref(), Some("1"));
+    assert_eq!(
+        db.get(b"").unwrap().as_deref(),
+        Some(b"replacement".as_slice())
+    );
+    assert_eq!(db.get(b"a").unwrap().as_deref(), Some(b"va".as_slice()));
+}
+
 #[test]
 fn manifest_geometry_precedes_repair_and_read_only_adopts_it() {
     let dir = tempfile::tempdir().unwrap();

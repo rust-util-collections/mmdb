@@ -61,7 +61,8 @@ use crate::sst::table_reader::TableIterator;
 use crate::stats::DbStats;
 use crate::types::{
     self, MAX_RANGE_DELETE_SIZE, MAX_SEQUENCE_NUMBER, MAX_USER_KEY_SIZE, MAX_WRITE_ENTRY_SIZE,
-    SequenceNumber, ValueType, WriteBatch, WriteBatchWithIndex, tombstone_overlaps_bounds,
+    SequenceNumber, ValueType, WriteBatch, WriteBatchWithIndex, range_is_empty,
+    tombstone_overlaps_bounds,
 };
 use crate::wal::{WalReader, WalWriter};
 use crate::{PinnedSlice, options::IterConfig};
@@ -2929,15 +2930,18 @@ impl DB {
         Ok(())
     }
 
-    /// Run compaction if needed: drains L0, then force-merges every level
-    /// (L1..Ln) down to as few files as possible — a full, deliberate
-    /// compaction of the whole database, similar in spirit to calling
-    /// `compact_range(None, None)`. Waits for any in-flight background
+    /// Run a full compaction: drains L0, then rewrites every populated level
+    /// (L1..Ln) in place, merging each level's files into as few files as
+    /// possible. When no live snapshot is active, the pass applies the
+    /// compaction filter; it drops bottommost tombstones and releases
+    /// snapshot-expired versions. Waits for any in-flight background
     /// compaction to settle first, so entries it filtered before this call
-    /// are still rewritten by this pass. For light, incremental L0 relief
-    /// only (e.g. from application code reacting to write throttling),
-    /// prefer relying on background compaction instead of calling this
-    /// directly.
+    /// are still rewritten by this pass. Unlike
+    /// [`compact_range(None, None)`](Self::compact_range), which selects
+    /// cross-level merges, this pass rewrites each level where its files
+    /// already live. For light, incremental L0 relief only (e.g. from
+    /// application code reacting to write throttling), prefer relying on
+    /// background compaction instead of calling this directly.
     pub fn compact(&self) -> Result<()> {
         self.check_writable().ctx()?;
         let _maintenance = self.begin_maintenance()?;
@@ -2950,24 +2954,30 @@ impl DB {
 
     /// Compact all keys in the given range across all levels.
     /// If `begin` is None, starts from the beginning. If `end` is None, goes to the end.
+    ///
+    /// An empty interval — including `(None, Some(b""))`, because no byte key
+    /// sorts before the empty key — returns `Ok(())` without flushing the
+    /// active memtable or selecting any file.
+    ///
+    /// An unbounded end selects every file overlapping that side, so
+    /// `compact_range(None, None)` compacts the whole store with the same
+    /// cross-level passes as `compact_range(Some(b""), None)`, ending with one
+    /// bottommost rewrite pass for bottommost files not already rewritten by
+    /// this call.
     pub fn compact_range(&self, begin: Option<&[u8]>, end: Option<&[u8]>) -> Result<()> {
         self.check_writable().ctx()?;
-        if begin.zip(end).is_some_and(|(b, e)| b >= e) {
+        if range_is_empty(begin, end) {
             return Ok(());
         }
 
         let _maintenance = self.begin_maintenance()?;
         self.flush_generation().ctx()?;
 
-        if begin.is_none() && end.is_none() {
-            self.force_compact_all().ctx()?;
-            self.prune_settled_dead_keys(None, None, None);
-            return Ok(());
-        }
-
         // Range-filtered compaction: compact files overlapping [begin, end),
         // including one bottommost rewrite pass at `num_levels - 1` for files
-        // not already rewritten into that level during this call.
+        // not already rewritten into that level during this call. Unbounded
+        // ends select every file, so `(None, None)` runs the same cross-level
+        // passes as `(Some(b""), None)`.
         let mut settled_bottom: HashSet<u64> = HashSet::new();
         loop {
             let pick = {
@@ -3188,14 +3198,14 @@ impl DB {
     /// re-registered.
     ///
     /// A registration is pruned automatically once no visible version of
-    /// the key remains (checked after flushes and after explicit
-    /// [`compact`](Self::compact) / [`compact_range`](Self::compact_range)
-    /// calls), so a fully applied lazy deletion stops consuming memory. A
-    /// key written *after* its registration was pruned is a normal live
-    /// key; a key re-written *while* its registration is still active is
-    /// removed by a later compaction like any other registered key — do
-    /// not reuse a key until its lazy deletion has completed or
-    /// [`clear_dead_keys`](Self::clear_dead_keys) has been called.
+    /// the key remains (checked after flushes, after explicit
+    /// [`compact`](Self::compact), and for registrations inside `[begin, end)`
+    /// after [`compact_range`](Self::compact_range)), so a fully applied lazy
+    /// deletion stops consuming memory. A key written *after* its registration
+    /// was pruned is a normal live key; a key re-written *while* its
+    /// registration is still active is removed by a later compaction like any
+    /// other registered key — do not reuse a key until its lazy deletion has
+    /// completed or [`clear_dead_keys`](Self::clear_dead_keys) has been called.
     ///
     /// This method is a no-op when the DB was opened read-only.
     pub fn lazy_delete(&self, key: &[u8]) {
@@ -10554,5 +10564,117 @@ mod tests {
             "a foreground drain panic must not latch fail-stop"
         );
         db.close().unwrap();
+    }
+
+    /// `compact_range(None, None)` must select cross-level work like an empty
+    /// lower bound instead of falling back to same-level rewrites. A deletion
+    /// written to L1 has to merge into the overlapping bottommost file so the
+    /// bottommost pass can reclaim both.
+    #[test]
+    fn compact_range_unbounded_compacts_across_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            DbOptions::default()
+                .with_num_levels(3)
+                .with_l0_compaction_trigger(usize::MAX),
+            dir.path(),
+        )
+        .unwrap();
+        // An empty store is a no-op, not an error.
+        db.compact_range(None, None).unwrap();
+        assert_eq!(db.get_property("total-sst-size").as_deref(), Some("0"));
+        let value = [b'x'; 65536];
+        assert_eq!(db.ingest_sorted([(b"k", &value[..])]).unwrap(), 1);
+        assert_eq!(db.get_property("num-files-at-level2").as_deref(), Some("1"));
+        db.delete(b"k").unwrap();
+
+        db.compact_range(None, None).unwrap();
+
+        assert_eq!(db.get(b"k").unwrap(), None);
+        assert_eq!(db.get_property("num-files-at-level1").as_deref(), Some("0"));
+        assert_eq!(db.get_property("num-files-at-level2").as_deref(), Some("0"));
+        assert_eq!(db.get_property("total-sst-size").as_deref(), Some("0"));
+        db.close().unwrap();
+        assert_eq!(
+            db.compact_range(None, None).unwrap_err().kind(),
+            ErrorKind::DbClosed
+        );
+
+        // An explicit empty lower bound selects the same cross-level work.
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            DbOptions::default()
+                .with_num_levels(3)
+                .with_l0_compaction_trigger(usize::MAX),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(db.ingest_sorted([(b"k", &value[..])]).unwrap(), 1);
+        db.delete(b"k").unwrap();
+        db.compact_range(Some(b""), None).unwrap();
+        assert_eq!(db.get(b"k").unwrap(), None);
+        assert_eq!(db.get_property("total-sst-size").as_deref(), Some("0"));
+        db.close().unwrap();
+    }
+
+    /// A bottommost file already rewritten into `num_levels - 1` during a
+    /// `compact_range` call must not be pulled into the trailing bottommost
+    /// pass alongside unsettled siblings — even when it sits between two
+    /// unsettled bottommost files whose aggregate `[min, max]` key span covers
+    /// it.
+    #[test]
+    fn compact_range_does_not_refilter_settled_bottommost_files() {
+        use crate::options::{CompactionFilter, CompactionFilterDecision};
+
+        struct AppendBangFilter;
+        impl CompactionFilter for AppendBangFilter {
+            fn filter(&self, _level: usize, _key: &[u8], value: &[u8]) -> CompactionFilterDecision {
+                let mut out = value.to_vec();
+                out.push(b'!');
+                CompactionFilterDecision::ChangeValue(out)
+            }
+        }
+
+        for begin in [None, Some(b"".as_slice())] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = DB::open(
+                DbOptions::default()
+                    .with_num_levels(2)
+                    .with_l0_compaction_trigger(usize::MAX)
+                    .with_compaction_filter(Some(Arc::new(AppendBangFilter))),
+                dir.path(),
+            )
+            .unwrap();
+            // Place two disjoint unsettled files directly in L1 (bottommost).
+            assert_eq!(db.ingest_sorted([(b"a", b"left")]).unwrap(), 1);
+            assert_eq!(db.ingest_sorted([(b"z", b"right")]).unwrap(), 1);
+            assert_eq!(db.get_property("num-files-at-level1").as_deref(), Some("2"));
+
+            // Put a disjoint middle key in L0 so the L0->L1 pass rewrites it
+            // into L1 between `a` and `z` and marks it settled.
+            db.put(b"m", b"mid").unwrap();
+            db.flush().unwrap();
+            assert_eq!(db.get_property("num-files-at-level0").as_deref(), Some("1"));
+
+            db.compact_range(begin, None).unwrap();
+
+            assert_eq!(db.get_property("num-files-at-level0").as_deref(), Some("0"));
+            assert_eq!(
+                db.get(b"a").unwrap().as_deref(),
+                Some(b"left!".as_slice()),
+                "begin={begin:?}: left bottommost file must be filtered once"
+            );
+            assert_eq!(
+                db.get(b"m").unwrap().as_deref(),
+                Some(b"mid!".as_slice()),
+                "begin={begin:?}: settled middle file must not be re-filtered"
+            );
+            assert_eq!(
+                db.get(b"z").unwrap().as_deref(),
+                Some(b"right!".as_slice()),
+                "begin={begin:?}: right bottommost file must be filtered once"
+            );
+            db.close().unwrap();
+        }
     }
 }

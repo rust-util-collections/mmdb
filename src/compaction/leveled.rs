@@ -36,7 +36,7 @@ use crate::sst::table_reader::TableIterator;
 use crate::stats::DbStats;
 use crate::types::{
     InternalKey, LazyValue, MAX_SEQUENCE_NUMBER, SequenceNumber, ValueType, compare_internal_key,
-    decode_internal_key, tombstone_overlaps_bounds, user_key,
+    decode_internal_key, range_is_empty, tombstone_overlaps_bounds, user_key,
 };
 
 /// Test-only instrumentation: incremented each time `execute_compaction_io`
@@ -146,7 +146,7 @@ fn file_metadata_overlaps_bounds(
     lower: Option<&[u8]>,
     upper: Option<&[u8]>,
 ) -> bool {
-    if lower.zip(upper).is_some_and(|(lo, hi)| lo >= hi) {
+    if range_is_empty(lower, upper) {
         return false;
     }
     let file_smallest = user_key(&tf.meta.smallest_key);
@@ -1218,7 +1218,7 @@ impl LeveledCompaction {
         end: Option<&[u8]>,
         settled_bottom: &HashSet<u64>,
     ) -> Option<CompactionTask> {
-        if begin.zip(end).is_some_and(|(b, e)| b >= e) {
+        if range_is_empty(begin, end) {
             return None;
         }
         // Check L0 first: collect L0 files overlapping the range
@@ -1282,31 +1282,36 @@ impl LeveledCompaction {
         }
 
         // Bottommost level (`num_levels - 1`): once shallower levels are clear,
-        // rewrite overlapping bottommost files once so CompactionFilter,
-        // lazy_delete, and snapshot-expired tombstones/versions take effect
-        // even when data already lives at `num_levels - 1` (or reached it via
-        // trivial moves).
+        // rewrite unsettled overlapping bottommost files once so
+        // CompactionFilter, lazy_delete, and snapshot-expired
+        // tombstones/versions take effect even when data already lives at
+        // `num_levels - 1` (or reached it via trivial moves).
+        //
+        // Select one contiguous run of unsettled overlapping files so
+        // `overlapping_files_for_inputs`'s aggregate `[min, max]` span cannot
+        // bridge across a disjoint already-settled output file and re-run the
+        // compaction filter on it.
         let bottom = version.num_levels - 1;
         let bottom_files = version.level_files(bottom);
-        let mut input_bottom: Vec<TableFile> = bottom_files
-            .iter()
-            .filter(|tf| file_overlaps_compact_bounds(tf, begin, end))
-            .cloned()
-            .collect();
+        let mut input_bottom: Vec<TableFile> = Vec::new();
+        for tf in bottom_files {
+            if file_overlaps_compact_bounds(tf, begin, end)
+                && !settled_bottom.contains(&tf.meta.number)
+            {
+                input_bottom.push(tf.clone());
+            } else if !input_bottom.is_empty() {
+                break;
+            }
+        }
         if !input_bottom.is_empty() {
             input_bottom = overlapping_files_for_inputs(bottom_files, &input_bottom);
-            if input_bottom
-                .iter()
-                .any(|tf| !settled_bottom.contains(&tf.meta.number))
-            {
-                return Some(CompactionTask {
-                    level: bottom,
-                    target_level: bottom,
-                    input_files_level: input_bottom,
-                    input_files_next: Vec::new(),
-                    deeper_disjoint_levels: None,
-                });
-            }
+            return Some(CompactionTask {
+                level: bottom,
+                target_level: bottom,
+                input_files_level: input_bottom,
+                input_files_next: Vec::new(),
+                deeper_disjoint_levels: None,
+            });
         }
 
         None
@@ -2850,15 +2855,15 @@ mod tests {
 
     #[test]
     fn test_execute_compaction_io_actually_parallelizes_with_max_subcompactions() {
-        // Regression test: db.compact()/db.compact_range(None, None) always
-        // route through force_compact_all -> LevelRewrite, which never
-        // reads max_subcompactions and never takes execute_compaction_io's
-        // `thread::scope` parallel branch. Prior "sub_compaction"-named
-        // tests in this file only exercised that always-serial path despite
-        // setting max_subcompactions > 1, so the real parallel branch had
-        // zero test coverage anywhere in the repository. This test calls
-        // `execute_compaction_io` directly (mirroring
-        // `test_discarded_trivial_move_preserves_live_input_file`'s
+        // Regression test: `DB::compact()` routes through `force_compact_all`'s
+        // `LevelRewrite` in-place full-level rewrites, which never read
+        // `max_subcompactions` and never take `execute_compaction_io`'s
+        // `thread::scope` parallel branch. `compact_range` can reach it, but
+        // prior "sub_compaction"-named tests in this file only exercised the
+        // always-serial path despite setting `max_subcompactions > 1`, so the
+        // real parallel branch had zero direct test coverage anywhere in the
+        // repository. This test calls `execute_compaction_io` directly
+        // (mirroring `test_discarded_trivial_move_preserves_live_input_file`'s
         // hand-built-VersionSet pattern) with enough target-level files to
         // force `actual_subs > 1`, and asserts — via the test-only
         // `PARALLEL_SUB_COMPACTIONS_TAKEN` counter — that the parallel path

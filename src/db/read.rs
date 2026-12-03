@@ -5,7 +5,7 @@ use crate::{
     manifest::version::{TableFile, Version},
     pinned::PointValue,
     sst::table_reader::{GroupedPointBlocks, PointProbe},
-    types::MAX_GROUPED_READ_KEYS,
+    types::{MAX_GROUPED_READ_KEYS, range_is_empty},
 };
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
@@ -301,7 +301,7 @@ impl ReadState {
         let batch = batch.filter(|batch| !batch.is_empty());
         let sequence = self.resolve_read_sequence(&sv, options.snapshot)?;
         let (lower, upper) = intersect_iter_bounds(options, lower, upper);
-        if lower.zip(upper).is_some_and(|(lo, hi)| lo >= hi) {
+        if range_is_empty(lower, upper) {
             return Ok(DBIterator::from_sources(Vec::new(), sequence));
         }
 

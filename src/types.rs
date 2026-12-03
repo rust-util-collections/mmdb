@@ -273,6 +273,18 @@ pub(crate) fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
     Some(upper)
 }
 
+/// Whether the half-open user-key interval `[lower, upper)` contains no key.
+///
+/// `None` is unbounded, and the empty slice is the minimum user key, so
+/// `[None, Some(b""))` is empty even though only one bound is present. An
+/// emptiness check that requires both bounds before comparing misses that
+/// boundary; shared by `compact_range`, range compaction picking, and scan
+/// construction so they cannot drift.
+#[inline]
+pub(crate) fn range_is_empty(lower: Option<&[u8]>, upper: Option<&[u8]>) -> bool {
+    upper.is_some_and(|upper| lower.unwrap_or_default() >= upper)
+}
+
 /// Whether the half-open range tombstone `[begin, end)` can cover any user
 /// key inside the half-open window `[lower, upper)` (`None` = unbounded).
 ///
@@ -290,7 +302,7 @@ pub fn tombstone_overlaps_bounds(
     lower: Option<&[u8]>,
     upper: Option<&[u8]>,
 ) -> bool {
-    if begin >= end || lower.zip(upper).is_some_and(|(lo, hi)| lo >= hi) {
+    if begin >= end || range_is_empty(lower, upper) {
         return false;
     }
     lower.is_none_or(|lo| end > lo) && upper.is_none_or(|hi| begin < hi)

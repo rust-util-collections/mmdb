@@ -195,11 +195,18 @@ end, starting at the wrapped iterator's current position. [Runnable prefix scan]
 
 ## Compaction and properties
 
-`DB::compact()` waits for already queued flushes and compacts the SST levels.
-The current active memtable can still contain writes. For a nonempty
-`[begin, end)`, `DB::compact_range(begin, end)` first flushes the current
-generation, then compacts overlapping files. A selected file can include keys
-outside the interval. `None` means unbounded on that side. A positive
+`DB::compact()` waits for already queued flushes, drains L0 into L1, then
+rewrites populated levels L1 and deeper in place. When no live snapshot is
+active, the pass applies the compaction filter; it also drops bottommost
+tombstones and releases versions no live snapshot can see. The current active
+memtable can still contain writes. For a nonempty interval,
+`DB::compact_range(begin, end)` first flushes the current generation, then
+compacts files overlapping `[begin, end)` across levels, ending with a
+bottommost rewrite pass. A selected file can include keys outside the
+interval. An empty or inverted interval, including `[None, Some(b""))`,
+flushes and rewrites nothing. `None` means unbounded on that side, so
+`compact_range(None, None)` compacts the whole store through the same
+cross-level passes as an empty begin. A positive
 `rate_limiter_bytes_per_sec` paces compaction writes.
 
 `lazy_delete` and `lazy_delete_batch` register keys in memory for removal by
