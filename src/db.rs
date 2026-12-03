@@ -40,7 +40,10 @@ use crate::iterator::merge::IterSource;
 use crate::manifest::file_numbers::{FileNumbers, PendingSsts};
 use crate::manifest::version::Version;
 use crate::manifest::version_edit::{FileMetaData, VersionEdit};
-use crate::manifest::version_set::{VersionSet, confirm_manifest_durable, sync_new_sst_parent_dir};
+use crate::manifest::version_set::{
+    StoreFileKind, VersionSet, confirm_manifest_durable, parse_store_file_name,
+    sync_new_sst_parent_dir,
+};
 use crate::memtable::MemTable;
 use crate::memtable::skiplist::MemTableCursorIter;
 use crate::options::{
@@ -1534,25 +1537,40 @@ impl DB {
             let entry = entry.ctx()?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            // Track the highest file number present on disk across WAL/SST/MANIFEST files.
-            if let Some(num) = name
-                .strip_suffix(".wal")
-                .or_else(|| name.strip_suffix(".sst"))
-                .or_else(|| name.strip_prefix("MANIFEST-"))
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                max_disk_file_number = max_disk_file_number.max(num);
+            // Track the highest file number present on disk across
+            // WAL/SST/MANIFEST files. Only canonical spellings count: a
+            // lookalike such as `2.wal` is not a store file this engine will
+            // ever open, so it must not reserve a file number or be replayed
+            // as `000002.wal`.
+            let Some((kind, num)) = parse_store_file_name(&name) else {
+                continue;
+            };
+            // A `CURRENT.tmp.<n>` name is a transient per-attempt MANIFEST
+            // publication artifact, never a store file recovery opens or a
+            // number that must be reserved:
+            // - It is always deleted by `remove_orphan_files` below, so the
+            //   number does not survive this open.
+            // - Its number belongs to the MANIFEST publication that wrote it.
+            //   A published MANIFEST number is already in the floor through
+            //   `manifest_number`/`next_file_number`; an unpublished one left
+            //   only an orphan MANIFEST-<n> (also swept), so reusing `<n>` for
+            //   a new WAL cannot collide with a live file.
+            // - If rotation later allocates `<n>` again, `write_current_file_tmp`
+            //   truncates that stale temp file before writing and renaming it.
+            // Counting these suffixes would instead let one stale temp file
+            // push the allocator to its limit and fail the next writable open
+            // with "database file numbers exhausted".
+            if kind == StoreFileKind::CurrentTmp {
+                continue;
             }
-            if let Some(num_str) = name.strip_suffix(".wal")
-                && let Ok(num) = num_str.parse::<u64>()
-            {
-                // Only recover WAL files newer than what's recorded in MANIFEST
-                if num >= log_number {
-                    wal_numbers.push(num);
-                }
+            max_disk_file_number = max_disk_file_number.max(num);
+            if kind == StoreFileKind::Wal && num >= log_number {
+                // Only recover WAL files newer than what's recorded in MANIFEST.
+                wal_numbers.push(num);
             }
         }
         wal_numbers.sort();
+        wal_numbers.dedup();
 
         // Never hand out a file number that already exists on disk. A crash
         // during flush can create a WAL whose number was not yet persisted in
@@ -4746,6 +4764,10 @@ impl DB {
     /// - `MANIFEST-*` files other than the current one, plus
     ///   numbered `CURRENT.tmp.<N>` files from interrupted MANIFEST publication.
     ///
+    /// Only names in the canonical spelling this engine creates are owned
+    /// files; a lookalike such as `1.wal`, `+1.sst`, or `CURRENT.tmp.+1` is
+    /// left untouched.
+    ///
     /// Called from `open()` after the recovered state (including the fresh
     /// `log_number`) is durable in the MANIFEST, while the directory LOCK is
     /// held and before any background thread starts. Deletion failures are
@@ -4767,24 +4789,12 @@ impl DB {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            let obsolete = if let Some(num) = name
-                .strip_suffix(".wal")
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                num < versions.log_number()
-            } else if let Some(num) = name
-                .strip_suffix(".sst")
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                !live_ssts.contains(&num)
-            } else if let Some(num) = name
-                .strip_prefix("MANIFEST-")
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                num != versions.manifest_number()
-            } else {
-                name.strip_prefix("CURRENT.tmp.")
-                    .is_some_and(|n| n.parse::<u64>().is_ok())
+            let obsolete = match parse_store_file_name(&name) {
+                Some((StoreFileKind::Wal, num)) => num < versions.log_number(),
+                Some((StoreFileKind::Sst, num)) => !live_ssts.contains(&num),
+                Some((StoreFileKind::Manifest, num)) => num != versions.manifest_number(),
+                Some((StoreFileKind::CurrentTmp, _)) => true,
+                None => false,
             };
             if obsolete {
                 let file_path = entry.path();

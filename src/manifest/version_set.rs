@@ -37,6 +37,49 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Store-file kinds whose names embed a file number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoreFileKind {
+    Wal,
+    Sst,
+    Manifest,
+    CurrentTmp,
+}
+
+/// Parse a store file name back to its kind and number.
+///
+/// Only the exact canonical spelling this engine creates is accepted —
+/// `{:06}.wal`, `{:06}.sst`, `MANIFEST-{:06}`, and `CURRENT.tmp.{}` (the
+/// manifest number is unpadded there; see `VersionSet::maybe_compact_manifest`).
+/// Plain `str::parse::<u64>` additionally accepts a leading `+` and any digit
+/// width, so a lookalike such as `2.wal`, `+000002.wal`, or `CURRENT.tmp.+1`
+/// must not alias the canonical file with the same numeric value: recovery
+/// would otherwise replay a different file than the one named, orphan cleanup
+/// would delete files this engine never created, and store-directory guards
+/// would reject a directory that holds no store state.
+pub(crate) fn parse_store_file_name(name: &str) -> Option<(StoreFileKind, u64)> {
+    fn canonical_number(digits: &str) -> Option<u64> {
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        digits.parse::<u64>().ok()
+    }
+    if let Some(digits) = name.strip_suffix(".wal") {
+        let number = canonical_number(digits)?;
+        (name == format!("{number:06}.wal")).then_some((StoreFileKind::Wal, number))
+    } else if let Some(digits) = name.strip_suffix(".sst") {
+        let number = canonical_number(digits)?;
+        (name == format!("{number:06}.sst")).then_some((StoreFileKind::Sst, number))
+    } else if let Some(digits) = name.strip_prefix("MANIFEST-") {
+        let number = canonical_number(digits)?;
+        (name == format!("MANIFEST-{number:06}")).then_some((StoreFileKind::Manifest, number))
+    } else {
+        let digits = name.strip_prefix("CURRENT.tmp.")?;
+        let number = canonical_number(digits)?;
+        (name == format!("CURRENT.tmp.{number}")).then_some((StoreFileKind::CurrentTmp, number))
+    }
+}
+
 /// Evidence that all new SST directory entries precede the referencing edit.
 #[derive(Debug)]
 pub(crate) struct DirSynced(());
@@ -439,31 +482,40 @@ impl VersionSet {
             let entry = entry.with_ctx(|| "reading DB directory entry")?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.ends_with(".sst") {
-                return Err(Error::corruption(
-                    "CURRENT is missing alongside existing SST files",
-                ));
-            }
-            if name.ends_with(".wal") {
-                return Err(Error::corruption(
-                    "CURRENT is missing alongside existing WAL files",
-                ));
-            }
-            if let Some(rest) = name.strip_prefix("MANIFEST-")
-                && rest.parse::<u64>().is_ok()
-            {
-                if rest != "000001" {
+            // Only canonical store-file spellings indicate persisted state.
+            // A foreign `999.wal`, `+1.sst`, or `MANIFEST-+99` was never
+            // created by this engine, so it must not block a fresh store.
+            match parse_store_file_name(&name) {
+                Some((StoreFileKind::Sst, _)) => {
+                    return Err(Error::corruption(
+                        "CURRENT is missing alongside existing SST files",
+                    ));
+                }
+                Some((StoreFileKind::Wal, _)) => {
+                    return Err(Error::corruption(
+                        "CURRENT is missing alongside existing WAL files",
+                    ));
+                }
+                Some((StoreFileKind::Manifest, 1)) => {
+                    Self::validate_uncommitted_initial_manifest(&entry.path()).ctx()?;
+                }
+                Some((StoreFileKind::Manifest, _)) => {
                     return Err(Error::corruption(format!(
                         "CURRENT is missing alongside existing {name}"
                     )));
                 }
-                Self::validate_uncommitted_initial_manifest(&entry.path()).ctx()?;
-            } else if let Some(rest) = name.strip_prefix("CURRENT.tmp.")
-                && rest.parse::<u64>().is_ok_and(|n| n != 1)
-            {
-                return Err(Error::corruption(format!(
-                    "CURRENT is missing alongside rotated {name}"
-                )));
+                // Creation writes CURRENT.tmp.1 before renaming it; an
+                // interrupted creation can leave that retryable temp behind.
+                // A rotated number means a publication was interrupted after
+                // an established store existed, so the missing CURRENT is not
+                // explainable by a create retry.
+                Some((StoreFileKind::CurrentTmp, 1)) => {}
+                Some((StoreFileKind::CurrentTmp, _)) => {
+                    return Err(Error::corruption(format!(
+                        "CURRENT is missing alongside rotated {name}"
+                    )));
+                }
+                None => {}
             }
         }
         Ok(())
@@ -815,16 +867,23 @@ impl VersionSet {
                     let entry = entry.with_ctx(|| "reading DB directory entry")?;
                     let name = entry.file_name();
                     let name = name.to_string_lossy();
-                    if name.ends_with(".sst") {
-                        return Err(Error::corruption(
-                            "MANIFEST has zero log_number alongside existing SST files",
-                        ));
-                    }
-                    if name.ends_with(".wal") && entry.metadata().with_ctx(|| "stat WAL")?.len() > 0
-                    {
-                        return Err(Error::corruption(
-                            "MANIFEST has zero log_number alongside non-empty WAL",
-                        ));
+                    // Only canonical store-file spellings carry persisted DB
+                    // state. A foreign `999.wal` or `+1.sst` was never written
+                    // by this engine and says nothing about an initial store.
+                    match parse_store_file_name(&name) {
+                        Some((StoreFileKind::Sst, _)) => {
+                            return Err(Error::corruption(
+                                "MANIFEST has zero log_number alongside existing SST files",
+                            ));
+                        }
+                        Some((StoreFileKind::Wal, _))
+                            if entry.metadata().with_ctx(|| "stat WAL")?.len() > 0 =>
+                        {
+                            return Err(Error::corruption(
+                                "MANIFEST has zero log_number alongside non-empty WAL",
+                            ));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -832,6 +891,20 @@ impl VersionSet {
 
         // Writable recovery repairs a torn tail and reopens the MANIFEST for
         // append. Read-only recovery must leave the file byte-for-byte intact.
+        // Verify the DB WAL floor first: truncating a torn tail for a store
+        // whose floor WAL is missing would mutate the MANIFEST and then fail
+        // the open, breaking fail-closed non-mutation.
+        if enforce_db_wal_floor && log_number != 0 {
+            let floor_path = db_path.join(format!("{log_number:06}.wal"));
+            if !floor_path
+                .try_exists()
+                .with_ctx(|| format!("checking WAL floor {}", floor_path.display()))?
+            {
+                return Err(Error::corruption(format!(
+                    "MANIFEST references missing WAL {log_number:06}.wal"
+                )));
+            }
+        }
         let (manifest_writer, parent_dir) = if !writable {
             (None, None)
         } else {

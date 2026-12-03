@@ -14,10 +14,19 @@ Creation records `num_levels` and `prefix_len` in the MANIFEST. By default,
 a writable reopen checks both settings and returns `ErrorKind::InvalidArgument`
 on mismatch. Set `with_adopt_manifest_geometry(true)` to reuse the stored
 values on reopen. Creation always validates the supplied settings.
-If `CURRENT` is missing alongside an SST or WAL,
-creation returns `ErrorKind::Corruption`. MMDB syncs the parent of each
-directory it creates. If you supply an existing directory under a search-only
-parent, its entry must already be durable. [Creation and recovery](architecture/recovery.md)
+If `CURRENT` is missing alongside canonical store files, creation returns
+`ErrorKind::Corruption`. Canonical SST, WAL, and MANIFEST names zero-pad
+their decimal number to at least six digits (Rust's `{:06}` is a minimum
+width), so seven-digit names such as `1000000.sst`, `1000000.wal`, and
+`MANIFEST-1000000` are canonical too. Any canonical SST or WAL blocks
+creation, as does any canonical MANIFEST other than an uncommitted initial
+`MANIFEST-000001`. Canonical `CURRENT.tmp.<n>` names are unpadded, and every
+`n != 1` blocks creation, including `CURRENT.tmp.0`.
+Names outside these spellings do not block creation, and an interrupted
+creation that left only an uncommitted `MANIFEST-000001` or `CURRENT.tmp.1`
+can retry. MMDB syncs the parent of each directory it creates. If you
+supply an existing directory under a search-only parent, its entry must
+already be durable. [Creation and recovery](architecture/recovery.md)
 
 ### Read-only databases
 

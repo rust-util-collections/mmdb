@@ -27,11 +27,19 @@ further. It resolves the directory path so later operations use that
 location even if a symlink in the supplied path changes.
 
 Under the directory lock the opener checks again for an existing store.
-A directory containing WALs, SSTs, or committed MANIFEST state without
-`CURRENT` yields `Corruption`. Creation can retry an interrupted initial
-publication if all that remains is compatible with an uncommitted empty
-store. It writes and syncs the header and initial edit before publishing
-`CURRENT`. [Directory creation](../../src/db/directory.rs) · [Initial MANIFEST](../../src/manifest/version_set.rs)
+Without `CURRENT`, a canonical store file yields `Corruption`. Canonical
+SST, WAL, and MANIFEST names zero-pad their decimal number to at least six
+digits, so `1000000.sst`, `1000000.wal`, and `MANIFEST-1000000` are
+canonical as well. Any canonical SST or WAL blocks creation, as does any
+canonical MANIFEST other than an uncommitted initial `MANIFEST-000001`.
+Canonical `CURRENT.tmp.<n>` names are unpadded, and every `n != 1` blocks
+creation, including `CURRENT.tmp.0`. Names outside
+these spellings were not written by this engine and do not block creation.
+Creation can retry an interrupted initial publication when all that remains
+is compatible with an uncommitted empty store, that is, an uncommitted
+`MANIFEST-000001`, `CURRENT.tmp.1`, or both. It writes and syncs the header
+and initial edit before publishing `CURRENT`.
+[Directory creation](../../src/db/directory.rs) · [Initial MANIFEST](../../src/manifest/version_set.rs)
 
 ## Validate the MANIFEST and live SSTs
 
@@ -60,10 +68,13 @@ store. It writes and syncs the header and initial edit before publishing
 ## Replay eligible WALs
 
 A nonzero MANIFEST `log_number` identifies a required WAL. A missing
-required WAL yields `Corruption` in either mode. MMDB enumerates WALs with
-numbers at or above that floor and replays them in increasing order,
-checking fragment framing and batch contents. Writable recovery allocates
-fresh file numbers beyond those already on disk.
+required WAL yields `Corruption` in either mode (before writable recovery
+truncates any torn MANIFEST tail). MMDB enumerates canonical
+WALs with numbers at or above that floor and replays them in increasing
+order, checking fragment framing and batch contents. Writable recovery
+allocates fresh file numbers beyond every canonical WAL, SST, and MANIFEST
+number already on disk; transient `CURRENT.tmp.<n>` publication names are
+deleted as orphans and reserve no number.
 
 Only the **highest nonempty eligible WAL** can have a recoverable torn tail.
 A higher-numbered empty standby file does not move this boundary. The reader

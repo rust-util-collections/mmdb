@@ -1282,6 +1282,463 @@ fn test_reopen_removes_stale_current_tmp_files() {
     assert!(path.join("CURRENT").exists(), "CURRENT itself must survive");
 }
 
+/// A stale per-attempt `CURRENT.tmp.<n>` is not a store file: recovery
+/// removes it as an orphan and must not reserve its number. Counting it in
+/// the allocator floor would let one stale temp file with a near-maximum
+/// number push the allocator to `u64::MAX`, so the following writable reopen
+/// fails with "database file numbers exhausted" even though no live file owns
+/// that number.
+#[test]
+fn stale_current_tmp_number_does_not_exhaust_reopened_allocator() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    {
+        let db = DB::open(make_opts(), &path).unwrap();
+        db.put_with_options(
+            &WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+            b"durable",
+            b"value",
+        )
+        .unwrap();
+        db.close().unwrap();
+    }
+
+    let stale = path.join("CURRENT.tmp.18446744073709551613");
+    fs::write(&stale, b"MANIFEST-000001\n").unwrap();
+
+    {
+        let db = DB::open(make_opts(), &path)
+            .expect("a stale CURRENT.tmp must not reserve its file number");
+        assert_eq!(db.get(b"durable").unwrap(), Some(b"value".to_vec()));
+        db.close().unwrap();
+    }
+    assert!(
+        !stale.exists(),
+        "the orphan sweep must still remove the stale CURRENT.tmp"
+    );
+
+    let db = DB::open(make_opts(), &path)
+        .expect("the next writable open must not observe an exhausted allocator");
+    assert_eq!(db.get(b"durable").unwrap(), Some(b"value".to_vec()));
+    db.close().unwrap();
+}
+
+/// Crash after one durable write and return the live (non-empty) canonical
+/// WAL number and bytes.
+fn crashed_store_with_durable_wal(path: &Path) -> (u64, Vec<u8>) {
+    {
+        let db = DB::open(make_opts(), path).unwrap();
+        db.put_with_options(
+            &WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+            b"durable",
+            b"value",
+        )
+        .unwrap();
+        db.simulate_crash();
+    }
+
+    let live_wal = sorted_wal_paths(path)
+        .into_iter()
+        .find(|p| fs::metadata(p).unwrap().len() > 0)
+        .expect("durable WAL");
+    let number = live_wal
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        number < 1_000_000,
+        "the unpadded lookalike must differ from the canonical name"
+    );
+    (number, fs::read(&live_wal).unwrap())
+}
+
+/// Recovery must recognize only the exact canonical spelling this engine
+/// creates. `str::parse::<u64>` also accepts a leading `+` and any digit
+/// width, so an alias such as `2.wal` or `+000002.wal` beside the live
+/// `000002.wal` was replayed as the same WAL a second time, failing the open
+/// with a duplicate-sequence `Corruption` error.
+#[test]
+fn noncanonical_wal_aliases_do_not_duplicate_replay_on_writable_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let (number, bytes) = crashed_store_with_durable_wal(&path);
+    fs::write(path.join(format!("{number}.wal")), &bytes).unwrap();
+    fs::write(path.join(format!("+{number:06}.wal")), &bytes).unwrap();
+
+    let db = DB::open(make_opts(), &path)
+        .expect("a writable open must not replay an alias of the live WAL twice");
+    assert_eq!(db.get(b"durable").unwrap(), Some(b"value".to_vec()));
+    db.close().unwrap();
+}
+
+/// Read-only twin of the alias case: a lookalike spelling must not be
+/// replayed as the canonical WAL number.
+#[test]
+fn noncanonical_wal_aliases_do_not_duplicate_replay_on_read_only_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let (number, bytes) = crashed_store_with_durable_wal(&path);
+    fs::write(path.join(format!("{number}.wal")), &bytes).unwrap();
+    fs::write(path.join(format!("+{number:06}.wal")), &bytes).unwrap();
+
+    let db = DB::open_read_only(&path)
+        .expect("a read-only open must not replay an alias of the live WAL twice");
+    assert_eq!(db.get(b"durable").unwrap(), Some(b"value".to_vec()));
+    db.close().unwrap();
+}
+
+/// A non-canonical `999.wal` names no store file this engine created. It must
+/// not be replayed as `000999.wal`, which does not exist; doing so failed the
+/// open with `NotFound` instead of recovering the durable canonical WAL.
+#[test]
+fn missing_canonical_wal_lookalike_does_not_block_writable_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    crashed_store_with_durable_wal(&path);
+    fs::write(path.join("999.wal"), b"not a wal record").unwrap();
+
+    let db = DB::open(make_opts(), &path)
+        .expect("a writable open must ignore 999.wal (no 000999.wal exists)");
+    assert_eq!(db.get(b"durable").unwrap(), Some(b"value".to_vec()));
+    db.close().unwrap();
+}
+
+/// Read-only twin of the missing-canonical-WAL case.
+#[test]
+fn missing_canonical_wal_lookalike_does_not_block_read_only_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    crashed_store_with_durable_wal(&path);
+    fs::write(path.join("999.wal"), b"not a wal record").unwrap();
+
+    let db = DB::open_read_only(&path)
+        .expect("a read-only open must ignore 999.wal (no 000999.wal exists)");
+    assert_eq!(db.get(b"durable").unwrap(), Some(b"value".to_vec()));
+    db.close().unwrap();
+}
+
+/// Create a closed store with one flushed key so subsequent orphan cleanup
+/// has a live SST set to compare against.
+fn make_flushed_store(path: &Path) {
+    let db = DB::open(make_opts(), path).unwrap();
+    db.put(b"key", b"value").unwrap();
+    db.flush().unwrap();
+    db.close().unwrap();
+}
+
+/// Reopen the store, let the orphan sweep run, and return whether `name`
+/// survived.
+fn lookalike_survives_reopen(path: &Path, name: &str) -> bool {
+    fs::write(path.join(name), b"foreign file").unwrap();
+    {
+        let db = DB::open(make_opts(), path).unwrap();
+        assert_eq!(db.get(b"key").unwrap(), Some(b"value".to_vec()));
+    }
+    path.join(name).exists()
+}
+
+/// Orphan cleanup owns only files named in this engine's canonical creation
+/// format. `1.wal` parses as an in-range number under `str::parse::<u64>`,
+/// but deleting it would destroy a file this engine never created.
+#[test]
+fn unpadded_wal_lookalike_survives_orphan_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    make_flushed_store(&path);
+    assert!(
+        lookalike_survives_reopen(&path, "1.wal"),
+        "orphan cleanup must not delete non-canonical 1.wal"
+    );
+}
+
+/// A leading `+` is accepted by `str::parse::<u64>` but is not a spelling
+/// this engine creates for SST files.
+#[test]
+fn signed_sst_lookalike_survives_orphan_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    make_flushed_store(&path);
+    assert!(
+        lookalike_survives_reopen(&path, "+1.sst"),
+        "orphan cleanup must not delete non-canonical +1.sst"
+    );
+}
+
+/// A leading `+` is accepted by `str::parse::<u64>` but is not a spelling
+/// this engine creates for MANIFEST files.
+#[test]
+fn signed_manifest_lookalike_survives_orphan_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    make_flushed_store(&path);
+    assert!(
+        lookalike_survives_reopen(&path, "MANIFEST-+99"),
+        "orphan cleanup must not delete non-canonical MANIFEST-+99"
+    );
+}
+
+/// A leading `+` is accepted by `str::parse::<u64>` but is not a spelling
+/// this engine creates for per-attempt CURRENT temp files.
+#[test]
+fn signed_current_tmp_lookalike_survives_orphan_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    make_flushed_store(&path);
+    assert!(
+        lookalike_survives_reopen(&path, "CURRENT.tmp.+1"),
+        "orphan cleanup must not delete non-canonical CURRENT.tmp.+1"
+    );
+}
+
+/// Canonical orphans must still be swept: an unreferenced SST and a stale
+/// canonical CURRENT.tmp, while an unrelated temp-name lookalike survives.
+#[test]
+fn canonical_orphans_are_swept_while_unrelated_files_survive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    make_flushed_store(&path);
+
+    fs::write(path.join("999999.sst"), b"not a real sst").unwrap();
+    fs::write(path.join("CURRENT.tmp.999999"), b"MANIFEST-000001\n").unwrap();
+    fs::write(path.join("CURRENT.tmp.notes"), b"keep").unwrap();
+
+    {
+        let db = DB::open(make_opts(), &path).unwrap();
+        assert_eq!(db.get(b"key").unwrap(), Some(b"value".to_vec()));
+    }
+
+    assert!(
+        !path.join("999999.sst").exists(),
+        "canonical unreferenced SST must still be removed"
+    );
+    assert!(
+        !path.join("CURRENT.tmp.999999").exists(),
+        "canonical stale CURRENT.tmp.<N> must still be removed"
+    );
+    assert!(
+        path.join("CURRENT.tmp.notes").exists(),
+        "a non-numeric temp suffix is not an owned file"
+    );
+}
+
+/// Store-directory guards recognize only canonical spellings. A foreign name
+/// was never written by this engine, so it does not indicate an existing
+/// store and must not block a fresh creation. Each caller uses its own
+/// isolated directory so one accepted spelling cannot mask another.
+fn create_beside_noncanonical_name_succeeds(name: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    fs::write(path.join(name), b"foreign file").unwrap();
+
+    let db = DB::open(make_opts(), &path).unwrap_or_else(|e| {
+        panic!("non-canonical {name} must not block creating a fresh store: {e}")
+    });
+    db.put(b"key", b"value").unwrap();
+    assert_eq!(db.get(b"key").unwrap(), Some(b"value".to_vec()));
+    db.close().unwrap();
+
+    assert!(
+        path.join(name).exists(),
+        "creation must leave foreign {name} untouched"
+    );
+}
+
+/// An unpadded WAL number is not a spelling this engine creates.
+#[test]
+fn create_beside_unpadded_wal_succeeds() {
+    create_beside_noncanonical_name_succeeds("999.wal");
+}
+
+/// A leading `+` is accepted by `str::parse::<u64>` but is not a spelling
+/// this engine creates for SST files.
+#[test]
+fn create_beside_signed_sst_succeeds() {
+    create_beside_noncanonical_name_succeeds("+1.sst");
+}
+
+/// A leading `+` is accepted by `str::parse::<u64>` but is not a spelling
+/// this engine creates for MANIFEST files.
+#[test]
+fn create_beside_signed_manifest_succeeds() {
+    create_beside_noncanonical_name_succeeds("MANIFEST-+99");
+}
+
+/// A leading `+` is accepted by `str::parse::<u64>` but is not a spelling
+/// this engine creates for per-attempt CURRENT temp files.
+#[test]
+fn create_beside_signed_current_tmp_succeeds() {
+    create_beside_noncanonical_name_succeeds("CURRENT.tmp.+2");
+}
+
+/// An interrupted creation can leave `CURRENT.tmp.1` behind; retrying the
+/// creation rewrites MANIFEST-000001 and must not be blocked by that temp.
+#[test]
+fn create_beside_retryable_initial_current_tmp_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    fs::write(path.join("CURRENT.tmp.1"), b"MANIFEST-000001\n").unwrap();
+
+    let db = DB::open(make_opts(), &path)
+        .expect("CURRENT.tmp.1 from an interrupted creation is retryable");
+    db.put(b"key", b"value").unwrap();
+    db.close().unwrap();
+}
+
+/// Canonical store files do indicate persisted state: without CURRENT the
+/// store cannot be judged complete, so creation must stay fail-closed. The
+/// documented rules must cover every canonical spelling, including numbers
+/// above six digits (`{:06}` is a minimum width) and `CURRENT.tmp.0`, which
+/// is canonical but not the retryable `CURRENT.tmp.1`.
+#[test]
+fn create_beside_canonical_store_files_fails_closed() {
+    for name in [
+        "000999.wal",
+        "000999.sst",
+        "1000000.wal",
+        "1000000.sst",
+        "MANIFEST-000002",
+        "MANIFEST-1000000",
+        "CURRENT.tmp.0",
+        "CURRENT.tmp.2",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(name), b"persisted store state").unwrap();
+        let result = DB::open(make_opts(), dir.path());
+        let err = match result {
+            Ok(db) => {
+                db.close().unwrap();
+                panic!("canonical {name} must block creating a fresh store");
+            }
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.kind(),
+            mmdb::ErrorKind::Corruption,
+            "canonical {name} must fail closed"
+        );
+    }
+}
+
+/// Build a valid store whose CURRENT MANIFEST still has `log_number == 0`:
+/// the state `VersionSet::create_with_cache` publishes before the first WAL
+/// is installed. A normally opened store appends a `log_number` edit, so the
+/// fixture creates one and truncates its MANIFEST back to the initial header
+/// and snapshot records.
+fn create_log_number_zero_store(path: &Path) {
+    const WAL_BLOCK_SIZE: usize = 32 * 1024;
+    {
+        let db = DB::open(make_opts(), path).unwrap();
+        db.close().unwrap();
+    }
+
+    let manifest = path.join("MANIFEST-000001");
+    let bytes = fs::read(&manifest).unwrap();
+    let mut offset = 0usize;
+    let mut records = 0usize;
+    while records < 2 {
+        let in_block = offset % WAL_BLOCK_SIZE;
+        if WAL_BLOCK_SIZE - in_block < 7 {
+            offset += WAL_BLOCK_SIZE - in_block;
+            continue;
+        }
+        assert!(
+            offset + 7 <= bytes.len(),
+            "MANIFEST ends before the initial snapshot record"
+        );
+        let length = u16::from_le_bytes([bytes[offset + 4], bytes[offset + 5]]) as usize;
+        let record_type = bytes[offset + 6];
+        assert!(
+            matches!(record_type, 1..=4),
+            "unexpected MANIFEST record type {record_type}"
+        );
+        if matches!(record_type, 1 | 4) {
+            records += 1;
+        }
+        offset += 7 + length;
+    }
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&manifest)
+        .unwrap()
+        .set_len(offset as u64)
+        .unwrap();
+}
+
+/// The zero-log recovery guard protects a valid initial MANIFEST from
+/// persisted DB state it does not describe. A foreign `999.wal` is not store
+/// state: a read-only reopen must ignore it instead of returning Corruption.
+#[test]
+fn zero_log_store_ignores_noncanonical_wal_on_read_only_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    create_log_number_zero_store(&path);
+    fs::write(path.join("999.wal"), b"not a wal record").unwrap();
+
+    let db =
+        DB::open_read_only(&path).expect("non-canonical 999.wal must not block read-only recovery");
+    assert_eq!(db.get(b"absent").unwrap(), None);
+    db.close().unwrap();
+}
+
+/// Writable twin: `+1.sst` is not canonical store state, so the zero-log
+/// guard must not reject a valid initial MANIFEST because of it.
+#[test]
+fn zero_log_store_ignores_noncanonical_sst_on_writable_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    create_log_number_zero_store(&path);
+    fs::write(path.join("+1.sst"), b"foreign sst").unwrap();
+
+    let db = DB::open(make_opts(), &path)
+        .expect("non-canonical +1.sst must not block writable recovery");
+    db.put(b"key", b"value").unwrap();
+    assert_eq!(db.get(b"key").unwrap(), Some(b"value".to_vec()));
+    db.close().unwrap();
+    assert!(path.join("+1.sst").exists());
+}
+
+/// Genuine canonical store files still fail the zero-log guard: they can only
+/// come from persisted state the initial MANIFEST does not account for.
+#[test]
+fn zero_log_store_rejects_canonical_store_files() {
+    for (name, read_only) in [
+        ("000007.wal", true),
+        ("000007.sst", true),
+        ("000007.wal", false),
+        ("000007.sst", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        create_log_number_zero_store(&path);
+        fs::write(path.join(name), b"persisted store state").unwrap();
+
+        let result = if read_only {
+            DB::open_read_only(&path)
+        } else {
+            DB::open(make_opts(), &path)
+        };
+        let err = match result {
+            Ok(db) => {
+                db.close().unwrap();
+                panic!("canonical {name} (read_only={read_only}) must fail closed");
+            }
+            Err(err) => err,
+        };
+        assert_eq!(
+            err.kind(),
+            mmdb::ErrorKind::Corruption,
+            "canonical {name} (read_only={read_only})"
+        );
+        assert!(
+            err.to_string().contains("zero log_number"),
+            "the zero-log guard must be the rejecting path, got: {err}"
+        );
+    }
+}
+
 #[test]
 fn enlarged_payload_preserves_later_wal_writes() {
     for adjustment in [-1isize, 0, 17] {
@@ -1486,5 +1943,36 @@ fn missing_current_preserves_existing_store_files_until_restored() {
             Some(&b"keep"[..])
         );
         reopened.close().unwrap();
+    }
+}
+
+#[test]
+fn missing_floor_wal_does_not_truncate_a_torn_manifest_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+    let sync = WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync);
+    db.put_with_options(&sync, b"latest", b"durable").unwrap();
+    db.simulate_crash();
+
+    // Remove the MANIFEST's floor WAL and leave a zero-padded torn record tail
+    // that writable recovery would otherwise truncate and sync.
+    let wal = sorted_wal_paths(dir.path()).pop().unwrap();
+    fs::remove_file(&wal).unwrap();
+    let current = fs::read_to_string(dir.path().join("CURRENT")).unwrap();
+    let manifest = dir.path().join(current.trim());
+    let mut manifest_bytes = fs::read(&manifest).unwrap();
+    manifest_bytes.extend([0u8, 0u8]);
+    fs::write(&manifest, &manifest_bytes).unwrap();
+
+    for result in [
+        DB::open_read_only(dir.path()),
+        DB::open(DbOptions::default(), dir.path()),
+    ] {
+        assert_eq!(result.err().unwrap().kind(), mmdb::ErrorKind::Corruption);
+        assert_eq!(
+            fs::read(&manifest).unwrap(),
+            manifest_bytes,
+            "a rejected open must not repair the MANIFEST"
+        );
     }
 }
