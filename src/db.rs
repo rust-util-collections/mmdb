@@ -1663,7 +1663,9 @@ impl DB {
                         // position are not proof of a safe prefix.
                         if Some(*wal_num) == recoverable_tail_wal_num
                             && reader.last_error_is_truncation()
-                            && reader.rest_is_zero_padding().unwrap_or(false)
+                            && reader
+                                .rest_is_zero_padding()
+                                .with_ctx(|| format!("checking WAL tail {}", wal_path.display()))?
                         {
                             tracing::warn!(
                                 "WAL {} has corrupt tail, stopping replay: {}",
@@ -5158,6 +5160,108 @@ mod tests {
     use super::*;
     use crate::error::ErrorKind;
     use std::time::Instant;
+
+    fn check_tail_read_error(err: &Error) {
+        use std::error::Error as _;
+
+        assert_eq!(err.kind(), ErrorKind::Io);
+        let source = err
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .expect("the failed suffix read must retain its I/O source");
+        assert_eq!(source.kind(), io::ErrorKind::Other);
+        assert!(source.to_string().contains("injected tail read failure"));
+    }
+
+    #[test]
+    fn wal_torn_tail_verification_preserves_io_error() {
+        use crate::wal::reader::FAIL_NEXT_TAIL_READ;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        db.put(b"durable", b"value").unwrap();
+        db.sync_wal().unwrap();
+        let wal = dir
+            .path()
+            .join(format!("{:06}.wal", db.inner.lock().wal_number));
+        db.simulate_crash();
+        let mut bytes = fs::read(&wal).unwrap();
+        bytes.extend_from_slice(&[0; 7]);
+        fs::write(&wal, &bytes).unwrap();
+
+        for read_only in [true, false] {
+            FAIL_NEXT_TAIL_READ.set(true);
+            let result = if read_only {
+                DB::open_read_only(dir.path())
+            } else {
+                DB::open(DbOptions::default(), dir.path())
+            };
+            let error = result.err().expect("an unchecked WAL tail must abort open");
+            check_tail_read_error(&error);
+            assert!(
+                error.to_string().contains(&wal.display().to_string()),
+                "{error}"
+            );
+            assert_eq!(fs::read(&wal).unwrap(), bytes);
+        }
+        let reopened = DB::open_read_only(dir.path()).unwrap();
+        assert_eq!(
+            reopened.get(b"durable").unwrap().as_deref(),
+            Some(&b"value"[..])
+        );
+        reopened.close().unwrap();
+        let reopened = DB::open(DbOptions::default(), dir.path()).unwrap();
+        assert_eq!(
+            reopened.get(b"durable").unwrap().as_deref(),
+            Some(&b"value"[..])
+        );
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn manifest_torn_tail_verification_preserves_io_error() {
+        use crate::wal::reader::FAIL_NEXT_TAIL_READ;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        db.put(b"durable", b"value").unwrap();
+        db.sync_wal().unwrap();
+        db.simulate_crash();
+        let manifest = dir.path().join("MANIFEST-000001");
+        let mut bytes = fs::read(&manifest).unwrap();
+        bytes.extend_from_slice(&[0; 7]);
+        fs::write(&manifest, &bytes).unwrap();
+
+        for read_only in [true, false] {
+            FAIL_NEXT_TAIL_READ.set(true);
+            let result = if read_only {
+                DB::open_read_only(dir.path())
+            } else {
+                DB::open(DbOptions::default(), dir.path())
+            };
+            let error = result
+                .err()
+                .expect("an unchecked MANIFEST tail must abort open");
+            check_tail_read_error(&error);
+            assert!(
+                error.to_string().contains(&manifest.display().to_string()),
+                "{error}"
+            );
+            assert_eq!(fs::read(&manifest).unwrap(), bytes);
+        }
+        let reopened = DB::open_read_only(dir.path()).unwrap();
+        assert_eq!(
+            reopened.get(b"durable").unwrap().as_deref(),
+            Some(&b"value"[..])
+        );
+        reopened.close().unwrap();
+        let reopened = DB::open(DbOptions::default(), dir.path()).unwrap();
+        assert_eq!(
+            reopened.get(b"durable").unwrap().as_deref(),
+            Some(&b"value"[..])
+        );
+        reopened.close().unwrap();
+    }
 
     #[test]
     fn lazy_delete_batch_sizes_the_registry_by_distinct_keys() {

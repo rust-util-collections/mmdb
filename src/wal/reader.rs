@@ -7,6 +7,12 @@ use std::path::Path;
 use crate::error::{Error, Result, ResultExt};
 use crate::wal::record::*;
 
+#[cfg(test)]
+thread_local! {
+    /// Fail the next suffix read used to verify a potentially torn log tail.
+    pub(crate) static FAIL_NEXT_TAIL_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// WAL reader. Reads records from a WAL file, handling fragmentation.
 pub struct WalReader {
     reader: BufReader<File>,
@@ -71,6 +77,10 @@ impl WalReader {
     pub fn rest_is_zero_padding(&mut self) -> Result<bool> {
         let mut buf = [0u8; 4096];
         loop {
+            #[cfg(test)]
+            if FAIL_NEXT_TAIL_READ.with(|fail| fail.replace(false)) {
+                return Err(std::io::Error::other("injected tail read failure")).ctx();
+            }
             match self.reader.read(&mut buf) {
                 Ok(0) => return Ok(true),
                 Ok(n) => {
@@ -789,7 +799,7 @@ mod tests {
         assert_eq!(reader.read_record().unwrap().unwrap(), b"complete-one");
         let err = reader.read_record().unwrap_err();
         let recoverable =
-            reader.last_error_is_truncation() && reader.rest_is_zero_padding().unwrap_or(false);
+            reader.last_error_is_truncation() && reader.rest_is_zero_padding().unwrap();
         assert!(
             !recoverable,
             "a zero type in front of a later record must not be a recoverable torn tail, got {err}"

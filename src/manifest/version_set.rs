@@ -434,7 +434,8 @@ impl VersionSet {
     }
 
     fn validate_uncommitted_initial_manifest(path: &Path) -> Result<()> {
-        let mut reader = WalReader::new(path).ctx()?;
+        let mut reader =
+            WalReader::new(path).with_ctx(|| format!("checking MANIFEST {}", path.display()))?;
         match reader.read_record() {
             Ok(None) => return Ok(()),
             Ok(Some(data)) => {
@@ -442,7 +443,9 @@ impl VersionSet {
             }
             Err(_)
                 if reader.last_error_is_truncation()
-                    && reader.rest_is_zero_padding().unwrap_or(false) =>
+                    && reader
+                        .rest_is_zero_padding()
+                        .with_ctx(|| format!("checking MANIFEST tail {}", path.display()))? =>
             {
                 return Ok(());
             }
@@ -468,7 +471,9 @@ impl VersionSet {
                 }
                 Err(_)
                     if reader.last_error_is_truncation()
-                        && reader.rest_is_zero_padding().unwrap_or(false) =>
+                        && reader.rest_is_zero_padding().with_ctx(|| {
+                            format!("checking MANIFEST tail {}", path.display())
+                        })? =>
                 {
                     return Ok(());
                 }
@@ -724,7 +729,9 @@ impl VersionSet {
                 // fail the open instead of treating a zero suffix as proof.
                 Err(e)
                     if reader.last_error_is_truncation()
-                        && reader.rest_is_zero_padding().unwrap_or(false) =>
+                        && reader.rest_is_zero_padding().with_ctx(|| {
+                            format!("checking MANIFEST tail {}", manifest_path.display())
+                        })? =>
                 {
                     tracing::warn!("MANIFEST {} has corrupt tail: {}", manifest_name, e);
                     break;
@@ -1433,6 +1440,55 @@ impl VersionSet {
 mod tests {
     use super::*;
     use crate::ErrorKind;
+
+    fn check_initial_manifest_tail_read_error(has_header: bool) {
+        use crate::{DB, DbOptions, wal::reader::FAIL_NEXT_TAIL_READ};
+        use std::error::Error as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("MANIFEST-000001");
+        let mut bytes = if has_header {
+            let versions = VersionSet::create(dir.path(), 7).unwrap();
+            drop(versions);
+            fs::remove_file(dir.path().join("CURRENT")).unwrap();
+            let mut reader = WalReader::new(&manifest).unwrap();
+            reader.read_record().unwrap().expect("initial header");
+            let header_end = reader.last_valid_offset() as usize;
+            drop(reader);
+            let mut bytes = fs::read(&manifest).unwrap();
+            bytes.truncate(header_end);
+            bytes
+        } else {
+            Vec::new()
+        };
+        bytes.extend_from_slice(&[0; 7]);
+        fs::write(&manifest, &bytes).unwrap();
+
+        FAIL_NEXT_TAIL_READ.set(true);
+        let error = DB::open(DbOptions::default(), dir.path())
+            .err()
+            .expect("an unchecked initial MANIFEST tail must abort creation");
+        assert_eq!(error.kind(), ErrorKind::Io);
+        let source = error
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .expect("the failed suffix read must retain its I/O source");
+        assert_eq!(source.kind(), io::ErrorKind::Other);
+        assert!(source.to_string().contains("injected tail read failure"));
+        assert_eq!(fs::read(&manifest).unwrap(), bytes);
+        let reopened = DB::open(DbOptions::default(), dir.path()).unwrap();
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn initial_manifest_header_tail_verification_preserves_io_error() {
+        check_initial_manifest_tail_read_error(false);
+    }
+
+    #[test]
+    fn initial_manifest_edit_tail_verification_preserves_io_error() {
+        check_initial_manifest_tail_read_error(true);
+    }
 
     #[test]
     fn bulk_deletions_preserve_live_order_and_publish_only_valid_edits() {
