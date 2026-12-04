@@ -219,7 +219,7 @@ mod tests {
                 false_positives += 1;
             }
         }
-        // With 10 bits per key and 4 keys, FP rate should be ~1%
+        // Four keys occupy only a small fraction of the minimum 64-byte line.
         assert!(
             false_positives < 50,
             "too many false positives: {}",
@@ -310,8 +310,8 @@ mod tests {
         let keys: Vec<&[u8]> = vec![b"aaa", b"bbb", b"ccc"];
         let filter = bf.create_filter(&keys).unwrap();
 
-        // Filter should still be valid (at least 2 bytes: min 64 bits -> 8 bytes + 1 for k)
-        assert!(filter.len() >= 2);
+        // Even a zero-bit budget uses one 64-byte line.
+        assert_eq!(filter.len(), 64);
 
         // Inserted keys should still match (bloom has no false negatives)
         for &key in &keys {
@@ -327,7 +327,7 @@ mod tests {
     fn test_bloom_very_high_bits() {
         // bits_per_key=100 should work and have very low FP rate
         let bf = BloomFilter::new(100);
-        // k is clamped to max 30
+        // The blocked filter uses eight probes regardless of the bit budget.
 
         let keys: Vec<Vec<u8>> = (0..100)
             .map(|i| format!("key_{:04}", i).into_bytes())

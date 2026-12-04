@@ -392,12 +392,9 @@ mod tests {
         assert!(it.error().is_none());
     }
 
-    /// Regression: a key too short to decode as an `InternalKey` must not
-    /// look like a legitimately empty range. `next_back()`'s first call
-    /// extracts the underlying `DBIterator` via `mem::replace` before
-    /// calling `seek_to_last()`; every path out of that transition —
-    /// including the `!valid()` early return exercised here — must
-    /// restore it so `error()` can still report what stopped iteration.
+    /// A key too short to decode as an `InternalKey` must not look like a
+    /// legitimately empty range. The first `next_back()` checks the retained
+    /// cursor before repositioning, so `error()` can report the failure.
     #[test]
     fn test_lazy_next_back_first_call_surfaces_decode_error() {
         let sources = vec![vec![(b"short".to_vec(), b"v".to_vec())]];
@@ -412,10 +409,8 @@ mod tests {
         assert!(err.to_string().contains("too short"), "got {err}");
     }
 
-    /// Same bug, hit on the second `next_back()` after a direction switch
-    /// (`LazyFwdResumed` -> `LazyBackStarted`), which re-seeks via the same
-    /// extract-then-early-return-prone pattern as the first-call transition
-    /// above, at a different call site.
+    /// A second `next_back()` after a forward resumption must also retain an
+    /// error encountered while re-seeking the remaining window.
     #[test]
     fn test_lazy_next_back_after_direction_switch_surfaces_decode_error() {
         use crate::types::{InternalKey, ValueType};
@@ -423,12 +418,11 @@ mod tests {
         // "a", "n", "z" are valid; "m" has a well-formed length but an
         // unrecognized value_type byte, so it sorts normally by its user
         // key instead of the "too-short" shortcut that always sorts first
-        // (see `compare_internal_key`). Resolving a backward entry decodes
-        // whichever entry immediately precedes it (to confirm there is no
-        // further same-user-key version) — placing "m" directly before
-        // "n" means resolving "z" (peeks "n") and forward-resolving "a"
-        // both stay clean, and only the *second* next_back(), which lands
-        // on "n", is the one that peeks "m" and hits the decode error.
+        // (see `compare_internal_key`). The first next_back() and the
+        // forward resumption to "a" stay clean. The second next_back() then
+        // enters the reverse transition: `cursor.key()` materializes the
+        // pending forward position, decodes the malformed "m", and returns
+        // that error before `seek_to_last()` runs.
         let a = InternalKey::new(b"a", 10, ValueType::Value).into_bytes();
         let n = InternalKey::new(b"n", 8, ValueType::Value).into_bytes();
         let z = InternalKey::new(b"z", 5, ValueType::Value).into_bytes();
@@ -449,8 +443,7 @@ mod tests {
         assert!(matches!(it.inner, BidiInner::Lazy { backward: true, .. }));
         assert!(it.error().is_none());
 
-        // next(): re-seeks forward below "z", lands on "a" — decodes fine,
-        // transitions to LazyFwdResumed.
+        // next(): re-seeks forward below "z" and lands on "a" — decodes fine.
         assert_eq!(it.next().unwrap().0, b"a");
         assert!(matches!(
             it.inner,
@@ -461,9 +454,11 @@ mod tests {
         ));
         assert!(it.error().is_none());
 
-        // 2nd next_back(): LazyFwdResumed's handler re-seeks to the largest
-        // key below "z", which is "n" — resolving it decodes the
-        // immediately preceding malformed "m" entry.
+        // 2nd next_back(): entering the reverse transition calls
+        // `cursor.key()` to preserve the next forward position. That
+        // materializes the pending forward position and decodes the
+        // malformed "m" entry before any reverse re-seek, so the error is
+        // retained.
         assert!(it.next_back().is_none());
         let err = it
             .error()

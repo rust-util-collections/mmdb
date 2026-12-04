@@ -167,7 +167,6 @@ const FO_SHARDS: usize = 16;
 #[cfg(test)]
 thread_local! {
     static CACHE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static MAINTAIN_AFTER_INSERT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BEFORE_TAKE_FILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     static AFTER_TAKE_FILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -742,11 +741,11 @@ impl BlockCache {
         if !self.is_enabled() {
             return;
         }
-        #[cfg(test)]
-        let _ = MAINTAIN_AFTER_INSERT.replace(false);
         let key = (self.member, file_number, block_offset);
-        // Block weights fit in u32. A larger allocation cannot be charged in
-        // full, and a replacement must retire any older cached value.
+        // Charge the backing allocation as a u32 byte weight. An allocation
+        // whose capacity cannot be represented, or exceeds the whole cache,
+        // is not admitted; retire any older cached value at this key so a
+        // rejected replacement cannot leave stale bytes visible.
         // Lock hierarchy: `segment[i]` -> `overflow` -> `FileOffsetsIndex`.
         let Ok(weight) = u32::try_from(value.0.raw_arc().capacity().max(1)) else {
             self.pool.invalidate_key(&key);
@@ -994,12 +993,19 @@ mod tests {
     fn eviction_during_insert_prunes_reverse_offsets() {
         let cache = BlockCache::new(1);
         for offset in 0..1024 {
-            // A concurrent maintenance pass can evict an oversized block
-            // as soon as insertion makes it visible to moka.
-            MAINTAIN_AFTER_INSERT.set(true);
-            cache.insert(1, offset, vec![7; 2]);
+            // Each one-byte insert evicts the preceding block synchronously.
+            cache.insert(1, offset, vec![7]);
         }
-        cache.pool.run_pending_tasks();
+        assert_eq!(cache.entry_count(), 1);
+        assert_eq!(*cache.get(1, 1023).unwrap(), vec![7]);
+        {
+            let shard =
+                cache.pool.index.shards[FileOffsetsIndex::shard_for(cache.member, 1)].lock();
+            let offsets = shard.get(&(cache.member, 1)).unwrap();
+            assert_eq!(offsets.len(), 1);
+            assert!(offsets.contains(&1023));
+        }
+        cache.invalidate_file(1);
         assert_eq!(cache.entry_count(), 0);
         for shard in &cache.pool.index.shards {
             assert!(shard.lock().is_empty());
@@ -1072,13 +1078,13 @@ mod tests {
         assert_eq!(cache.pinned.load().entries.len(), 1);
 
         // A normal (non-pinned) insert for another key does not change the pins,
-        // and is still reachable once the fast path falls through to moka.
+        // and is still reachable once the fast path falls through to Clock.
         cache.insert(2, 0, vec![1, 2, 3]);
         assert_eq!(cache.pinned.load().entries.len(), 1);
         assert_eq!(*cache.get(2, 0).unwrap(), vec![1, 2, 3]);
 
         // Unpinning publishes an empty snapshot; pinned entries are never
-        // mirrored into the moka-backed store, so the lookup now misses entirely.
+        // mirrored into the Clock store, so the lookup now misses entirely.
         cache.unpin_file(1);
         assert_eq!(cache.pinned.load().entries.len(), 0);
         assert!(cache.get(1, 0).is_none());
@@ -1425,8 +1431,12 @@ mod tests {
         let cache_for_hook = Arc::clone(&cache);
         AFTER_TAKE_FILE.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(move || {
-                // Re-adds `(member, 7, 0)` into `FileOffsetsIndex` via overflow
-                // after `take_file` already drained the previous offset set.
+                // `take_file` drains only the reverse index; the segmented
+                // tier still holds `(member, 7, 0)`. The concurrent overflow
+                // admission therefore replaces that live segmented entry
+                // (`seg.remove_key == true`, `replaced == true`) and skips
+                // `index.add`; `invalidate_file` then removes the moved
+                // overflow entry through `invalidate_key`.
                 cache_for_hook.insert(7, 0, vec![0x22; 2 * 1024 * 1024]);
             }));
         });

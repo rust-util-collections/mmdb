@@ -418,7 +418,7 @@ mod tests {
     #[test]
     fn test_same_seq_not_deleted() {
         // A range tombstone at seq=5 must NOT delete entries also at seq=5.
-        // This preserves atomicity for WriteBatch (delete_range + put at same seq).
+        // Distinct WriteBatch operations receive separate, ordered sequences.
         let mut tracker = RangeTombstoneTracker::new(10);
         tracker.add(b"a".to_vec(), b"z".to_vec(), 5);
         tracker.reset();
@@ -727,10 +727,13 @@ mod tests {
     /// Exhaustive differential check against a brute-force oracle over a
     /// deliberately messy mix: full nesting, partial overlap, exact
     /// adjacency, identical ranges at different levels/seqs, and duplicate
-    /// seqs at different levels (which compaction's bottommost seq-zeroing
-    /// can legitimately produce — see `test_same_seq_not_deleted`-style
-    /// scenarios at scale). Covers every requested key/snapshot/level
-    /// combination, not just a few hand-picked points.
+    /// seqs at different levels. Range-tombstone sequences are preserved,
+    /// not zeroed like bottommost point values; a file split clips one range
+    /// fragment into adjacent output files that share the sequence number but
+    /// have distinct key bounds, and those files can later compact
+    /// independently, so the same sequence may appear at more than one level.
+    /// Covers every requested key/snapshot/level combination,
+    /// not just a few hand-picked points.
     #[test]
     fn test_fragmented_matches_brute_force_oracle() {
         fn brute_force(

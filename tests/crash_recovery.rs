@@ -910,7 +910,10 @@ fn test_missing_referenced_sst_fails_open() {
         .filter(|e| e.path().extension().is_some_and(|ext| ext == "sst"))
         .map(|e| e.path())
         .collect();
-    let has_sst_files = !sst_files.is_empty();
+    assert!(
+        !sst_files.is_empty(),
+        "explicit flush must install at least one SST"
+    );
     for sst in &sst_files {
         fs::remove_file(sst).unwrap();
     }
@@ -918,23 +921,20 @@ fn test_missing_referenced_sst_fails_open() {
     // Phase 2: reopen — with SST files deleted but MANIFEST referencing them,
     // recovery MUST detect the corruption and return an error. Silently
     // losing data is worse than failing loudly.
-    if has_sst_files {
-        let result = DB::open(make_opts(), &path);
+    for read_only in [true, false] {
+        let result = if read_only {
+            DB::open_read_only(&path)
+        } else {
+            DB::open(make_opts(), &path)
+        };
+        let err = result
+            .err()
+            .expect("recovery must fail when MANIFEST references missing SST files");
+        assert_eq!(err.kind(), mmdb::ErrorKind::Corruption);
         assert!(
-            result.is_err(),
-            "recovery should fail when MANIFEST references missing SST files"
+            err.to_string().contains("failed to open referenced SST"),
+            "{err}"
         );
-    } else {
-        // If no SSTs were created (all data in WAL), recovery should succeed
-        let db = DB::open(make_opts(), &path).unwrap();
-        let mut recovered = 0;
-        for i in 0..50 {
-            let key = format!("flush_key_{:04}", i);
-            if db.get(key.as_bytes()).unwrap().is_some() {
-                recovered += 1;
-            }
-        }
-        assert_eq!(recovered, 50);
     }
 }
 
@@ -1268,7 +1268,7 @@ fn test_crash_after_compaction() {
 /// the CURRENT publish step writes per-attempt `CURRENT.tmp.<N>` files
 /// and a crash between
 /// the temp write and the atomic rename leaves one behind. Reopen must
-/// sweep both spellings — and must not touch unrelated files.
+/// sweep the canonical numeric temp file without touching unrelated files.
 #[test]
 fn test_reopen_removes_stale_current_tmp_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -1812,11 +1812,7 @@ fn earlier_wal_truncated_after_block_trailer_fails_closed_while_tail_wal_recover
     db.put_with_options(&sync, b"b", b"in_block_1").unwrap();
     db.simulate_crash();
 
-    let wal1 = fs::read_dir(dir.path())
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| p.extension().is_some_and(|e| e == "wal"))
-        .unwrap();
+    let wal1 = sorted_wal_paths(dir.path()).pop().unwrap();
     let full_wal1 = fs::read(&wal1).unwrap();
     assert!(
         full_wal1.len() > 32768,
@@ -1824,17 +1820,51 @@ fn earlier_wal_truncated_after_block_trailer_fails_closed_while_tail_wal_recover
     );
     assert_eq!(&full_wal1[32764..32768], &[0, 0, 0, 0]);
 
-    // Plant a non-empty newer WAL (e.g. from a later write before crash) while
-    // truncating the earlier WAL at exact BLOCK_SIZE (losing "b" in block 1).
+    // A newer WAL must carry a strictly increasing sequence. Reusing the
+    // earlier bytes would let duplicate-sequence rejection satisfy the
+    // Corruption assertion even if the earlier trailer were accepted.
     let wal2 = dir.path().join("000099.wal");
-    fs::write(&wal2, &full_wal1[..32764]).unwrap();
-    fs::write(&wal1, &full_wal1[..32768]).unwrap();
+    fs::write(&wal2, encode_full_wal_record(3, b"c", b"from_newer_wal")).unwrap();
 
-    for res in [
-        DB::open_read_only(dir.path()),
-        DB::open(DbOptions::default(), dir.path()),
-    ] {
-        assert_eq!(res.err().unwrap().kind(), mmdb::ErrorKind::Corruption);
+    // Clean two-WAL control: both WALs replay, including the successor record.
+    let clean = DB::open_read_only(dir.path()).unwrap();
+    assert_eq!(clean.get(b"a").unwrap().as_deref(), Some(val_a.as_slice()));
+    assert_eq!(
+        clean.get(b"b").unwrap().as_deref(),
+        Some(&b"in_block_1"[..])
+    );
+    assert_eq!(
+        clean.get(b"c").unwrap().as_deref(),
+        Some(&b"from_newer_wal"[..])
+    );
+    clean.close().unwrap();
+
+    // Tear the earlier WAL at byte 32768, immediately after its complete
+    // 4-byte block trailer. Because a non-empty successor makes it a non-tail
+    // WAL, recovery must reject that WAL for the trailer that promises a
+    // following record instead of attributing a duplicate or wrong-file
+    // sequence.
+    fs::write(&wal1, &full_wal1[..32768]).unwrap();
+    let torn = fs::read(&wal1).unwrap();
+    for read_only in [true, false] {
+        let result = if read_only {
+            DB::open_read_only(dir.path())
+        } else {
+            DB::open(DbOptions::default(), dir.path())
+        };
+        let error = result.err().expect("a torn earlier WAL must fail the open");
+        assert_eq!(error.kind(), mmdb::ErrorKind::Corruption);
+        let detail = error.to_string();
+        assert!(
+            detail.contains(&format!("replaying WAL {}", wal1.display())),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("WAL block trailer without following record"),
+            "{detail}"
+        );
+        assert!(!detail.contains("not strictly greater"), "{detail}");
+        assert_eq!(fs::read(&wal1).unwrap(), torn);
     }
     assert!(wal1.exists(), "corrupt earlier WAL must be preserved");
 
