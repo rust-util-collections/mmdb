@@ -224,6 +224,11 @@ pub struct VersionSet {
     /// MANIFEST writer, behind its own lock so `sync` can be called
     /// without holding the main DB mutex.
     manifest_writer: Arc<Mutex<Option<WalWriter>>>,
+    /// Valid MANIFEST offset recorded by writable recovery when a torn tail
+    /// must be discarded. The destructive truncation is deferred until after
+    /// WAL replay validates the store, so a pre-repair failure leaves every
+    /// MANIFEST byte intact.
+    pending_manifest_repair: Mutex<Option<u64>>,
     /// Open store-directory handle shared across unlocked SST and CURRENT
     /// directory syncs so `sync_all()` and `poisoned` publication serialize.
     parent_dir: Arc<Mutex<Option<fs::File>>>,
@@ -241,7 +246,9 @@ pub struct VersionSet {
     /// or a rotation published a new MANIFEST whose durability could not be
     /// confirmed. While poisoned, `log_and_apply` fails fast *before*
     /// applying anything, so callers can rely on the invariant "Err ⇒ edit
-    /// not applied". Recovery on reopen truncates any torn tail.
+    /// not applied". Writable recovery defers truncating a torn tail until
+    /// WAL replay validates the store, so a failure before that repair leaves
+    /// the MANIFEST intact.
     ///
     /// Shared (`Arc`) so the DB can observe poisoning lock-free in
     /// `check_usable` and poison it from `manifest_sync_handle` sync sites
@@ -565,6 +572,7 @@ impl VersionSet {
             last_sequence: 0,
             manifest_number,
             manifest_writer: Arc::new(Mutex::new(Some(manifest_writer))),
+            pending_manifest_repair: Mutex::new(None),
             parent_dir: Arc::new(Mutex::new(Some(parent_dir))),
             table_cache,
             edits_since_snapshot: 0,
@@ -723,8 +731,9 @@ impl VersionSet {
                 Ok(Some(data)) => data,
                 Ok(None) => break,
                 // Tolerate only structural short-reads when nothing but zero
-                // padding follows (torn tail); `open_append_truncated` below
-                // then discards the tail. Checksum/type failure after a full
+                // padding follows (torn tail); writable recovery records the
+                // valid offset and truncates it only after WAL replay
+                // validates the store. Checksum/type failure after a full
                 // untrusted length read can already have skipped later edits —
                 // fail the open instead of treating a zero suffix as proof.
                 Err(e)
@@ -912,13 +921,25 @@ impl VersionSet {
                 )));
             }
         }
-        let (manifest_writer, parent_dir) = if !writable {
-            (None, None)
+        // Defer the destructive tail truncation until after WAL replay
+        // validates the store: an unreadable floor, corrupt earlier WAL, or
+        // other replay failure must leave every MANIFEST byte intact so
+        // recovery can be retried after the underlying problem is fixed.
+        let (manifest_writer, parent_dir, pending_manifest_repair) = if !writable {
+            (None, None, None)
         } else {
             let valid_offset = reader.last_valid_offset();
-            let writer = WalWriter::open_append_truncated(&manifest_path, valid_offset).ctx()?;
             let dir_file = fs::File::open(db_path).ctx()?;
-            (Some(writer), Some(dir_file))
+            let manifest_len = fs::metadata(&manifest_path)
+                .with_ctx(|| format!("stat MANIFEST {}", manifest_path.display()))?
+                .len();
+            if valid_offset < manifest_len {
+                (None, Some(dir_file), Some(valid_offset))
+            } else {
+                let writer =
+                    WalWriter::open_append_truncated(&manifest_path, valid_offset).ctx()?;
+                (Some(writer), Some(dir_file), None)
+            }
         };
 
         let live_file_numbers: HashSet<u64, FastBuildHasher> = live_files.keys().copied().collect();
@@ -934,12 +955,41 @@ impl VersionSet {
             last_sequence,
             manifest_number,
             manifest_writer: Arc::new(Mutex::new(manifest_writer)),
+            pending_manifest_repair: Mutex::new(pending_manifest_repair),
             parent_dir: Arc::new(Mutex::new(parent_dir)),
             table_cache,
             edits_since_snapshot: edits_replayed,
             poisoned: Arc::new(AtomicBool::new(false)),
             has_bg_error: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Install the deferred writable-recovery writer, truncating the torn
+    /// MANIFEST tail at the offset recorded during recovery. Called after WAL
+    /// replay validates the store and before allocating a fresh active WAL or
+    /// appending a manifest edit.
+    pub(crate) fn ensure_writable_manifest(&self) -> Result<()> {
+        let mut writer = self.manifest_writer.lock();
+        if writer.is_some() {
+            return Ok(());
+        }
+        let mut pending = self.pending_manifest_repair.lock();
+        let Some(valid_offset) = pending.take() else {
+            return Err(Error::read_only());
+        };
+        let manifest_path = self
+            .db_path
+            .join(format!("MANIFEST-{:06}", self.manifest_number));
+        match WalWriter::open_append_truncated(&manifest_path, valid_offset).ctx() {
+            Ok(manifest_writer) => {
+                *writer = Some(manifest_writer);
+                Ok(())
+            }
+            Err(e) => {
+                *pending = Some(valid_offset);
+                Err(e)
+            }
+        }
     }
 
     /// Append a metadata-only edit. New SST references require a directory sync token.
@@ -954,7 +1004,7 @@ impl VersionSet {
 
     #[cfg(test)]
     pub fn log_and_apply(&mut self, edit: VersionEdit) -> Result<()> {
-        if self.manifest_writer.lock().is_none() {
+        if self.manifest_writer.lock().is_none() && self.pending_manifest_repair.lock().is_none() {
             return Err(Error::read_only());
         }
         if edit.new_files.is_empty() {
@@ -976,7 +1026,7 @@ impl VersionSet {
         _synced: DirSynced,
         tables: Option<Vec<TableFile>>,
     ) -> Result<()> {
-        if self.manifest_writer.lock().is_none() {
+        if self.manifest_writer.lock().is_none() && self.pending_manifest_repair.lock().is_none() {
             return Err(Error::read_only());
         }
         check_manifest_poison(&self.poisoned)?;
@@ -1101,6 +1151,10 @@ impl VersionSet {
         // Callers on hot paths should release the main lock and call
         // `sync_manifest()` separately to avoid stalling other operations.
         let encoded = edit.encode();
+        // A deferred recovery repair runs here if the caller did not already
+        // materialize the writer, after every edit validation above and
+        // immediately before the append that needs the manifest open for writing.
+        self.ensure_writable_manifest()?;
         #[cfg(test)]
         if let Some(hook) = BEFORE_MANIFEST_APPEND.with(|h| h.borrow_mut().take()) {
             hook();
@@ -1181,6 +1235,7 @@ impl VersionSet {
     /// The SST builder or recovery path syncs the parent directory before
     /// publication. This call syncs the MANIFEST containing those references.
     pub fn sync_manifest(&self) -> Result<()> {
+        self.ensure_writable_manifest()?;
         confirm_manifest_durable(&self.manifest_writer, &self.poisoned)
     }
 
@@ -1198,6 +1253,7 @@ impl VersionSet {
     /// Release this handle's readers and writer after the last worker exits.
     pub fn release_files(&mut self) {
         self.manifest_writer.lock().take();
+        self.pending_manifest_repair.lock().take();
         self.parent_dir.lock().take();
         self.live_file_numbers.clear();
         self.current = Arc::new(Version::new(self.num_levels));

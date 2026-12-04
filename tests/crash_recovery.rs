@@ -1976,3 +1976,124 @@ fn missing_floor_wal_does_not_truncate_a_torn_manifest_tail() {
         );
     }
 }
+
+/// A directory at the canonical floor path is not a usable WAL. Writable
+/// recovery must report its real I/O error before any MANIFEST tail repair,
+/// leaving every byte available for a later open after the path is fixed.
+#[cfg(unix)]
+#[test]
+fn directory_floor_wal_does_not_truncate_a_torn_manifest_tail() {
+    use std::error::Error as _;
+    use std::io;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+    let sync = WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync);
+    db.put_with_options(&sync, b"latest", b"durable").unwrap();
+    db.simulate_crash();
+
+    let wal = sorted_wal_paths(dir.path()).pop().unwrap();
+    let wal_bytes = fs::read(&wal).unwrap();
+    fs::remove_file(&wal).unwrap();
+    fs::create_dir(&wal).unwrap();
+    let current = fs::read_to_string(dir.path().join("CURRENT")).unwrap();
+    let manifest = dir.path().join(current.trim());
+    let valid_manifest = fs::read(&manifest).unwrap();
+    let mut torn_manifest = valid_manifest.clone();
+    torn_manifest.extend([0u8, 0u8]);
+    fs::write(&manifest, &torn_manifest).unwrap();
+
+    for read_only in [true, false] {
+        let result = if read_only {
+            DB::open_read_only(dir.path())
+        } else {
+            DB::open(DbOptions::default(), dir.path())
+        };
+        let error = result.err().expect("a directory floor must abort the open");
+        assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+        let source = error
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .expect("the unreadable floor must retain its I/O source");
+        assert_eq!(source.raw_os_error(), Some(libc::EISDIR));
+        assert_eq!(
+            fs::read(&manifest).unwrap(),
+            torn_manifest,
+            "a rejected open must not repair the MANIFEST"
+        );
+        assert!(wal.is_dir());
+    }
+
+    // Restoring a readable, valid floor lets writable recovery proceed and
+    // discard the torn tail before appending its recovery edit.
+    fs::remove_dir(&wal).unwrap();
+    fs::write(&wal, &wal_bytes).unwrap();
+    let reopened = DB::open(DbOptions::default(), dir.path()).unwrap();
+    assert_eq!(
+        reopened.get(b"latest").unwrap().as_deref(),
+        Some(&b"durable"[..])
+    );
+    reopened.close().unwrap();
+}
+
+/// Deferring torn MANIFEST repair past WAL replay must still materialize the
+/// MANIFEST writer before creating a fresh active WAL. Otherwise repeated
+/// failed writable opens against a read-only (`0o444`) torn MANIFEST leak a
+/// new empty `.wal` file on every attempt.
+#[cfg(unix)]
+#[test]
+fn readonly_torn_manifest_open_failure_does_not_leak_empty_wal() {
+    use std::error::Error as _;
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+    let sync = WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync);
+    db.put_with_options(&sync, b"latest", b"durable").unwrap();
+    db.simulate_crash();
+
+    let current = fs::read_to_string(dir.path().join("CURRENT")).unwrap();
+    let manifest = dir.path().join(current.trim());
+    let mut torn_manifest = fs::read(&manifest).unwrap();
+    torn_manifest.extend([0u8, 0u8]);
+    fs::write(&manifest, &torn_manifest).unwrap();
+
+    let original_perms = fs::metadata(&manifest).unwrap().permissions();
+    fs::set_permissions(&manifest, fs::Permissions::from_mode(0o444)).unwrap();
+    if fs::OpenOptions::new().write(true).open(&manifest).is_ok() {
+        // Privileged processes bypass mode-0444 checks; skip when unwritable
+        // mode cannot be enforced.
+        fs::set_permissions(&manifest, original_perms).unwrap();
+        return;
+    }
+
+    let initial_wals = sorted_wal_paths(dir.path());
+    assert_eq!(initial_wals.len(), 1);
+
+    for _ in 0..2 {
+        let error = DB::open(DbOptions::default(), dir.path())
+            .err()
+            .expect("a read-only torn MANIFEST must abort writable open");
+        assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+        let source = error
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .expect("failed MANIFEST open must retain its I/O source");
+        assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            sorted_wal_paths(dir.path()),
+            initial_wals,
+            "a failed writable open must not leak a fresh empty WAL"
+        );
+        assert_eq!(fs::read(&manifest).unwrap(), torn_manifest);
+    }
+
+    fs::set_permissions(&manifest, original_perms).unwrap();
+    let reopened = DB::open(DbOptions::default(), dir.path()).unwrap();
+    assert_eq!(
+        reopened.get(b"latest").unwrap().as_deref(),
+        Some(&b"durable"[..])
+    );
+    reopened.close().unwrap();
+}

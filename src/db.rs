@@ -1696,6 +1696,12 @@ impl DB {
             // replayed memtable remains live and is published below.
             (None, versions.log_number())
         } else {
+            // WAL replay has validated the store; open and truncate any
+            // deferred torn MANIFEST tail before allocating or creating the
+            // fresh active WAL so an unwritable MANIFEST fails without leaking
+            // an empty WAL file on disk.
+            versions.ensure_writable_manifest().ctx()?;
+
             // Create the fresh WAL up front so its number can be recorded in the
             // SAME MANIFEST edit that installs the recovered SST. Otherwise a crash
             // between installing the SST and advancing `log_number` would replay the
