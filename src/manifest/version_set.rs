@@ -509,7 +509,9 @@ impl VersionSet {
                     ));
                 }
                 Some((StoreFileKind::Manifest, 1)) => {
-                    Self::validate_uncommitted_initial_manifest(&entry.path()).ctx()?;
+                    let manifest_path = entry.path();
+                    Self::verify_replaceable_store_file(&manifest_path)?;
+                    Self::validate_uncommitted_initial_manifest(&manifest_path).ctx()?;
                 }
                 Some((StoreFileKind::Manifest, _)) => {
                     return Err(Error::corruption(format!(
@@ -518,10 +520,16 @@ impl VersionSet {
                 }
                 // Creation writes CURRENT.tmp.1 before renaming it; an
                 // interrupted creation can leave that retryable temp behind.
+                // Validate it now, before create_with_cache rewrites
+                // MANIFEST-000001: a FIFO would otherwise block the publish,
+                // a directory would fail only after the MANIFEST changed, and
+                // a symlink would redirect the write to its target.
                 // A rotated number means a publication was interrupted after
                 // an established store existed, so the missing CURRENT is not
                 // explainable by a create retry.
-                Some((StoreFileKind::CurrentTmp, 1)) => {}
+                Some((StoreFileKind::CurrentTmp, 1)) => {
+                    Self::verify_replaceable_store_file(&entry.path())?;
+                }
                 Some((StoreFileKind::CurrentTmp, _)) => {
                     return Err(Error::corruption(format!(
                         "CURRENT is missing alongside rotated {name}"
@@ -531,6 +539,29 @@ impl VersionSet {
             }
         }
         Ok(())
+    }
+
+    /// Reject a pre-existing store file that `File::create` cannot replace
+    /// safely. The path may be absent for a fresh publication or interrupted
+    /// initial creation. A FIFO, socket, or device would block or produce an
+    /// unusable descriptor, a directory would report `EISDIR` only after a
+    /// later rewrite, and a symlink would redirect `File::create` to truncate
+    /// or create its target. Only the directory entry itself may be a regular
+    /// file.
+    fn verify_replaceable_store_file(path: &Path) -> Result<()> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).with_ctx(|| format!("checking {}", path.display())),
+        };
+        if meta.is_file() {
+            return Ok(());
+        }
+        let error = Error::io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("store path {} is not a regular file", path.display()),
+        ));
+        Err(error.context(format!("checking {}", path.display())))
     }
 
     /// Create a new database store's VersionSet, rejecting directories that
@@ -671,9 +702,15 @@ impl VersionSet {
         table_cache: Option<Arc<TableCache>>,
         enforce_db_wal_floor: bool,
     ) -> Result<Self> {
-        // Read CURRENT to find manifest file
+        // Read CURRENT to find manifest file. Validate the path type before
+        // `fs::read` so a FIFO or device cannot block the open or supply EOF
+        // as if it were an existing store marker; directories still reach
+        // `fs::read` and report their own EISDIR.
         let current_path = db_path.join("CURRENT");
-        let contents = fs::read(&current_path).with_ctx(|| "reading CURRENT")?;
+        crate::db::directory::verify_openable_store_path(&current_path)
+            .with_ctx(|| format!("checking CURRENT {}", current_path.display()))?;
+        let contents = fs::read(&current_path)
+            .with_ctx(|| format!("reading CURRENT {}", current_path.display()))?;
         let manifest_name = std::str::from_utf8(&contents)
             .map_err(|e| Error::corruption("CURRENT contains invalid UTF-8").with_source(e))?;
         let manifest_name = manifest_name.trim_end_matches(['\r', '\n']);
@@ -892,12 +929,27 @@ impl VersionSet {
                                 "MANIFEST has zero log_number alongside existing SST files",
                             ));
                         }
-                        Some((StoreFileKind::Wal, _))
-                            if entry.metadata().with_ctx(|| "stat WAL")?.len() > 0 =>
-                        {
-                            return Err(Error::corruption(
-                                "MANIFEST has zero log_number alongside non-empty WAL",
-                            ));
+                        Some((StoreFileKind::Wal, _)) => {
+                            // Validate the followed target before `File::open`
+                            // or a length read: a canonical WAL symlinked to a
+                            // FIFO reports `Io` naming the WAL instead of a
+                            // pathless `Corruption` from the symlink length.
+                            // Directories pass validation and remain governed
+                            // by the non-empty check below.
+                            let wal_path = entry.path();
+                            crate::db::directory::verify_openable_store_path(&wal_path)
+                                .with_ctx(|| format!("checking WAL {}", wal_path.display()))?;
+                            let meta = fs::metadata(&wal_path)
+                                .with_ctx(|| format!("stat WAL {}", wal_path.display()))?;
+                            // Only a regular file can carry a non-empty WAL.
+                            // A directory reports its own EISDIR when replay
+                            // opens it; filesystem-dependent directory sizes
+                            // must not turn that into "non-empty WAL".
+                            if meta.is_file() && meta.len() > 0 {
+                                return Err(Error::corruption(
+                                    "MANIFEST has zero log_number alongside non-empty WAL",
+                                ));
+                            }
                         }
                         _ => {}
                     }
@@ -1473,6 +1525,13 @@ impl VersionSet {
         // inode: `fs::File::create` on a fixed name would truncate whatever
         // partially-written file a prior failed attempt left behind.
         let tmp_path = db_path.join(format!("CURRENT.tmp.{}", manifest_number));
+
+        // Never hand a non-regular pre-existing entry to `File::create`: a
+        // FIFO would block until a reader appears, a directory would fail
+        // only after truncation was attempted, and a symlink would redirect
+        // the write to its target. A stale regular temp file is retryable
+        // and a missing one is created normally.
+        Self::verify_replaceable_store_file(&tmp_path)?;
 
         // Write and fsync the temp file before rename to ensure durability
         let file = fs::File::create(&tmp_path).ctx()?;

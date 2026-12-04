@@ -28,6 +28,31 @@ fn sorted_wal_paths(dir: &Path) -> Vec<PathBuf> {
     wal_files
 }
 
+/// Frame one complete single-entry Put batch as a `Full` WAL physical record.
+/// Tests use this to give a successor WAL a sequence distinct from the tail
+/// they intentionally damage.
+fn encode_full_wal_record(seq: u64, key: &[u8], value: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&seq.to_le_bytes());
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    payload.push(1); // ValueType::Value
+    payload.extend_from_slice(&u32::try_from(key.len()).unwrap().to_le_bytes());
+    payload.extend_from_slice(key);
+    payload.extend_from_slice(&u32::try_from(value.len()).unwrap().to_le_bytes());
+    payload.extend_from_slice(value);
+
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&[1]); // RecordType::Full
+    hasher.update(&payload);
+    let checksum = hasher.finalize();
+    let mut record = Vec::with_capacity(7 + payload.len());
+    record.extend_from_slice(&checksum.to_le_bytes());
+    record.extend_from_slice(&u16::try_from(payload.len()).unwrap().to_le_bytes());
+    record.push(1); // RecordType::Full
+    record.extend_from_slice(&payload);
+    record
+}
+
 #[test]
 fn relative_store_survives_working_directory_change() {
     use std::{env, path::Path, process::Command};
@@ -2016,6 +2041,11 @@ fn directory_floor_wal_does_not_truncate_a_torn_manifest_tail() {
             .and_then(|source| source.downcast_ref::<io::Error>())
             .expect("the unreadable floor must retain its I/O source");
         assert_eq!(source.raw_os_error(), Some(libc::EISDIR));
+        let detail = error.to_string();
+        assert!(
+            detail.contains(&format!("replaying WAL {}", wal.display())),
+            "{detail}"
+        );
         assert_eq!(
             fs::read(&manifest).unwrap(),
             torn_manifest,
@@ -2094,6 +2124,945 @@ fn readonly_torn_manifest_open_failure_does_not_leak_empty_wal() {
     assert_eq!(
         reopened.get(b"latest").unwrap().as_deref(),
         Some(&b"durable"[..])
+    );
+    reopened.close().unwrap();
+}
+
+/// A WAL-floor path whose metadata lookup fails must name the floor path in
+/// both open modes and preserve the I/O source, rather than surfacing a bare
+/// ELOOP from the path existence check.
+#[cfg(unix)]
+#[test]
+fn wal_floor_symlink_loop_names_the_floor_in_both_open_modes() {
+    use std::error::Error as _;
+    use std::io;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let (wal_number, wal_bytes) = crashed_store_with_durable_wal(&path);
+    let wal = path.join(format!("{wal_number:06}.wal"));
+    fs::remove_file(&wal).unwrap();
+    std::os::unix::fs::symlink(format!("{wal_number:06}.wal"), &wal).unwrap();
+    let current = fs::read_to_string(path.join("CURRENT")).unwrap();
+    let manifest = path.join(current.trim());
+    let manifest_bytes = fs::read(&manifest).unwrap();
+
+    for read_only in [true, false] {
+        let result = if read_only {
+            DB::open_read_only(&path)
+        } else {
+            DB::open(make_opts(), &path)
+        };
+        let error = result
+            .err()
+            .expect("a WAL-floor symlink loop must abort the open");
+        assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+        let source = error
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .expect("the floor metadata failure must retain its I/O source");
+        assert_eq!(source.raw_os_error(), Some(libc::ELOOP));
+        assert!(
+            error.to_string().contains(&wal.display().to_string()),
+            "the failing floor path must be named: {error}"
+        );
+        assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+        assert!(
+            fs::symlink_metadata(&wal).unwrap().file_type().is_symlink(),
+            "a rejected open must leave the floor entry intact"
+        );
+    }
+
+    fs::remove_file(&wal).unwrap();
+    fs::write(&wal, &wal_bytes).unwrap();
+    let reopened = DB::open(make_opts(), &path).unwrap();
+    assert_eq!(
+        reopened.get(b"durable").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    reopened.close().unwrap();
+}
+
+/// A metadata failure while choosing the recoverable tail must surface its
+/// original I/O error and path, not turn an earlier recoverable tail into
+/// source-less corruption attributed to that earlier WAL.
+#[cfg(unix)]
+#[test]
+fn recoverable_tail_selection_propagates_metadata_errors() {
+    use std::error::Error as _;
+    use std::io;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, wal_bytes) = crashed_store_with_durable_wal(dir.path());
+    let wal = sorted_wal_paths(dir.path()).pop().unwrap();
+    let mut torn = wal_bytes.clone();
+    torn.extend_from_slice(&[0; 7]);
+    fs::write(&wal, &torn).unwrap();
+    let current = fs::read_to_string(dir.path().join("CURRENT")).unwrap();
+    let manifest = dir.path().join(current.trim());
+    let manifest_bytes = fs::read(&manifest).unwrap();
+
+    // A canonical successor whose metadata lookup fails with ELOOP. Treating
+    // that failure as "non-empty" would classify the earlier zero-extended
+    // tail as mid-log corruption instead of tolerating it.
+    let successor = dir.path().join("000099.wal");
+    std::os::unix::fs::symlink("000099.wal", &successor).unwrap();
+    for read_only in [true, false] {
+        let result = if read_only {
+            DB::open_read_only(dir.path())
+        } else {
+            DB::open(DbOptions::default(), dir.path())
+        };
+        let error = result.err().expect("the unstattable successor must abort");
+        assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+        let source = error
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .expect("the metadata failure must retain its I/O source");
+        assert_eq!(source.raw_os_error(), Some(libc::ELOOP));
+        let detail = error.to_string();
+        assert!(
+            detail.contains(&successor.display().to_string()),
+            "{detail}"
+        );
+        assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+    }
+
+    // Removing the failing successor restores recovery of the earlier tail.
+    fs::remove_file(&successor).unwrap();
+    let reopened = DB::open_read_only(dir.path()).unwrap();
+    assert_eq!(
+        reopened.get(b"durable").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    reopened.close().unwrap();
+
+    // An empty regular successor is not the recoverable tail and must not
+    // hide the earlier zero-extended tail either.
+    fs::write(&successor, []).unwrap();
+    let reopened = DB::open_read_only(dir.path()).unwrap();
+    assert_eq!(
+        reopened.get(b"durable").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    reopened.close().unwrap();
+    let reopened = DB::open(DbOptions::default(), dir.path()).unwrap();
+    assert_eq!(
+        reopened.get(b"durable").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    reopened.close().unwrap();
+}
+
+/// A directory at a higher canonical WAL path is not a WAL tail. Treating it
+/// as one moves the recoverable-tail boundary past an earlier zero-extended
+/// WAL, so that earlier file is blamed as mid-log corruption instead of the
+/// successor reporting its own read I/O error.
+#[cfg(unix)]
+#[test]
+fn directory_successor_wal_is_rejected_without_blaming_the_earlier_tail() {
+    use std::error::Error as _;
+    use std::io;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, wal_bytes) = crashed_store_with_durable_wal(dir.path());
+    let earlier = sorted_wal_paths(dir.path()).pop().unwrap();
+    let mut torn_tail = wal_bytes;
+    torn_tail.extend_from_slice(&[0; 7]);
+    fs::write(&earlier, &torn_tail).unwrap();
+    let current = fs::read_to_string(dir.path().join("CURRENT")).unwrap();
+    let manifest = dir.path().join(current.trim());
+    let mut manifest_bytes = fs::read(&manifest).unwrap();
+    manifest_bytes.extend([0u8, 0u8]);
+    fs::write(&manifest, &manifest_bytes).unwrap();
+
+    let successor = dir.path().join("000099.wal");
+    fs::create_dir(&successor).unwrap();
+    fs::write(successor.join("nonempty"), b"not a WAL").unwrap();
+
+    for read_only in [true, false] {
+        let result = if read_only {
+            DB::open_read_only(dir.path())
+        } else {
+            DB::open(DbOptions::default(), dir.path())
+        };
+        let error = result
+            .err()
+            .expect("a non-regular successor WAL must abort the open");
+        assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+        let source = error
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .expect("the directory read failure must retain its I/O source");
+        assert_eq!(source.raw_os_error(), Some(libc::EISDIR));
+        let detail = error.to_string();
+        assert!(
+            detail.contains(&successor.display().to_string()),
+            "the failing successor must be named: {detail}"
+        );
+        assert!(
+            !detail.contains(&earlier.display().to_string()),
+            "the earlier recoverable tail must not be blamed: {detail}"
+        );
+        assert_eq!(
+            fs::read(&manifest).unwrap(),
+            manifest_bytes,
+            "a rejected open must not repair the MANIFEST"
+        );
+    }
+
+    fs::remove_file(successor.join("nonempty")).unwrap();
+    fs::remove_dir(&successor).unwrap();
+    let reopened = DB::open(DbOptions::default(), dir.path()).unwrap();
+    assert_eq!(
+        reopened.get(b"durable").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    reopened.close().unwrap();
+}
+
+/// A canonical WAL path that resolves to a character device, FIFO, socket, or
+/// other non-regular entry must be rejected from metadata before it is
+/// opened. `/dev/null` otherwise opens successfully and returns EOF, which
+/// recovery would accept as an empty WAL; a FIFO would block the open.
+#[cfg(target_os = "linux")]
+#[test]
+fn nonregular_wal_is_rejected_before_eof_or_cleanup() {
+    use std::error::Error as _;
+    use std::io;
+
+    fn reject(error: mmdb::Error, expected: &Path) {
+        assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+        let source = error
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .expect("the metadata rejection must retain its I/O source");
+        assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+        let detail = error.to_string();
+        assert!(
+            detail.contains(&expected.display().to_string()),
+            "the non-regular WAL must be named: {detail}"
+        );
+    }
+
+    // A clean earlier WAL plus a higher-numbered /dev/null symlink.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let (wal_number, wal_bytes) = crashed_store_with_durable_wal(&path);
+    let wal = path.join(format!("{wal_number:06}.wal"));
+    let successor = path.join("000099.wal");
+    std::os::unix::fs::symlink("/dev/null", &successor).unwrap();
+    let current = fs::read_to_string(path.join("CURRENT")).unwrap();
+    let manifest = path.join(current.trim());
+    let manifest_bytes = fs::read(&manifest).unwrap();
+    for read_only in [true, false] {
+        let result = if read_only {
+            DB::open_read_only(&path)
+        } else {
+            DB::open(make_opts(), &path)
+        };
+        reject(
+            result
+                .err()
+                .expect("a non-regular successor WAL must abort"),
+            &successor,
+        );
+        assert!(
+            fs::symlink_metadata(&successor)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "a rejected open must leave the non-regular entry intact"
+        );
+        assert_eq!(
+            fs::read(&manifest).unwrap(),
+            manifest_bytes,
+            "a rejected open must not repair the MANIFEST"
+        );
+        assert_eq!(fs::read(&wal).unwrap(), wal_bytes);
+    }
+
+    // The same successor beside a zero-extended earlier WAL and a torn
+    // MANIFEST tail: the successor's own type must be the reported cause, not
+    // a misclassification of the earlier recoverable tail.
+    let mut zero_extended = wal_bytes.clone();
+    zero_extended.extend_from_slice(&[0; 7]);
+    fs::write(&wal, &zero_extended).unwrap();
+    let mut torn_manifest = manifest_bytes.clone();
+    torn_manifest.extend([0u8, 0u8]);
+    fs::write(&manifest, &torn_manifest).unwrap();
+    for read_only in [true, false] {
+        let result = if read_only {
+            DB::open_read_only(&path)
+        } else {
+            DB::open(make_opts(), &path)
+        };
+        reject(
+            result
+                .err()
+                .expect("a non-regular successor WAL must abort"),
+            &successor,
+        );
+        assert_eq!(fs::read(&wal).unwrap(), zero_extended);
+        assert_eq!(
+            fs::read(&manifest).unwrap(),
+            torn_manifest,
+            "a rejected open must not repair the torn MANIFEST"
+        );
+    }
+
+    // Removing the non-regular entry restores replay of the earlier WAL.
+    fs::remove_file(&successor).unwrap();
+    let reopened = DB::open(make_opts(), &path).unwrap();
+    assert_eq!(
+        reopened.get(b"durable").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    reopened.close().unwrap();
+
+    // A non-regular floor WAL (the MANIFEST log_number itself) takes the same
+    // metadata path, so recovery must not open it or remove it.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let (wal_number, wal_bytes) = crashed_store_with_durable_wal(&path);
+    let wal = path.join(format!("{wal_number:06}.wal"));
+    fs::remove_file(&wal).unwrap();
+    std::os::unix::fs::symlink("/dev/null", &wal).unwrap();
+    for read_only in [true, false] {
+        let result = if read_only {
+            DB::open_read_only(&path)
+        } else {
+            DB::open(make_opts(), &path)
+        };
+        reject(
+            result.err().expect("a non-regular floor WAL must abort"),
+            &wal,
+        );
+        assert!(
+            fs::symlink_metadata(&wal).unwrap().file_type().is_symlink(),
+            "a rejected open must leave the floor entry intact"
+        );
+    }
+    fs::remove_file(&wal).unwrap();
+    fs::write(&wal, &wal_bytes).unwrap();
+    let reopened = DB::open(make_opts(), &path).unwrap();
+    assert_eq!(
+        reopened.get(b"durable").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    reopened.close().unwrap();
+}
+
+/// A logical replay failure (duplicate sequence) must name the WAL that failed
+/// rather than surfacing a bare frame from the record decoder.
+#[test]
+fn wal_replay_error_names_the_failing_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    crashed_store_with_durable_wal(dir.path());
+    let successor = dir.path().join("000099.wal");
+    fs::write(&successor, encode_full_wal_record(1, b"dup", b"x")).unwrap();
+    let current = fs::read_to_string(dir.path().join("CURRENT")).unwrap();
+    let manifest = dir.path().join(current.trim());
+    let manifest_bytes = fs::read(&manifest).unwrap();
+
+    for read_only in [true, false] {
+        let result = if read_only {
+            DB::open_read_only(dir.path())
+        } else {
+            DB::open(DbOptions::default(), dir.path())
+        };
+        let error = result
+            .err()
+            .expect("a duplicate-sequence successor must abort the open");
+        assert_eq!(error.kind(), mmdb::ErrorKind::Corruption);
+        let detail = error.to_string();
+        assert!(
+            detail.contains(&successor.display().to_string()),
+            "the failing WAL must be named: {detail}"
+        );
+        assert!(detail.contains("not strictly greater"), "{detail}");
+        assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+    }
+}
+
+/// A WAL that cannot be opened must report its path and preserve the original
+/// I/O kind/source instead of a bare decoder frame.
+#[cfg(unix)]
+#[test]
+fn wal_open_error_names_the_failing_wal() {
+    use std::error::Error as _;
+    use std::io;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    crashed_store_with_durable_wal(dir.path());
+    let wal = sorted_wal_paths(dir.path()).pop().unwrap();
+    let original = fs::metadata(&wal).unwrap().permissions();
+    let mut unreadable = original.clone();
+    unreadable.set_mode(0o000);
+    fs::set_permissions(&wal, unreadable).unwrap();
+    if fs::File::open(&wal).is_ok() {
+        // A privileged process can still read mode-000 files; no portable
+        // permission failure can be forced here.
+        fs::set_permissions(&wal, original).unwrap();
+        return;
+    }
+    let current = fs::read_to_string(dir.path().join("CURRENT")).unwrap();
+    let manifest = dir.path().join(current.trim());
+    let manifest_bytes = fs::read(&manifest).unwrap();
+
+    for read_only in [true, false] {
+        let result = if read_only {
+            DB::open_read_only(dir.path())
+        } else {
+            DB::open(DbOptions::default(), dir.path())
+        };
+        let error = result.err().expect("an unreadable WAL must abort the open");
+        assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+        let source = error
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>())
+            .expect("the open failure must retain its I/O source");
+        assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+        let detail = error.to_string();
+        assert!(
+            detail.contains(&wal.display().to_string()),
+            "the failing WAL must be named: {detail}"
+        );
+        assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+    }
+
+    fs::set_permissions(&wal, original).unwrap();
+    let reopened = DB::open_read_only(dir.path()).unwrap();
+    assert_eq!(
+        reopened.get(b"durable").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    reopened.close().unwrap();
+}
+
+/// Open a store from a helper thread and fail the test if recovery blocks.
+#[cfg(target_os = "linux")]
+fn open_with_deadline(path: &Path, read_only: bool) -> mmdb::Result<DB> {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let path = path.to_path_buf();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = if read_only {
+            DB::open_read_only(&path)
+        } else {
+            DB::open(make_opts(), &path)
+        };
+        let _ = tx.send(result);
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("opening a store with a non-regular sibling must not block")
+}
+
+#[cfg(target_os = "linux")]
+fn make_fifo(path: &Path) {
+    let status = std::process::Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed for {}", path.display());
+}
+
+#[cfg(target_os = "linux")]
+fn assert_fifo(path: &Path) {
+    use std::os::unix::fs::FileTypeExt;
+    assert!(
+        fs::symlink_metadata(path).unwrap().file_type().is_fifo(),
+        "{} must remain a FIFO",
+        path.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn expect_nonregular_rejection(path: &Path, sibling: &Path, read_only: bool) {
+    let error = open_with_deadline(path, read_only)
+        .err()
+        .expect("a non-regular store file must abort the open");
+    assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+    let detail = error.to_string();
+    assert!(
+        detail.contains(&sibling.display().to_string()),
+        "the failing path must be named: {detail}"
+    );
+}
+
+/// A FIFO at `CURRENT` would block `fs::read` until a writer appears. The
+/// opener must reject the non-regular marker from metadata in both modes,
+/// keep every store byte intact, and recover after the regular file returns.
+#[cfg(target_os = "linux")]
+#[test]
+fn nonregular_current_is_rejected_before_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    {
+        let db = DB::open(make_opts(), &path).unwrap();
+        db.put(b"intact", b"value").unwrap();
+        db.close().unwrap();
+    }
+    let current = path.join("CURRENT");
+    let manifest_name = fs::read_to_string(&current).unwrap();
+    let manifest = path.join(manifest_name.trim());
+    let manifest_bytes = fs::read(&manifest).unwrap();
+    fs::remove_file(&current).unwrap();
+    make_fifo(&current);
+
+    for read_only in [true, false] {
+        expect_nonregular_rejection(&path, &current, read_only);
+        assert_fifo(&current);
+        assert_eq!(
+            fs::read(&manifest).unwrap(),
+            manifest_bytes,
+            "a rejected open must not repair the MANIFEST"
+        );
+    }
+
+    fs::remove_file(&current).unwrap();
+    fs::write(&current, manifest_name.as_bytes()).unwrap();
+    let reopened = DB::open(make_opts(), &path).unwrap();
+    assert_eq!(
+        reopened.get(b"intact").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    reopened.close().unwrap();
+}
+
+/// A FIFO at the `CURRENT`-referenced MANIFEST path would block replay. Both
+/// modes must reject it from metadata before `WalReader::new` opens it.
+#[cfg(target_os = "linux")]
+#[test]
+fn nonregular_manifest_is_rejected_before_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    {
+        let db = DB::open(make_opts(), &path).unwrap();
+        db.put(b"intact", b"value").unwrap();
+        db.close().unwrap();
+    }
+    let current = path.join("CURRENT");
+    let current_bytes = fs::read(&current).unwrap();
+    let manifest = path.join(
+        std::str::from_utf8(&current_bytes)
+            .unwrap()
+            .trim_end_matches(['\r', '\n']),
+    );
+    let manifest_bytes = fs::read(&manifest).unwrap();
+    fs::remove_file(&manifest).unwrap();
+    make_fifo(&manifest);
+
+    for read_only in [true, false] {
+        expect_nonregular_rejection(&path, &manifest, read_only);
+        assert_fifo(&manifest);
+        assert_eq!(fs::read(&current).unwrap(), current_bytes);
+    }
+
+    fs::remove_file(&manifest).unwrap();
+    fs::write(&manifest, &manifest_bytes).unwrap();
+    let read_only = DB::open_read_only(&path).unwrap();
+    assert_eq!(
+        read_only.get(b"intact").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    read_only.close().unwrap();
+    let reopened = DB::open(make_opts(), &path).unwrap();
+    assert_eq!(
+        reopened.get(b"intact").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    reopened.close().unwrap();
+}
+
+/// An interrupted create can leave `MANIFEST-000001` without `CURRENT`. A
+/// FIFO there must not block the writable retry, and a read-only open must
+/// still fail promptly on the missing marker without touching the FIFO.
+#[cfg(target_os = "linux")]
+#[test]
+fn nonregular_uncommitted_manifest_is_rejected_before_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let manifest = path.join("MANIFEST-000001");
+    make_fifo(&manifest);
+
+    let error = open_with_deadline(&path, true)
+        .err()
+        .expect("a read-only open without CURRENT must abort");
+    assert_eq!(error.kind(), mmdb::ErrorKind::InvalidArgument);
+    assert!(error.to_string().contains("DB does not exist"));
+    assert_fifo(&manifest);
+
+    expect_nonregular_rejection(&path, &manifest, false);
+    assert_fifo(&manifest);
+
+    fs::remove_file(&manifest).unwrap();
+    let reopened = DB::open(make_opts(), &path).unwrap();
+    reopened.put(b"created", b"value").unwrap();
+    reopened.close().unwrap();
+    let read_only = DB::open_read_only(&path).unwrap();
+    assert_eq!(
+        read_only.get(b"created").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    read_only.close().unwrap();
+}
+
+/// A FIFO at a live SST path would block `TableReader::open_with_all` while
+/// recovery validates the MANIFEST file set. Both modes must reject it.
+#[cfg(target_os = "linux")]
+#[test]
+fn nonregular_live_sst_is_rejected_before_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    {
+        let db = DB::open(make_opts(), &path).unwrap();
+        db.put(b"intact", b"value").unwrap();
+        db.flush().unwrap();
+        db.close().unwrap();
+    }
+    let current = path.join("CURRENT");
+    let current_bytes = fs::read(&current).unwrap();
+    let manifest = path.join(
+        std::str::from_utf8(&current_bytes)
+            .unwrap()
+            .trim_end_matches(['\r', '\n']),
+    );
+    let manifest_bytes = fs::read(&manifest).unwrap();
+    let sst = fs::read_dir(&path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|candidate| candidate.extension().is_some_and(|ext| ext == "sst"))
+        .expect("flush must install one live SST");
+    let sst_bytes = fs::read(&sst).unwrap();
+    fs::remove_file(&sst).unwrap();
+    make_fifo(&sst);
+
+    for read_only in [true, false] {
+        expect_nonregular_rejection(&path, &sst, read_only);
+        assert_fifo(&sst);
+        assert_eq!(fs::read(&current).unwrap(), current_bytes);
+        assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+    }
+
+    fs::remove_file(&sst).unwrap();
+    fs::write(&sst, &sst_bytes).unwrap();
+    let read_only = DB::open_read_only(&path).unwrap();
+    assert_eq!(
+        read_only.get(b"intact").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    read_only.close().unwrap();
+    let reopened = DB::open(make_opts(), &path).unwrap();
+    assert_eq!(
+        reopened.get(b"intact").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    reopened.close().unwrap();
+}
+
+/// An interrupted initial publication can leave `CURRENT.tmp.1` behind. A
+/// FIFO there must be rejected before `create_with_cache` rewrites
+/// MANIFEST-000001, so a rejected open leaves no new MANIFEST and cannot
+/// block in `File::create`. A stale regular temp stays retryable.
+#[cfg(target_os = "linux")]
+#[test]
+fn nonregular_retryable_current_tmp_is_rejected_before_manifest_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let tmp = path.join("CURRENT.tmp.1");
+    let manifest = path.join("MANIFEST-000001");
+
+    make_fifo(&tmp);
+    expect_nonregular_rejection(&path, &tmp, false);
+    assert_fifo(&tmp);
+    assert!(
+        !manifest.exists(),
+        "rejection must precede the MANIFEST rewrite"
+    );
+
+    fs::remove_file(&tmp).unwrap();
+    fs::write(&tmp, b"MANIFEST-000001\n").unwrap();
+    let db = DB::open(make_opts(), &path).expect("a stale regular CURRENT.tmp.1 remains retryable");
+    db.put(b"created", b"value").unwrap();
+    db.close().unwrap();
+    assert!(!tmp.exists(), "publication renames the retryable temp");
+    assert!(manifest.is_file());
+}
+
+/// A directory at the retryable initial temp path is also non-regular. It
+/// must fail with `Io` before the MANIFEST is rewritten, not with a later
+/// `EISDIR` from `File::create`.
+#[cfg(target_os = "linux")]
+#[test]
+fn directory_retryable_current_tmp_is_rejected_before_manifest_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let tmp = path.join("CURRENT.tmp.1");
+    fs::create_dir(&tmp).unwrap();
+
+    expect_nonregular_rejection(&path, &tmp, false);
+    assert!(tmp.is_dir());
+    assert!(!path.join("MANIFEST-000001").exists());
+
+    fs::remove_dir(&tmp).unwrap();
+    let db = DB::open(make_opts(), &path).unwrap();
+    db.close().unwrap();
+}
+
+/// A symlink at the retryable temp is not a regular directory entry:
+/// `File::create` follows it and could truncate or create the link target.
+/// Both a live and a dangling target must be rejected before the MANIFEST is
+/// created, leaving the target untouched.
+#[cfg(unix)]
+#[test]
+fn symlink_retryable_current_tmp_is_rejected_before_manifest_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let tmp = path.join("CURRENT.tmp.1");
+    let target = path.join("target");
+    let missing = path.join("missing-target");
+    fs::write(&target, b"keep").unwrap();
+    std::os::unix::fs::symlink("target", &tmp).unwrap();
+
+    let error = DB::open(make_opts(), &path)
+        .err()
+        .expect("a symlink temp with a live target must abort the open");
+    assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+    assert!(
+        error.to_string().contains(&tmp.display().to_string()),
+        "the failing temp path must be named: {error}"
+    );
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+    assert!(!path.join("MANIFEST-000001").exists());
+
+    fs::remove_file(&tmp).unwrap();
+    fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink("missing-target", &tmp).unwrap();
+    let error = DB::open(make_opts(), &path)
+        .err()
+        .expect("a dangling symlink temp must not be treated as absent");
+    assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+    assert!(
+        error.to_string().contains(&tmp.display().to_string()),
+        "the failing temp path must be named: {error}"
+    );
+    assert!(
+        !missing.exists(),
+        "creating through the symlink must not create its target"
+    );
+    assert!(!path.join("MANIFEST-000001").exists());
+
+    fs::remove_file(&tmp).unwrap();
+    let db = DB::open(make_opts(), &path).unwrap();
+    db.close().unwrap();
+}
+
+/// An interrupted initial publication can leave `MANIFEST-000001` behind.
+/// `File::create` follows a symlink there, so a retry must reject the entry
+/// itself before rewriting the MANIFEST. A live or dangling target must stay
+/// untouched and `CURRENT` must remain unpublished.
+#[cfg(unix)]
+#[test]
+fn symlink_uncommitted_manifest_is_rejected_before_manifest_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let manifest = path.join("MANIFEST-000001");
+    let current = path.join("CURRENT");
+    let target = path.join("target");
+    let missing = path.join("missing-target");
+
+    fs::write(&target, b"").unwrap();
+    std::os::unix::fs::symlink("target", &manifest).unwrap();
+    let error = DB::open(make_opts(), &path)
+        .err()
+        .expect("a manifest symlink with a live target must abort the open");
+    assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+    assert!(
+        error.to_string().contains(&manifest.display().to_string()),
+        "the failing manifest path must be named: {error}"
+    );
+    assert!(
+        fs::read(&target).unwrap().is_empty(),
+        "creating through the symlink must not write its target"
+    );
+    assert!(
+        !current.exists(),
+        "the rejected open must not publish CURRENT"
+    );
+
+    fs::remove_file(&manifest).unwrap();
+    fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink("missing-target", &manifest).unwrap();
+    let error = DB::open(make_opts(), &path)
+        .err()
+        .expect("a dangling manifest symlink must not be treated as absent");
+    assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+    assert!(
+        error.to_string().contains(&manifest.display().to_string()),
+        "the failing manifest path must be named: {error}"
+    );
+    assert!(
+        !missing.exists(),
+        "creating through the symlink must not create its target"
+    );
+    assert!(
+        !current.exists(),
+        "the rejected open must not publish CURRENT"
+    );
+
+    fs::remove_file(&manifest).unwrap();
+    let db = DB::open(make_opts(), &path).unwrap();
+    db.close().unwrap();
+    assert!(current.is_file());
+}
+
+/// A canonical WAL symlinked to a FIFO is not a valid tail. The zero-log
+/// guard must reject it from followed metadata with `Io` naming the WAL, not
+/// report a pathless `Corruption` from the symlink length.
+#[cfg(target_os = "linux")]
+#[test]
+fn zero_log_store_rejects_canonical_wal_symlink_to_fifo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    create_log_number_zero_store(&path);
+    let manifest = path.join("MANIFEST-000001");
+    let manifest_bytes = fs::read(&manifest).unwrap();
+    let fifo = path.join("fifo");
+    make_fifo(&fifo);
+    let wal = path.join("000099.wal");
+    std::os::unix::fs::symlink("fifo", &wal).unwrap();
+
+    for read_only in [true, false] {
+        let error = open_with_deadline(&path, read_only)
+            .err()
+            .expect("a canonical WAL symlink to a FIFO must abort the open");
+        assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+        assert!(
+            error.to_string().contains(&wal.display().to_string()),
+            "the failing WAL path must be named: {error}"
+        );
+        assert_fifo(&fifo);
+        assert!(
+            fs::symlink_metadata(&wal).unwrap().file_type().is_symlink(),
+            "the canonical WAL symlink must survive the rejected open"
+        );
+        assert_eq!(
+            fs::read(&manifest).unwrap(),
+            manifest_bytes,
+            "the rejected open must not repair the MANIFEST"
+        );
+    }
+
+    fs::remove_file(&wal).unwrap();
+    fs::remove_file(&fifo).unwrap();
+    let db = DB::open_read_only(&path).unwrap();
+    assert_eq!(db.get(b"absent").unwrap(), None);
+    db.close().unwrap();
+}
+
+/// Canonical WAL directories are not non-regular files: they are left for
+/// replay, which reports `EISDIR` naming the WAL. Filesystem-dependent
+/// directory sizes must not turn that into a "non-empty WAL" corruption.
+#[test]
+fn zero_log_store_reports_canonical_wal_directory_at_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    create_log_number_zero_store(&path);
+    let manifest = path.join("MANIFEST-000001");
+    let manifest_bytes = fs::read(&manifest).unwrap();
+    let wal = path.join("000007.wal");
+    fs::create_dir(&wal).unwrap();
+
+    for read_only in [true, false] {
+        let error = if read_only {
+            DB::open_read_only(&path)
+        } else {
+            DB::open(make_opts(), &path)
+        }
+        .err()
+        .expect("a canonical WAL directory must fail closed");
+        assert_eq!(
+            error.kind(),
+            mmdb::ErrorKind::Io,
+            "directory must reach the replay open: {error}"
+        );
+        assert!(
+            error.to_string().contains(&wal.display().to_string()),
+            "the failing WAL path must be named: {error}"
+        );
+        assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
+    }
+}
+
+/// A self-referential `CURRENT` symlink makes `try_exists` fail with ELOOP.
+/// Both open modes must identify the `CURRENT` pathname instead of returning
+/// a pathless error.
+#[cfg(unix)]
+#[test]
+fn current_symlink_loop_names_current_in_both_open_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let current = path.join("CURRENT");
+    std::os::unix::fs::symlink("CURRENT", &current).unwrap();
+
+    for read_only in [true, false] {
+        let error = if read_only {
+            DB::open_read_only(&path)
+        } else {
+            DB::open(make_opts(), &path)
+        }
+        .err()
+        .expect("a CURRENT symlink loop must abort the open");
+        assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+        assert!(
+            error.to_string().contains(&current.display().to_string()),
+            "the failing CURRENT path must be named: {error}"
+        );
+    }
+
+    fs::remove_file(&current).unwrap();
+    let db = DB::open(make_opts(), &path).unwrap();
+    db.close().unwrap();
+}
+
+/// A FIFO at `LOCK` would block a read-only opener in `OpenOptions::open`
+/// (and must not be mistaken for a writable lock either). Rejection must
+/// leave the FIFO for the caller to repair and allow a later uncontended open.
+#[cfg(target_os = "linux")]
+#[test]
+fn nonregular_lock_is_rejected_before_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    {
+        let db = DB::open(make_opts(), &path).unwrap();
+        db.put(b"intact", b"value").unwrap();
+        db.close().unwrap();
+    }
+    let lock = path.join("LOCK");
+    assert!(lock.is_file());
+    fs::remove_file(&lock).unwrap();
+    make_fifo(&lock);
+
+    for read_only in [true, false] {
+        expect_nonregular_rejection(&path, &lock, read_only);
+        assert_fifo(&lock);
+    }
+
+    fs::remove_file(&lock).unwrap();
+    let read_only = DB::open_read_only(&path).unwrap();
+    assert_eq!(
+        read_only.get(b"intact").unwrap().as_deref(),
+        Some(&b"value"[..])
+    );
+    read_only.close().unwrap();
+    let reopened = DB::open(make_opts(), &path).unwrap();
+    assert_eq!(
+        reopened.get(b"intact").unwrap().as_deref(),
+        Some(&b"value"[..])
     );
     reopened.close().unwrap();
 }

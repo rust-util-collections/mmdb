@@ -6,6 +6,30 @@ use std::{
     path::Path,
 };
 
+/// Reject a store path that resolves to neither a regular file nor a
+/// directory before it is opened for recovery or serving.
+///
+/// A FIFO opened for reading blocks until a writer appears, and a character
+/// device such as `/dev/null` reads as immediate EOF; neither is store state.
+/// Directories pass through to each path's own open/read handling: reading
+/// `CURRENT`, a MANIFEST, or an eligible WAL reports `EISDIR`; opening a
+/// writable `LOCK` reports `EISDIR`; a read-only `LOCK` directory opens and
+/// takes a shared `flock` without reading bytes; and a live SST size check
+/// reports `Corruption: SST file too small` or its later read reports
+/// `EISDIR`. A missing path keeps its original `NotFound` error. Metadata
+/// failures retain their original I/O source so callers can report
+/// `ELOOP`/`PermissionDenied` with the failing path.
+pub(crate) fn verify_openable_store_path(path: &Path) -> io::Result<()> {
+    let meta = fs::metadata(path)?;
+    if meta.is_file() || meta.is_dir() {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("store path {} is not a regular file", path.display()),
+    ))
+}
+
 /// Called with an absolute path, before opening LOCK or publishing CURRENT.
 /// Establish each link before creating children, including when creators race.
 pub(super) fn create_durable(

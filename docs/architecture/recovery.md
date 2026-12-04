@@ -15,6 +15,19 @@ rows on disk. Read-only open retains them in memory.
 | `*.wal` | A log of encoded write batches. Its 32 KiB blocks contain `Full`, `First`, `Middle`, or `Last` fragments. Each seven-byte header holds CRC32 of the type and payload, a little-endian 16-bit payload length, and the type byte. A batch starts with its little-endian first sequence (8 bytes) and operation count (4 bytes). |
 | `*.sst` | An immutable sorted string table in SST v2 format. It contains point entries, range-deletion intervals, or both. Its 48-byte footer locates the metaindex and index directory. [SST layout](sst-and-cache.md#sst-v2-physical-layout) |
 
+Before opening `CURRENT`, a MANIFEST, a live SST, or an eligible WAL, recovery
+checks the path with `fs::metadata` and rejects any entry that is neither a
+regular file nor a directory (a FIFO, socket, device, or a symlink resolving to
+one) with `ErrorKind::Io` naming that path. This prevents a FIFO from blocking
+the open and a device's immediate EOF from being mistaken for store state.
+Directories pass through to each path's own operation: reading `CURRENT`, a
+MANIFEST, or an eligible WAL reports `EISDIR`; a live SST size check reports
+`Corruption: SST file too small` or its later read reports `EISDIR`; opening a
+writable `LOCK` reports `EISDIR`; and a read-only `LOCK` opens the directory,
+takes a shared `flock`, and never reads bytes from it. Missing paths keep their
+`NotFound` behavior, and an existing `LOCK` is checked the same way before
+either opener touches it.
+
 The crate major version, MANIFEST format version, and SST format version
 are independent. MMDB v6 uses MANIFEST format 5 and SST v2, which is why
 it can reopen a v5 store in place. [Upgrade procedure](../migration.md)
@@ -37,8 +50,10 @@ creation, including `CURRENT.tmp.0`. Names outside
 these spellings were not written by this engine and do not block creation.
 Creation can retry an interrupted initial publication when all that remains
 is compatible with an uncommitted empty store, that is, an uncommitted
-`MANIFEST-000001`, `CURRENT.tmp.1`, or both. It writes and syncs the header
-and initial edit before publishing `CURRENT`.
+regular `MANIFEST-000001`, a regular `CURRENT.tmp.1`, or both. A symlink,
+FIFO, socket, directory, or device at either retryable path is rejected
+instead of being followed or truncated by `File::create`. It writes and
+syncs the header and initial edit before publishing `CURRENT`.
 [Directory creation](../../src/db/directory.rs) · [Initial MANIFEST](../../src/manifest/version_set.rs)
 
 ## Validate the MANIFEST and live SSTs
@@ -58,9 +73,12 @@ and initial edit before publishing `CURRENT`.
    and range-deletion stripes on each open until those tables are rewritten.
    A corrupt point block can surface when a read visits it.
 4. A structurally torn MANIFEST tail followed only by EOF or zero padding
-   can be ignored after the valid prefix. Writable open reopens the MANIFEST
-   for append at the valid offset after checking the recovered file set.
-   Read-only open leaves its bytes intact.
+   can be ignored after the valid prefix. Writable open records that valid
+   offset and defers truncating the tail until after the WAL floor and every
+   replayable WAL validate, materializing the MANIFEST writer before creating
+   the fresh active WAL. Read-only open leaves the bytes intact. Any
+   pre-repair failure therefore leaves every MANIFEST byte intact and leaks no
+   new WAL file.
 
 [MANIFEST recovery and validation](../../src/manifest/version_set.rs) ·
 [SST bounds and maximum sequence](../../src/sst/table_reader/mod.rs)
@@ -68,19 +86,35 @@ and initial edit before publishing `CURRENT`.
 ## Replay eligible WALs
 
 A nonzero MANIFEST `log_number` identifies a required WAL. A missing
-required WAL yields `Corruption` in either mode (before writable recovery
-truncates any torn MANIFEST tail). MMDB enumerates canonical
+required WAL yields `Corruption` in either mode; a path that exists but
+cannot be read as a WAL (for example a directory) surfaces its underlying
+`ErrorKind::Io`. Neither case repairs the MANIFEST. MMDB enumerates canonical
 WALs with numbers at or above that floor and replays them in increasing
 order, checking fragment framing and batch contents. Writable recovery
 allocates fresh file numbers beyond every canonical WAL, SST, and MANIFEST
 number already on disk; transient `CURRENT.tmp.<n>` publication names are
 deleted as orphans and reserve no number.
 
-Only the **highest nonempty eligible WAL** can have a recoverable torn tail.
-A higher-numbered empty standby file does not move this boundary. The reader
-must classify the failed fragment as a truncation candidate and confirm that
-only zero padding or EOF follows. A malformed complete batch or truncation in
-an earlier WAL fails the open. [WAL reader](../../src/wal/reader.rs) ·
+Only the **highest nonempty regular eligible WAL** can have a recoverable torn
+tail. A higher-numbered empty standby file does not move this boundary. A
+directory at a canonical WAL path is not a tail candidate: it is left for the
+replay open to report its own `EISDIR` instead of blaming an earlier
+zero-extended tail. Every other non-regular canonical WAL at or above the
+MANIFEST WAL floor (a FIFO, socket, device, or symlink resolving to one) is
+rejected from metadata before it is opened, with `ErrorKind::Io` naming that
+path, so immediate EOF from such an entry is never accepted as an empty WAL
+and the aborted open never reaches cleanup. Writable post-recovery cleanup
+attempts to unlink obsolete canonical WAL entries below that floor without
+replaying them and logs removal errors without failing reopen (so an
+unremovable entry such as a directory can remain on disk).
+The reader must classify the failed fragment as a truncation candidate and
+confirm that only zero padding or EOF follows. A malformed complete batch or
+truncation in an earlier WAL fails the open. If checking a potential WAL tail
+encounters an I/O error, or a WAL cannot be opened or logically replayed, open
+returns the original error kind and source with the failing WAL path named; a
+MANIFEST suffix-read I/O error names the failing MANIFEST path instead. Neither
+is reclassified as corruption or repaired.
+[WAL reader](../../src/wal/reader.rs) ·
 [Interrupted-write recovery tests](../../tests/crash_recovery.rs)
 
 | Open mode | Result after successful replay |

@@ -35,6 +35,8 @@ pub struct WalReader {
 impl WalReader {
     /// Open a WAL file for reading.
     pub fn new(path: &Path) -> Result<Self> {
+        crate::db::directory::verify_openable_store_path(path)
+            .with_ctx(|| format!("checking store path {}", path.display()))?;
         let file = File::open(path).ctx()?;
         Ok(Self {
             reader: BufReader::new(file),

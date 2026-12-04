@@ -404,6 +404,14 @@ impl TableReader {
         block_cache: Option<Arc<BlockCache>>,
         stats: Option<Arc<DbStats>>,
     ) -> Result<Self> {
+        // Reject a non-regular SST path before `File::open`: a FIFO would
+        // block the recovery open until a writer appears. Directories pass
+        // through to their own size/read handling: the size check can report
+        // `Corruption: SST file too small`, otherwise the later read reports
+        // `EISDIR`. Missing files keep the NotFound error callers map to a
+        // corrupt MANIFEST.
+        crate::db::directory::verify_openable_store_path(path)
+            .with_ctx(|| format!("checking SST {}", path.display()))?;
         let file = File::open(path).ctx()?;
         let file_size = file.metadata().ctx()?.len();
 

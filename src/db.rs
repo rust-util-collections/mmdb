@@ -1,6 +1,6 @@
 //! Core DB implementation with WAL, MemTable, SST, MANIFEST, and Iterator.
 
-mod directory;
+pub(crate) mod directory;
 mod flush;
 mod ingest;
 mod memory;
@@ -1301,7 +1301,10 @@ impl DB {
             requested_path.clone()
         };
 
-        let existing_db = path.join("CURRENT").try_exists().ctx()?;
+        let current_path = path.join("CURRENT");
+        let existing_db = current_path
+            .try_exists()
+            .with_ctx(|| format!("checking CURRENT {}", current_path.display()))?;
         if !read_only
             && !(options.adopt_manifest_geometry && existing_db)
             && (!(2..=16).contains(&options.num_levels)
@@ -1385,6 +1388,7 @@ impl DB {
         // Keep every later flush, compaction and cleanup in the directory
         // selected at open, even if a symlink in the caller's path changes.
         let path = fs::canonicalize(&path).ctx()?;
+        let current_path = path.join("CURRENT");
 
         // Lock before reading CURRENT/MANIFEST/WAL. Writable handles create
         // the lock file and take LOCK_EX. Read-only handles open an existing
@@ -1392,8 +1396,12 @@ impl DB {
         // that do not contain LOCK proceed unlocked by design.
         let lock_file = if read_only {
             let lock_path = path.join("LOCK");
-            match OpenOptions::new().read(true).open(&lock_path) {
-                Ok(file) => {
+            match directory::verify_openable_store_path(&lock_path) {
+                Ok(()) => {
+                    let file = OpenOptions::new()
+                        .read(true)
+                        .open(&lock_path)
+                        .with_ctx(|| format!("opening LOCK {}", lock_path.display()))?;
                     #[cfg(unix)]
                     {
                         use std::os::fd::AsRawFd;
@@ -1413,10 +1421,19 @@ impl DB {
                     Some(DirLock(file))
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e).ctx(),
+                Err(e) => {
+                    return Err(e).with_ctx(|| format!("checking LOCK {}", lock_path.display()));
+                }
             }
         } else {
             let lock_path = path.join("LOCK");
+            match directory::verify_openable_store_path(&lock_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_ctx(|| format!("checking LOCK {}", lock_path.display()));
+                }
+            }
             let file = OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -1475,7 +1492,10 @@ impl DB {
         // Open or create VersionSet (handles MANIFEST)
         let mut versions = if read_only {
             VersionSet::recover_db_read_only_with_cache(&path, Some(table_cache.clone())).ctx()?
-        } else if path.join("CURRENT").try_exists().ctx()? {
+        } else if current_path
+            .try_exists()
+            .with_ctx(|| format!("checking CURRENT {}", current_path.display()))?
+        {
             // A competing creator may have finished between preflight and LOCK.
             if options.error_if_exists {
                 return Err(Error::invalid_argument(format!(
@@ -1524,11 +1544,11 @@ impl DB {
         // The zero log number belongs to a fresh MANIFEST before the first
         // WAL is installed. Every later floor names a dir-synced WAL.
         let log_number = versions.log_number();
+        let floor_path = path.join(format!("{log_number:06}.wal"));
         if log_number != 0
-            && !path
-                .join(format!("{log_number:06}.wal"))
+            && !floor_path
                 .try_exists()
-                .ctx()?
+                .with_ctx(|| format!("checking WAL floor {}", floor_path.display()))?
         {
             return Err(Error::corruption(format!(
                 "MANIFEST references missing WAL {log_number:06}.wal"
@@ -1587,20 +1607,36 @@ impl DB {
             .file_numbers
             .advance_to(max_disk_file_number.saturating_add(1));
 
-        let recoverable_tail_wal_num = wal_numbers.iter().rev().copied().find(|wal_num| {
+        // Selecting the recoverable tail must not guess. A failed stat on a
+        // higher-numbered WAL cannot prove that WAL is empty; treating it as
+        // non-empty would misclassify an earlier torn tail as mid-log
+        // corruption and attribute the failure to the wrong file. Preserve
+        // the original I/O error and path instead. A directory is also not a
+        // WAL tail: leave the earlier regular WAL recoverable and let the
+        // replay open report the directory's own EISDIR error. Other
+        // non-regular entries (FIFO, socket, device, or a symlink resolving to
+        // one) are rejected here, before any open: an immediate EOF from
+        // `/dev/null` or a FIFO must never be accepted as an empty WAL or
+        // removed by the writable open's post-recovery cleanup.
+        let mut recoverable_tail_wal_num = None;
+        for wal_num in wal_numbers.iter().rev().copied() {
             let wal_path = path.join(format!("{:06}.wal", wal_num));
-            match fs::metadata(&wal_path) {
-                Ok(meta) => meta.len() != 0,
-                Err(e) => {
-                    tracing::warn!(
-                        "could not stat WAL {} while selecting recoverable tail: {}",
-                        wal_num,
-                        e
-                    );
-                    true
-                }
+            let meta = fs::metadata(&wal_path)
+                .with_ctx(|| format!("checking WAL {}", wal_path.display()))?;
+            if !meta.is_file() && !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "canonical WAL path {} is not a regular file",
+                        wal_path.display()
+                    ),
+                ))
+                .with_ctx(|| format!("checking WAL {}", wal_path.display()));
             }
-        });
+            if recoverable_tail_wal_num.is_none() && meta.is_file() && meta.len() != 0 {
+                recoverable_tail_wal_num = Some(wal_num);
+            }
+        }
         // Stage bounded recovery outputs until every relevant WAL has been
         // validated. A crash before the single install replays the original WALs.
         let mut recovery_outputs = Vec::new();
@@ -1623,7 +1659,8 @@ impl DB {
         let mut last_wal_seq = 0u64;
         for wal_num in &wal_numbers {
             let wal_path = path.join(format!("{:06}.wal", wal_num));
-            let mut reader = WalReader::new(&wal_path).ctx()?;
+            let mut reader = WalReader::new(&wal_path)
+                .with_ctx(|| format!("opening WAL {}", wal_path.display()))?;
             loop {
                 match reader.read_record() {
                     Ok(Some(data)) => {
@@ -1633,7 +1670,7 @@ impl DB {
                             &mut last_wal_seq,
                             &mut max_sequence,
                         )
-                        .ctx()?;
+                        .with_ctx(|| format!("replaying WAL {}", wal_path.display()))?;
                         if !read_only
                             && active_memtable.approximate_size() >= options.write_buffer_size
                         {
@@ -1674,13 +1711,7 @@ impl DB {
                             );
                             break;
                         }
-                        return Err(e).with_ctx(|| {
-                            format!(
-                                "WAL {:06} is corrupt before the recoverable active tail; \
-                             refusing prefix recovery to avoid silent data loss",
-                                wal_num
-                            )
-                        });
+                        return Err(e).with_ctx(|| format!("replaying WAL {}", wal_path.display()));
                     }
                 }
             }
@@ -5270,6 +5301,82 @@ mod tests {
     }
 
     #[test]
+    fn active_wal_replay_error_context_identifies_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        db.put(b"durable", b"value").unwrap();
+        db.sync_wal().unwrap();
+        let wal = dir
+            .path()
+            .join(format!("{:06}.wal", db.inner.lock().wal_number));
+        db.simulate_crash();
+        let mut bytes = fs::read(&wal).unwrap();
+        assert!(bytes.len() >= 7);
+        bytes[6] = u8::MAX;
+        fs::write(&wal, &bytes).unwrap();
+
+        for read_only in [true, false] {
+            let result = if read_only {
+                DB::open_read_only(dir.path())
+            } else {
+                DB::open(DbOptions::default(), dir.path())
+            };
+            let error = result.err().expect("a corrupt WAL must abort open");
+            assert_eq!(error.kind(), ErrorKind::Corruption);
+            let detail = error.to_string();
+            assert!(detail.contains("unknown WAL record type: 255"), "{detail}");
+            assert!(
+                detail.contains(&format!("replaying WAL {}", wal.display())),
+                "{detail}"
+            );
+            assert!(
+                !detail.contains("before the recoverable active tail"),
+                "{detail}"
+            );
+            assert_eq!(fs::read(&wal).unwrap(), bytes);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wal_replay_io_error_context_does_not_claim_corruption() {
+        use std::error::Error as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        db.put(b"durable", b"value").unwrap();
+        db.sync_wal().unwrap();
+        let wal = dir
+            .path()
+            .join(format!("{:06}.wal", db.inner.lock().wal_number));
+        db.simulate_crash();
+        fs::remove_file(&wal).unwrap();
+        fs::create_dir(&wal).unwrap();
+
+        for read_only in [true, false] {
+            let result = if read_only {
+                DB::open_read_only(dir.path())
+            } else {
+                DB::open(DbOptions::default(), dir.path())
+            };
+            let error = result.err().expect("an unreadable WAL must abort open");
+            assert_eq!(error.kind(), ErrorKind::Io);
+            let source = error
+                .source()
+                .and_then(|source| source.downcast_ref::<io::Error>())
+                .expect("the failed WAL read must retain its I/O source");
+            assert_eq!(source.raw_os_error(), Some(libc::EISDIR));
+            let detail = error.to_string();
+            assert!(
+                detail.contains(&format!("replaying WAL {}", wal.display())),
+                "{detail}"
+            );
+            assert!(!detail.contains("is corrupt"), "{detail}");
+            assert!(wal.is_dir());
+        }
+    }
+
+    #[test]
     fn lazy_delete_batch_sizes_the_registry_by_distinct_keys() {
         let dir = tempfile::tempdir().unwrap();
         let db = open_test_db(dir.path());
@@ -6658,6 +6765,61 @@ mod tests {
         assert_eq!(
             DB::open_read_only(dir.path()).unwrap().get(b"key").unwrap(),
             Some(b"value".to_vec())
+        );
+    }
+
+    /// Guard: the post-lock CURRENT check inspects the canonical directory
+    /// selected at open even if a symlink in the caller's path retargets
+    /// between preflight and lock acquisition.
+    #[cfg(unix)]
+    #[test]
+    fn post_lock_current_check_uses_the_canonical_directory() {
+        use std::os::unix::fs::symlink;
+
+        let store = tempfile::tempdir().unwrap();
+        let selected = tempfile::tempdir().unwrap();
+        {
+            let db = DB::open(DbOptions::default(), store.path()).unwrap();
+            db.put(b"source", b"value").unwrap();
+            db.close().unwrap();
+        }
+        let link_dir = tempfile::tempdir().unwrap();
+        let link = link_dir.path().join("db");
+        symlink(selected.path(), &link).unwrap();
+
+        let store_path = store.path().to_path_buf();
+        let hook_link = link.clone();
+        AFTER_DIRECTORY_LOCK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                fs::remove_file(&hook_link).unwrap();
+                symlink(&store_path, &hook_link).unwrap();
+            }));
+        });
+
+        let db = DB::open(DbOptions::default(), &link)
+            .expect("the post-lock check must use the already-selected directory");
+        db.put(b"selected", b"value").unwrap();
+        db.close().unwrap();
+
+        assert!(selected.path().join("CURRENT").is_file());
+        let selected_db = DB::open_read_only(selected.path()).unwrap();
+        assert_eq!(
+            selected_db.get(b"selected").unwrap().as_deref(),
+            Some(&b"value"[..])
+        );
+        selected_db.close().unwrap();
+        let store_db = DB::open_read_only(store.path()).unwrap();
+        assert_eq!(
+            store_db.get(b"source").unwrap().as_deref(),
+            Some(&b"value"[..])
+        );
+        assert_eq!(store_db.get(b"selected").unwrap(), None);
+        store_db.close().unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
     }
 

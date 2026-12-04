@@ -22,11 +22,13 @@ width), so seven-digit names such as `1000000.sst`, `1000000.wal`, and
 creation, as does any canonical MANIFEST other than an uncommitted initial
 `MANIFEST-000001`. Canonical `CURRENT.tmp.<n>` names are unpadded, and every
 `n != 1` blocks creation, including `CURRENT.tmp.0`.
-Names outside these spellings do not block creation, and an interrupted
-creation that left only an uncommitted `MANIFEST-000001` or `CURRENT.tmp.1`
-can retry. MMDB syncs the parent of each directory it creates. If you
-supply an existing directory under a search-only parent, its entry must
-already be durable. [Creation and recovery](architecture/recovery.md)
+Names outside these spellings do not block creation. An interrupted
+creation that left only an uncommitted regular `MANIFEST-000001`, a regular
+`CURRENT.tmp.1`, or both can retry. A symlink, FIFO, socket, directory, or
+device at either retryable path is rejected rather than followed or
+truncated by `File::create`. MMDB syncs the parent of each directory it
+creates. If you supply an existing directory under a search-only parent, its
+entry must already be durable. [Creation and recovery](architecture/recovery.md)
 
 ### Read-only databases
 
