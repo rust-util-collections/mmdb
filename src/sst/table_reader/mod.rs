@@ -2383,8 +2383,8 @@ impl TableReader {
     ///
     /// Returns `None` when there is nothing to prepare: no block cache
     /// configured, no data blocks, the block is already cached, or the
-    /// index/read/decode failed (logged and treated as best-effort, same
-    /// as the previous single-phase behavior).
+    /// index/read/decode failed. Failures are intentionally silent here
+    /// (best-effort warming); the normal read path reports them.
     pub fn prepare_first_block_pin(&self) -> Option<PreparedBlockPin> {
         let cache = self.block_cache.as_ref()?;
         if !cache.is_enabled() {

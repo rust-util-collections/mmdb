@@ -65,9 +65,17 @@ pub struct DbOptions {
     pub l0_stop_trigger: usize,
     /// Optional rate limiter for compaction writes (bytes/sec). 0 = no limit.
     pub rate_limiter_bytes_per_sec: u64,
-    /// Fixed prefix length for prefix bloom filter. 0 = disabled (default).
-    /// When set, each SST file stores a bloom filter of key prefixes,
-    /// allowing `iter_with_prefix()` to skip entire SST files.
+    /// Fixed prefix length for prefix Bloom filters. 0 = disabled (default).
+    /// When set, each SST stores a prefix Bloom bitset derived from the
+    /// user-key prefixes of qualifying point entries (puts and point
+    /// deletions) at least this long. Range-deletion begin/end keys are not
+    /// hashed, so a range-deletion-only SST stores no prefix entries; shorter
+    /// keys contribute no prefix hash. The filter is omitted
+    /// when `bloom_bits_per_key == 0` or when no point entry qualifies.
+    /// `iter_with_prefix()` uses the filter only to skip a file that rejects
+    /// the requested prefix. Range tombstones overlapping the scan are read
+    /// independently of the point-entry Bloom, so a negative prefix probe
+    /// cannot hide a deletion.
     pub prefix_len: usize,
     /// Per-level compression types. If empty, uses `compression` for all levels.
     /// Index corresponds to level number (0 = L0, 1 = L1, etc.).

@@ -25,6 +25,12 @@ on static line counts:
   to `std::alloc::System` while updating allocation-free thread-local `Cell`
   counters
 
+The tracked macOS benchmark harnesses (`benches/grouped_reads/macos.rs`,
+`benches/engine_profile/macos.rs`) and the four-host storage helper
+(`docs/benchmarks/four-host/storage/src/main.rs`) also contain small libc FFI
+blocks for resource counters and mapping calls; they are harness code, not part
+of the library.
+
 Safe byte-slice parsing in `src/sst/block.rs`, `src/sst/filter.rs` (`#[repr(align(64))]`),
 `src/sst/format.rs`, and `src/types.rs` uses checked indexing and `from_le_bytes`
 rather than `unsafe`.
@@ -56,7 +62,7 @@ rather than `unsafe`.
   - `MemTablePin` and `MemTableCursorIter` own `Arc<MemTable>`; empty values (`len == 0`) use `LazyValue::Inline(Vec::new())` without pinning slabs/blocks.
   - `cargo +nightly miri test --test arena_miri` exercises concurrent insertion, traversal, and `MemTablePin` reads under Miri.
 - **Group commit, file lock, & WAL writeback (`db.rs`)**:
-  - Each `*mut WriteRequest` points to a writer thread's live stack frame inside `enqueue_write` until the leader publishes `STATE_DONE` via `(*rp).state.swap(STATE_DONE, Ordering::AcqRel)` (after writing `result` and taking `waiter`). Neither follower nor leader forms `&WriteRequest` or `&mut WriteRequest` while queued; `write_queue` serializes `wake_queue_head` (which clones `waiter` and sets `STATE_WAKE` before `drain_group`) against `drain_group` (which sets `STATE_IN_GROUP`), and no thread dereferences `req_ptr` once `STATE_DONE` is swapped.
+  - Each `*mut WriteRequest` points to a writer thread's live stack frame inside `enqueue_write`. A follower that has released `write_queue` to wait reads only its own `(*req_ptr).state` (Acquire loads plus same-field `fetch_or`/`fetch_and`) until it observes `STATE_DONE`; while it still holds the queue mutex it may inspect or wake an older queued request (`can_drain_with` reads that request's batch length, and `wake_queue_head` clones its `waiter` and sets `STATE_WAKE`). A leader that drains a group projects raw fields, writes the completion result, takes `waiter`, and publishes `STATE_DONE` with `(*rp).state.swap(STATE_DONE, Ordering::AcqRel)`; snapshot and report fields are published separately while the request is still leader-owned, before that swap. After the swap the completing leader and every non-owning thread never dereference the request pointer again, while the owning follower still accesses its own stack-resident `state` through Acquire loads and atomic operations to observe completion before leaving its frame. Neither side forms `&WriteRequest` or `&mut WriteRequest` while queued. `write_queue` serializes enqueue and the drain handoff, not every request access: `wake_queue_head` (which clones `waiter` and sets `STATE_WAKE` before `drain_group`) and `drain_group` (which sets `STATE_IN_GROUP`) run under the queue mutex, whereas the follower's Acquire load and the drained leader's completion block run outside it, synchronized by exclusive drain ownership plus Release/Acquire on `WriteRequest::state` and waiter handoff.
   - `flock` borrows the live descriptor owned by `DirLock`; advisory `sync_file_range` (`hint_wal_writeback`) borrows the live `WalWriter` descriptor with `i64::try_from`-checked offset and length.
 - **SST readahead (`sst/table_reader/mod.rs`)**:
   - `posix_fadvise` passes `self.file.file.as_raw_fd()` with checked `i64::try_from` offsets while `TableReader` owns the open `SstFile`; cached data blocks are safe `Arc<Vec<u8>>` buffers.

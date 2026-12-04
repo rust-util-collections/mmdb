@@ -310,12 +310,19 @@ struct WriteQueueState {
     leader_active: bool,
 }
 
-// SAFETY: each pointer refers to a queued writer's live stack frame. A follower
-// stays in `enqueue_write` projecting only `(*req_ptr).state` until the leader
-// swaps `STATE_DONE` with `AcqRel` (after writing `result` and taking `waiter`).
-// Neither side forms `&WriteRequest` or `&mut WriteRequest` while queued,
-// preserving Stacked/Tree Borrows provenance, and no thread dereferences a
-// request pointer after `STATE_DONE` is published.
+// SAFETY: each pointer refers to a queued writer's live stack frame. While
+// holding `write_queue`, an arriving writer that becomes a follower may inspect
+// or wake an older queued request (`can_drain_with` reads its batch length and
+// `wake_queue_head` clones its waiter and sets `STATE_WAKE`); after releasing
+// the mutex to wait, its accesses are confined to its own stack-resident state,
+// projecting `(*req_ptr).state` with Acquire loads and same-field atomic RMW
+// until it observes `STATE_DONE`. The completing leader writes `result`, takes
+// `waiter`, and swaps `STATE_DONE` with `AcqRel`; snapshot/report publication
+// happens before that swap. After the swap neither the leader nor any
+// non-owning thread dereferences the request pointer again, while the owning
+// follower continues to access only its own stack-resident state to observe
+// completion before returning. Neither side forms `&WriteRequest` or
+// `&mut WriteRequest` while queued, preserving Stacked/Tree Borrows provenance.
 unsafe impl Send for WriteQueueState {}
 
 impl WriteQueueState {

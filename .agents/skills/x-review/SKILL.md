@@ -23,7 +23,9 @@ before writing the response:
 
 1. Open the registry and use the entry format it already uses.
 2. Append every confirmed finding to `Open`, deduplicated by root cause, ordered
-   by severity.
+   by severity. Record a confirmed defect confined to an unsupported
+   architecture under `Won't Fix` with the affected target and evidence instead
+   of `Open`.
 3. Recheck the existing entries the scope covers. Keep a disposition that still
    holds, revise one whose basis changed, and remove an entry whose defect no
    longer reproduces.

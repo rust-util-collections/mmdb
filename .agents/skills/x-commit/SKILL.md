@@ -14,8 +14,8 @@ Continue with the available rules when either file is absent.
 Resolve all paths from the Git top level; Markdown links are relative to this
 file. Read the invocation arguments from the user prompt.
 
-Validate and commit the selected changes locally. Follow the repository's
-release policy for any required version update or local tag.
+Validate and commit the selected changes locally. Leave versions and tags
+unchanged; `$x-overhaul` owns any eligible finalization.
 
 Registry path: `docs/audit.md` unless the project instructions name another.
 
@@ -33,7 +33,7 @@ path restrictions even when the user also supplies a summary.
 Run `git status --short --branch` and record the staged, unstaged, and
 untracked baseline plus the starting `HEAD` and the current version. Identify
 owned paths and hunks; preserve staged boundaries and unrelated work. If
-nothing is intended and no version step is owed, report that and stop.
+nothing is intended, report that and stop.
 
 ## Protocol
 
@@ -49,19 +49,20 @@ nothing is intended and no version step is owed, report that and stop.
    and leave the affected unit for repair. Where a registry exists, record an
    actionable finding according to its rules. Continue with independent units.
 4. **Validate.** Run the repository's formatting, lint, build, and test
-   gates for the affected surface. Validate in a disposable worktree when
-   other dirty baseline could affect the result. Format only owned files.
+   gates for the affected surface. If unrelated dirty baseline could affect
+   validation, stop and report it rather than hiding it in another worktree.
+   Format only owned files.
 5. **Commit.** Stage exact paths or hunks, inspect `git diff --cached`
    (including `--check`), and commit with the repository's configured identity
-   and message style. One root cause per commit. Preserve unrelated staged hunks:
-   use an isolated index or worktree if other changes are already staged.
+   and message style. One root cause per commit. Preserve unrelated staged hunks
+   with an isolated index when needed.
    When overlap cannot be separated safely, leave it untouched, report it, and
    continue with independent units.
-6. **Finalize.** Review the aggregate diff once, then complete the owed version
-   or release step under the repository's policy. Reuse unchanged-state
-   results; a composing `$x-overhaul` owns finalization for its invocation.
+6. **Finalize.** Review the aggregate diff once and reuse unchanged-state
+   results. Leave versions and tags unchanged; a composing `$x-overhaul` owns
+   finalization for its invocation.
 
 ## Report
 
 Scope, units held for repair, validation run, compatibility impact, commit hashes and
-subjects, version outcome, and the baseline left untouched.
+subjects, confirmation that versions and tags were left unchanged, and the baseline left untouched.
