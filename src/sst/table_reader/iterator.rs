@@ -1581,21 +1581,25 @@ mod tests {
         )
         .unwrap();
 
+        // user_key "aa" at seq 6 (Value)
         // user_key "aaa" at seq 5 (Value), seq 3 (Deletion)
         // user_key "bbb" at seq 4 (Value)
-        // Internal keys sorted by: user_key ASC, but in lex byte order
-        // which for internal keys is user_key prefix then trailer bytes.
+        // Internal keys sort by user key first, then inverted trailer bytes.
         let ik1 = InternalKey::new(b"aaa", 3, ValueType::Deletion);
         let ik2 = InternalKey::new(b"aaa", 5, ValueType::Value);
         let ik3 = InternalKey::new(b"bbb", 4, ValueType::Value);
+        let prefix = InternalKey::new(b"aa", 6, ValueType::Value);
+        assert!(prefix.as_bytes() > ik2.as_bytes());
+        assert!(compare_internal_key(prefix.as_bytes(), ik2.as_bytes()).is_lt());
 
-        // Sort by raw bytes (lex order, as the skiplist would)
+        // Use the internal-key comparator even when user keys differ in length.
         let mut entries = vec![
             (ik1.as_bytes().to_vec(), b"".to_vec()),
             (ik2.as_bytes().to_vec(), b"val_aaa".to_vec()),
             (ik3.as_bytes().to_vec(), b"val_bbb".to_vec()),
+            (prefix.as_bytes().to_vec(), b"val_aa".to_vec()),
         ];
-        entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        entries.sort_by(|(a, _), (b, _)| compare_internal_key(a, b));
 
         for (k, v) in &entries {
             builder.add(k, v).unwrap();
@@ -1604,9 +1608,14 @@ mod tests {
 
         let reader = TableReader::open(&path).unwrap();
 
+        assert_eq!(
+            reader.get_internal(b"aa", 10).unwrap(),
+            Some(Some(b"val_aa".to_vec()))
+        );
+
         // Look up "aaa" at seq 10 — should find seq 5 Value
         let result = reader.get_internal(b"aaa", 10).unwrap();
-        assert!(result.is_some());
+        assert_eq!(result, Some(Some(b"val_aaa".to_vec())));
 
         // Look up "bbb" at seq 10
         let result = reader.get_internal(b"bbb", 10).unwrap();
@@ -2637,7 +2646,7 @@ mod tests {
     }
 
     #[test]
-    fn upper_bound_never_reads_excluded_index_partitions() {
+    fn upper_bound_prunes_provably_excluded_index_partitions() {
         use crate::iterator::merge::SeekableIterator;
         use crate::types::InternalKey;
         use std::fs;
@@ -2782,7 +2791,7 @@ mod tests {
     }
 
     #[test]
-    fn lower_bound_never_reads_excluded_index_partitions() {
+    fn lower_bound_prunes_provably_excluded_index_partitions() {
         use crate::iterator::merge::SeekableIterator;
         use crate::types::{InternalKey, user_key};
         use std::fs;

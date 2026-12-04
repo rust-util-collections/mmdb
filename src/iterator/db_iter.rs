@@ -1097,7 +1097,7 @@ mod tests {
     }
 
     fn sort_lex(mut entries: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<(Vec<u8>, Vec<u8>)> {
-        entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        entries.sort_by(|(a, _), (b, _)| crate::types::compare_internal_key(a, b));
         entries
     }
 
@@ -1327,6 +1327,29 @@ mod tests {
     }
 
     #[test]
+    fn test_db_iterator_orders_prefix_keys_by_user_key() {
+        // The first differing bytes are 0xff (the first trailer byte after
+        // "a") and 0x61 ('a' in "aa"), so a raw-byte sort would place "aa"
+        // before "a". Internal-key order compares complete user keys first
+        // and keeps the shorter prefix first; its inverted trailers still
+        // order multiple versions of an identical user key correctly.
+        let source = sort_lex(vec![
+            make_entry(b"aa", 7, ValueType::Value, b"later_prefix"),
+            make_entry(b"a", 100, ValueType::Value, b"shorter_prefix"),
+        ]);
+        let mut iter = DBIterator::new(vec![source], 1000);
+        let entries: Vec<_> = iter.by_ref().collect();
+        assert_eq!(
+            entries,
+            vec![
+                (b"a".to_vec(), b"shorter_prefix".to_vec()),
+                (b"aa".to_vec(), b"later_prefix".to_vec()),
+            ]
+        );
+        assert!(iter.error().is_none());
+    }
+
+    #[test]
     fn test_db_iterator_tombstone() {
         let source = sort_lex(vec![
             make_entry(b"a", 5, ValueType::Deletion, b""),
@@ -1343,7 +1366,7 @@ mod tests {
     #[test]
     fn test_db_iterator_deeper_level_tombstone_does_not_cover_key() {
         // Regression test: a tombstone may only cover keys from its own
-        // level or shallower — NEVER from a level strictly deeper than
+        // level or deeper — NEVER from a level strictly shallower than
         // itself (cross-level tombstone pruning, see iterator.md). This
         // guards the sequence-zeroing interaction: once a bottommost-level
         // key's sequence is zeroed by compaction (a legitimate optimization
