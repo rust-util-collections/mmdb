@@ -25,9 +25,8 @@ The automatic L0→L1 picker claims the entire current L0 set and runs one range
 deeper-level parallel test exercises a different path. With `bench-metrics`,
 the number of jobs with multiple target files, ranges started, peak
 simultaneous ranges on one DB, and jobs that joined multiple ranges measure
-different events. A trivial move adds zero rewritten SST bytes. The
-[two-range experiment](../../benchmarks/l0-profile/) records the tested
-prototype and the outstanding foreground read-latency guardrail.
+different events. A trivial move adds zero rewritten SST bytes.
+[L0 profile counters](../../../src/compaction/profile.rs)
 
 ## Checklist
 

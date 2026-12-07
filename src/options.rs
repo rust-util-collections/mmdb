@@ -32,7 +32,18 @@ pub struct DbOptions {
     pub wal_bytes_per_sync: u64,
     /// Number of L0 files that triggers compaction.
     pub l0_compaction_trigger: usize,
-    /// Target size for SST files in bytes.
+    /// Target size in bytes for SST outputs of leveled compaction and sorted
+    /// ingestion. Compaction cuts a sub-compaction's output once the emitted
+    /// size reaches this target, deferring the cut to the next user-key
+    /// boundary. [`DB::ingest_sorted`](crate::DB::ingest_sorted) splits its
+    /// bottom-level output at the same target (a zero target is treated as
+    /// one byte there).
+    ///
+    /// Memtable flushes do not use this target. Both the live flush and the
+    /// open-time recovery spill call `DB::write_memtable_ssts`, which splits
+    /// only when a file's projected single-block metadata would reach its
+    /// internal metadata threshold; all versions of one user key stay in the
+    /// same file.
     pub target_file_size_base: u64,
     /// Max total size of L1 in bytes.
     pub max_bytes_for_level_base: u64,
@@ -82,6 +93,17 @@ pub struct DbOptions {
     pub compression_per_level: Vec<CompressionType>,
     /// Optional compaction filter. Wrapped in `Arc` so it survives Clone
     /// and is shared with background compaction threads.
+    ///
+    /// A job captures its active snapshot set when it is picked and calls the
+    /// `CompactionFilter::filter` only when that captured set is empty;
+    /// `CompactionFilter::is_noop` is not gated by snapshots. A snapshot registered
+    /// after the pick can observe pre-filter values while the callbacks run.
+    /// If the filter changed output and an explicit snapshot is still open
+    /// when the job installs, the whole output is discarded; a snapshot
+    /// opened during the callbacks and released before installation does not
+    /// trigger that discard. A discarded organic job's inputs stay eligible
+    /// for a later pick; a read-hint job whose output is discarded is dropped
+    /// and needs a new hint.
     pub compaction_filter: Option<Arc<dyn CompactionFilter>>,
 
     // ---- Compaction parallelism (RocksDB: increase_parallelism) ----
@@ -115,9 +137,18 @@ pub struct DbOptions {
     /// reaches this threshold, a background sweep is automatically
     /// scheduled: every populated level is force-rewritten through the
     /// compaction filter so the registered keys are physically removed
-    /// even when no organic compaction is pending. The worker builds SSTs
-    /// outside the DB mutex, then validates its inputs and active snapshots
-    /// before installation. Default: 0 (disabled).
+    /// even when no organic compaction is pending. While that sweep is still
+    /// owed, a flush or sorted ingestion that publishes an SST covering an
+    /// owed key re-arms it, because a pass that ran before publication could
+    /// not inspect it. The
+    /// request belongs to the registrations live when the threshold was
+    /// crossed, and a registration added while the registry is still at or
+    /// above the threshold joins it. It is forgotten once every owed
+    /// registration has been pruned, so a registration added later below the
+    /// threshold never inherits it.
+    /// The worker builds SSTs outside the DB mutex, then validates its
+    /// inputs and active snapshots before installation. Default: 0
+    /// (disabled).
     pub lazy_delete_compaction_threshold: usize,
     /// Shared pool for this DB's block-cache entries. With `None`, the DB
     /// creates a private pool sized by [`Self::block_cache_capacity`]. With
@@ -372,14 +403,19 @@ pub enum CompactionFilterDecision {
 ///   `ChangeValue` takes effect only if no deeper level holds that user key
 ///   (preventing stale older versions from resurrecting while avoiding
 ///   per-key deeper-level SST point lookups for `Keep` entries).
-/// - No explicit snapshots are currently active (handles from
-///   [`crate::DB::snapshot`]). Removing or changing a value while such a
-///   snapshot is open could change what that snapshot observes, violating its
-///   MVCC visibility guarantee. Filtering therefore pauses while any
-///   registered snapshot remains open and resumes once the last one is
-///   released. Ordinary DB iterators pin a SuperVersion for their own
-///   read sequence and are **not** registered in the snapshot list; they
-///   do not by themselves pause filtering.
+/// - The job's captured explicit-snapshot set (handles from
+///   [`crate::DB::snapshot`]) is empty. Removing or changing a value while
+///   such a snapshot is open could change what that snapshot observes,
+///   violating its MVCC visibility guarantee. The set is captured when the
+///   job is picked, so a snapshot registered after that point can observe
+///   pre-filter values while callbacks run. Mutated output is discarded at
+///   install time only if an explicit snapshot is still open then: a snapshot
+///   opened during the callbacks and released before the job installs does not
+///   trigger that snapshot-visibility discard (stale inputs or an unexpected
+///   target-level overlap can still discard the output). Ordinary DB
+///   iterators pin a SuperVersion for their own read sequence and are **not**
+///   registered in the snapshot list; they do not by themselves pause
+///   filtering.
 /// - The entry is a `Value`. `Deletion` and `RangeDeletion` entries are never
 ///   passed to the filter.
 ///

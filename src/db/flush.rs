@@ -33,8 +33,26 @@ pub(super) struct FlushQueue {
     has_error: AtomicBool,
     standby_wal: Mutex<Option<(u64, WalWriter)>>,
     pub(super) standby_armed: AtomicBool,
+    /// Set by `DB::simulate_crash` before shutdown is published. A crash
+    /// abandons an unused standby WAL without unlinking it, preserving the
+    /// 0-byte file that recovery expects to find and unlink itself.
+    crash_teardown: AtomicBool,
+    /// Leaf lock in production (test builds invoke `after_discard_check` and
+    /// `before_crash_store` under it); orders crash publication with disposal
+    /// of a local standby.
+    crash_discard: Mutex<()>,
     #[cfg(test)]
     before_build: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_publish_standby: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_publish_standby_slot: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_discard_standby: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_discard_check: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    before_crash_store: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     on_fail: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -48,6 +66,68 @@ impl FlushQueue {
     #[cfg(test)]
     pub(super) fn on_next_fail(&self, hook: impl FnOnce() + Send + 'static) {
         *self.on_fail.lock() = Some(Box::new(hook));
+    }
+
+    /// Pause the flush worker in `prepare_standby_wal` after its shutdown
+    /// check and before it publishes the standby slot. The regression test
+    /// uses this to start crash teardown in that window deterministically.
+    #[cfg(test)]
+    pub(super) fn on_before_publish_standby(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_publish_standby.lock() = Some(Box::new(hook));
+    }
+
+    /// Pause the flush worker after its final shutdown/crash re-check and
+    /// before it publishes the standby slot. The regression test uses this to
+    /// start crash teardown in the window where a publication still slips
+    /// through, exercising the deferred crash teardown path.
+    #[cfg(test)]
+    pub(super) fn on_before_publish_standby_slot(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_publish_standby_slot.lock() = Some(Box::new(hook));
+    }
+
+    /// Record that `DB::simulate_crash` initiated teardown. Call before
+    /// `stop()` publishes `shutdown`, so a preparing WAL observes both.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(super) fn mark_crash_teardown(&self) {
+        let _guard = self.crash_discard.lock();
+        #[cfg(test)]
+        {
+            let hook = self.before_crash_store.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.crash_teardown.store(true, Ordering::Release);
+    }
+
+    fn discard_local_standby(&self, path: &Path) {
+        #[cfg(test)]
+        {
+            let hook = self.before_discard_standby.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let _guard = self.crash_discard.lock();
+        if !self.is_crash_teardown() {
+            #[cfg(test)]
+            {
+                let hook = self.after_discard_check.lock().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn on_before_discard_standby(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_discard_standby.lock() = Some(Box::new(hook));
+    }
+
+    pub(super) fn is_crash_teardown(&self) -> bool {
+        self.crash_teardown.load(Ordering::Acquire)
     }
 
     /// The latched flush/background error, if any (test observation).
@@ -210,10 +290,14 @@ impl FlushQueue {
         self.standby_armed.store(false, Ordering::Release);
     }
 
-    #[cfg(any(test, feature = "test-utils"))]
     pub(super) fn abandon_standby_wal_for_crash(&self) {
         if let Some((_, writer)) = self.standby_wal.lock().take() {
+            // The standby is unused (0 bytes), so dropping it is lossless;
+            // crash builds additionally avoid a best-effort BufWriter flush.
+            #[cfg(any(test, feature = "test-utils"))]
             writer.discard_buffer();
+            #[cfg(not(any(test, feature = "test-utils")))]
+            drop(writer);
         }
         self.standby_armed.store(false, Ordering::Release);
     }
@@ -285,6 +369,69 @@ pub(super) struct FlushContext {
     pub(super) manifest_poisoned: Arc<AtomicBool>,
     pub(super) has_bg_error: Arc<AtomicBool>,
     pub(super) bg_error: Arc<Mutex<Option<String>>>,
+    /// Shared lazy-delete registry and scheduler. A flush can publish a
+    /// memtable that an earlier threshold-triggered sweep could not inspect.
+    pub(super) dead_keys: Arc<RwLock<HashSet<Vec<u8>>>>,
+    pub(super) dead_key_sweep: Arc<DeadKeySweepScheduler>,
+}
+
+/// Re-arm the owed dead-key sweep when a publication matches `should_rearm`.
+///
+/// The registry contents and the owed cohort are read, and the queue request
+/// is recorded, under the registry lock. `register_dead_key` adds to the
+/// cohort after inserting under the same lock, and pruning removes entries
+/// there, so a prune followed by a fresh below-threshold registration cannot
+/// pair a stale request with the new registration. Holding the lock through
+/// `queue` also keeps a concurrent clear from turning an owed decision into an
+/// unowed queue request.
+///
+/// Returns whether a sweep was re-armed.
+pub(super) fn rearm_dead_key_sweep_if(
+    dead_keys: &RwLock<HashSet<Vec<u8>>>,
+    scheduler: &DeadKeySweepScheduler,
+    should_rearm: impl FnOnce(&HashSet<Vec<u8>>) -> bool,
+) -> bool {
+    #[cfg(test)]
+    {
+        // Runs before either the registry or the owed set is read, so a
+        // regression test can hand the contested state to a mutator and still
+        // make the decision observe the post-mutation state.
+        let hook = scheduler.before_rearm_decision.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    let dead_keys = dead_keys.read();
+    let owed = !dead_keys.is_empty() && scheduler.is_owed_matching(should_rearm);
+    if owed {
+        scheduler.queue();
+    }
+    owed
+}
+
+/// Unconditionally re-arm any live owed dead-key sweep.
+#[cfg(test)]
+pub(super) fn rearm_dead_key_sweep(
+    dead_keys: &RwLock<HashSet<Vec<u8>>>,
+    scheduler: &DeadKeySweepScheduler,
+) -> bool {
+    rearm_dead_key_sweep_if(dead_keys, scheduler, |_| true)
+}
+
+/// Lock-free check for whether `mem` holds any point entry matching `owed`.
+fn memtable_contains_any_owed_key(mem: &MemTable, owed: &HashSet<Vec<u8>>) -> bool {
+    if owed.is_empty() {
+        return false;
+    }
+    let probe_limit = (mem.approximate_size() / 32).max(16);
+    if owed.len() <= probe_limit {
+        owed.iter().any(|key| mem.contains_user_key(key))
+    } else {
+        mem.iter_ref().any(|(ikey, _)| {
+            let ikey = crate::types::InternalKeyRef::new(ikey);
+            ikey.value_type() != ValueType::RangeDeletion && owed.contains(ikey.user_key())
+        })
+    }
 }
 
 pub(super) fn file_metadata((number, result): (u64, TableBuildResult)) -> FileMetaData {
@@ -310,7 +457,7 @@ impl FlushContext {
         let writer = match WalWriter::new(&path) {
             Ok(w) => w,
             Err(e) => {
-                let _ = fs::remove_file(&path);
+                queue.discard_local_standby(&path);
                 queue.standby_armed.store(false, Ordering::Release);
                 tracing::warn!(
                     "standby WAL {:06} pre-creation failed, deferring to rotation: {}",
@@ -326,16 +473,46 @@ impl FlushContext {
         };
         if stopped {
             drop(writer);
-            let _ = fs::remove_file(&path);
+            // A crash abandons the unused standby instead of unlinking it, so
+            // recovery observes and unlinks the 0-byte orphan itself.
+            queue.discard_local_standby(&path);
             return;
+        }
+        // Test seam: pause after the shutdown check and before publishing the
+        // slot, so crash teardown can begin in exactly that window.
+        #[cfg(test)]
+        {
+            let hook = queue.before_publish_standby.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        // Teardown may have begun while this worker was between the check and
+        // the publication. Re-check from `progress` so shutdown and crash mode
+        // are observed together. A crash that begins after this re-check can
+        // still find the slot published below; crash teardown then abandons
+        // that slot without unlinking it, so recovery finds the 0-byte file.
+        let (stopped, crash) = {
+            let p = queue.progress.lock();
+            (p.shutdown || p.error.is_some(), queue.is_crash_teardown())
+        };
+        // Test seam: pause after the final shutdown/crash re-check and before
+        // the slot is published, so crash teardown can begin in that window.
+        #[cfg(test)]
+        {
+            let hook = queue.before_publish_standby_slot.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
         let inner = self.inner.lock();
         let mut slot = queue.standby_wal.lock();
-        if slot.is_some() || standby_num <= inner.wal_number {
+        if stopped || crash || slot.is_some() || standby_num <= inner.wal_number {
             drop(slot);
             drop(inner);
             drop(writer);
-            let _ = fs::remove_file(&path);
+            // Order the final check and unlink against crash publication.
+            queue.discard_local_standby(&path);
             return;
         }
         *slot = Some((standby_num, writer));
@@ -427,6 +604,25 @@ impl FlushContext {
         // immediate pick_l0_compaction does not see the new L0 SSTs in_flight.
         drop(claim);
         self.stats.record_flush();
+        // A threshold-triggered sweep that ran before this flush could not see
+        // a key still in the frozen memtable, so its registration outlived the
+        // pass. Now that the SST is published, make the sweep eligible again.
+        // Only an owed threshold-triggered sweep is re-armed: registrations
+        // that have not reached the configured threshold must not make a flush
+        // start the first full-store rewrite. An active memtable by itself
+        // must not cause repeated rewrites or polling.
+        //
+        // Read the registry and the owed cohort while holding the registry
+        // lock. `register_dead_key` adds to the cohort under the same lock, and
+        // `clear_dead_keys`/pruning remove entries there, so a prune that is
+        // followed by a fresh below-threshold registration cannot pair the
+        // stale request with the new registration.
+        // Only re-arm when the flushed memtable actually published a point
+        // entry for an owed registration: an unrelated flush must not wake a
+        // full-store rewrite for registrations already absent from this table.
+        rearm_dead_key_sweep_if(&self.dead_keys, &self.dead_key_sweep, |owed| {
+            memtable_contains_any_owed_key(&frozen.old_mem, owed)
+        });
         let old_wal = self
             .storage_path
             .join(format!("{:06}.wal", frozen.old_wal_number));
@@ -446,6 +642,98 @@ impl FlushContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crash_publication_is_ordered_after_inflight_standby_discard() {
+        use std::sync::mpsc;
+
+        let queue = Arc::new(FlushQueue::default());
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        let hook_queue = Arc::downgrade(&queue);
+        *queue.before_crash_store.lock() = Some(Box::new(move || {
+            let queue = hook_queue.upgrade().unwrap();
+            assert!(queue.crash_discard.try_lock().is_none());
+            assert!(!queue.is_crash_teardown());
+            entered_tx.send(()).unwrap();
+            proceed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let guard = queue.crash_discard.lock();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let other = Arc::clone(&queue);
+        let worker = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            other.mark_crash_teardown();
+            done_tx.send(()).unwrap();
+        });
+        started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!queue.is_crash_teardown());
+        assert!(entered_rx.try_recv().is_err());
+        drop(guard);
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(queue.crash_discard.try_lock().is_none());
+        assert!(!queue.is_crash_teardown());
+        proceed_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        worker.join().unwrap();
+        assert!(queue.is_crash_teardown());
+    }
+
+    #[test]
+    fn standby_unlink_finishes_before_waiting_crash_publication() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("standby.wal");
+        fs::write(&path, []).unwrap();
+        let queue = Arc::new(FlushQueue::default());
+        let (checked_tx, checked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let hook_queue = Arc::downgrade(&queue);
+        let hook_path = path.clone();
+        *queue.after_discard_check.lock() = Some(Box::new(move || {
+            let queue = hook_queue.upgrade().unwrap();
+            assert!(queue.crash_discard.try_lock().is_none());
+            assert!(hook_path.exists());
+            checked_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        let crash_hook_queue = Arc::downgrade(&queue);
+        let crash_hook_path = path.clone();
+        *queue.before_crash_store.lock() = Some(Box::new(move || {
+            let queue = crash_hook_queue.upgrade().unwrap();
+            assert!(queue.crash_discard.try_lock().is_none());
+            assert!(!queue.is_crash_teardown());
+            assert!(!crash_hook_path.exists());
+            entered_tx.send(()).unwrap();
+            proceed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        let discard_queue = Arc::clone(&queue);
+        let discard_path = path.clone();
+        let discard = thread::spawn(move || discard_queue.discard_local_standby(&discard_path));
+        checked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let crash_queue = Arc::clone(&queue);
+        let crash_path = path.clone();
+        let crash = thread::spawn(move || {
+            crash_queue.mark_crash_teardown();
+            assert!(!crash_path.exists());
+            done_tx.send(()).unwrap();
+        });
+        release_tx.send(()).unwrap();
+        discard.join().unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(queue.crash_discard.try_lock().is_none());
+        assert!(!queue.is_crash_teardown());
+        proceed_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        crash.join().unwrap();
+        assert!(!path.exists());
+        assert!(queue.is_crash_teardown());
+    }
     use crate::DurabilityMode;
     use crate::wal::writer::FAIL_NEXT_SYNC;
     use std::sync::mpsc;
@@ -1071,6 +1359,42 @@ mod tests {
         );
     }
 
+    /// Regression: `lazy_delete`/`lazy_delete_batch` are no-ops once close
+    /// has stored `CLOSING`, even while the final flush is still building its
+    /// SST. The registration must not be published or arm the sweep.
+    #[test]
+    fn lazy_delete_during_close_does_not_publish_a_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            DB::open(
+                options().with_lazy_delete_compaction_threshold(1),
+                dir.path(),
+            )
+            .unwrap(),
+        );
+        db.put(b"k", b"v").unwrap();
+        let (started, release) = pause_next_flush(&db, false);
+        let closing = Arc::clone(&db);
+        let close = thread::spawn(move || closing.close());
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(db.get(b"k").unwrap_err().kind(), ErrorKind::DbClosed);
+
+        db.lazy_delete(b"during_close");
+        db.lazy_delete_batch([b"batch_during_close".as_slice()]);
+        assert_eq!(
+            db.dead_key_count(),
+            0,
+            "a closing handle must not publish dead-key registrations"
+        );
+        assert!(
+            !db.dead_key_sweep.is_pending(),
+            "a closing handle must not arm the dead-key sweep"
+        );
+
+        release.send(()).unwrap();
+        close.join().unwrap().unwrap();
+    }
+
     #[test]
     fn flush_collector_releasing_final_db_handle_exits_and_releases_lock() {
         use crate::BlockPropertyCollector;
@@ -1082,6 +1406,7 @@ mod tests {
             release_rx: Mutex<Option<mpsc::Receiver<()>>>,
             lock_held_during_flush: Arc<AtomicBool>,
             storage_path: PathBuf,
+            crash: bool,
         }
         impl BlockPropertyCollector for HoldWeakRead {
             fn add(&mut self, key: &[u8]) {
@@ -1090,9 +1415,20 @@ mod tests {
                     assert!(db.get(key).unwrap().is_some());
                     self.upgraded_tx.lock().take().unwrap().send(()).unwrap();
                     rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                    drop(db);
-                    // Even after `DB::drop` ran on `mmdb-flush`, `LOCK` must stay
-                    // held while the worker finishes writing and installing the SST.
+                    // Consume the final DB handle from inside the flush
+                    // collector. Ordinary `DB::drop` syncs the WAL and defers
+                    // resource release; crash teardown cannot join this worker,
+                    // so both must return here and defer LOCK/cache release to
+                    // the last worker exit.
+                    if self.crash {
+                        let db = Arc::try_unwrap(db)
+                            .unwrap_or_else(|_| panic!("collector must hold the final DB handle"));
+                        db.simulate_crash();
+                    } else {
+                        drop(db);
+                    }
+                    // Even after teardown started on `mmdb-flush`, `LOCK` must
+                    // stay held while the worker finishes.
                     #[cfg(unix)]
                     {
                         let probe = DB::open(options(), &self.storage_path);
@@ -1111,67 +1447,75 @@ mod tests {
             }
         }
 
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(Mutex::new(Weak::new()));
-        let (upgraded_tx, upgraded_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let lock_held = Arc::new(AtomicBool::new(false));
-        let path_for_collector = dir.path().to_path_buf();
-        let store_for_collector = Arc::clone(&store);
-        let lock_held_for_collector = Arc::clone(&lock_held);
-        let upgraded_slot = Arc::new(Mutex::new(Some(upgraded_tx)));
-        let release_slot = Arc::new(Mutex::new(Some(release_rx)));
-        let db = Arc::new(
-            DB::open(
-                options()
-                    .with_max_immutable_memtables(1)
-                    .with_block_property_collectors(vec![Arc::new(move || {
-                        Box::new(HoldWeakRead {
-                            store: Arc::clone(&store_for_collector),
-                            upgraded_tx: Mutex::new(upgraded_slot.lock().take()),
-                            release_rx: Mutex::new(release_slot.lock().take()),
-                            lock_held_during_flush: Arc::clone(&lock_held_for_collector),
-                            storage_path: path_for_collector.clone(),
-                        })
-                    })]),
-                dir.path(),
-            )
-            .unwrap(),
-        );
-        *store.lock() = Arc::downgrade(&db);
-        let lifecycle = Arc::clone(&db.worker_lifecycle);
+        fn run(crash: bool) {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Mutex::new(Weak::new()));
+            let (upgraded_tx, upgraded_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let lock_held = Arc::new(AtomicBool::new(false));
+            let path_for_collector = dir.path().to_path_buf();
+            let store_for_collector = Arc::clone(&store);
+            let lock_held_for_collector = Arc::clone(&lock_held);
+            let upgraded_slot = Arc::new(Mutex::new(Some(upgraded_tx)));
+            let release_slot = Arc::new(Mutex::new(Some(release_rx)));
+            let db = Arc::new(
+                DB::open(
+                    options()
+                        .with_max_immutable_memtables(1)
+                        .with_block_property_collectors(vec![Arc::new(move || {
+                            Box::new(HoldWeakRead {
+                                store: Arc::clone(&store_for_collector),
+                                upgraded_tx: Mutex::new(upgraded_slot.lock().take()),
+                                release_rx: Mutex::new(release_slot.lock().take()),
+                                lock_held_during_flush: Arc::clone(&lock_held_for_collector),
+                                storage_path: path_for_collector.clone(),
+                                crash,
+                            })
+                        })]),
+                    dir.path(),
+                )
+                .unwrap(),
+            );
+            *store.lock() = Arc::downgrade(&db);
+            let lifecycle = Arc::clone(&db.worker_lifecycle);
 
-        let payload = vec![7u8; (8 << 10) + 1];
-        db.put(b"k", &payload).unwrap();
-        upgraded_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("flush collector never ran");
+            let payload = vec![7u8; (8 << 10) + 1];
+            db.put(b"k", &payload).unwrap();
+            upgraded_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("flush collector never ran");
 
-        // Drop the caller's last external handle while the callback still holds its
-        // upgraded Arc<DB>, then release the callback so `DB::drop` runs on `mmdb-flush`.
-        drop(db);
-        release_tx.send(()).unwrap();
+            // Drop the caller's last external handle while the callback still holds
+            // its upgraded Arc<DB>, then release the callback so teardown runs on
+            // `mmdb-flush`.
+            drop(db);
+            release_tx.send(()).unwrap();
 
-        let (done_tx, done_rx) = mpsc::channel();
-        let waiter = thread::spawn(move || {
-            lifecycle.wait_until_stopped();
-            done_tx.send(()).unwrap();
-        });
-        done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("flush worker did not terminate cleanly");
-        waiter.join().unwrap();
-        assert!(
-            lock_held.load(Ordering::Acquire),
-            "LOCK must remain held until worker teardown completes"
-        );
+            let (done_tx, done_rx) = mpsc::channel();
+            let waiter = thread::spawn(move || {
+                lifecycle.wait_until_stopped();
+                done_tx.send(()).unwrap();
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("flush worker did not terminate cleanly");
+            waiter.join().unwrap();
+            assert!(
+                lock_held.load(Ordering::Acquire),
+                "LOCK must remain held until worker teardown completes"
+            );
 
-        let reopened = DB::open(options(), dir.path()).unwrap();
-        assert_eq!(
-            reopened.get(b"k").unwrap().as_deref(),
-            Some(payload.as_slice())
-        );
-        reopened.close().unwrap();
+            let reopened = DB::open(options(), dir.path()).unwrap();
+            assert_eq!(
+                reopened.get(b"k").unwrap().as_deref(),
+                Some(payload.as_slice())
+            );
+            reopened.close().unwrap();
+        }
+
+        // Ordinary `DB::drop` and crash teardown from the same starting state.
+        run(false);
+        run(true);
     }
     #[test]
     fn directory_sync_failure_leaves_manifest_boundary_and_old_wal_intact() {

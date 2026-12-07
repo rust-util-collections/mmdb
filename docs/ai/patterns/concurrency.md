@@ -7,9 +7,37 @@ the [write and flush stages](../../architecture/writes.md).
 
 ## Lock & Synchronization Hierarchy
 
-Derive edges from live code (`src/db.rs`, `src/db/flush.rs`, `src/db/read.rs`, `src/db/snapshot.rs`):
+Derive edges from live code (`src/db.rs`, `src/db/flush.rs`, `src/db/read.rs`, `src/db/snapshot.rs`, `src/manifest/version_set.rs`):
 
-`lock_file` → `maintenance` / `write_queue` → `inner` → `compacting_files` → `{snapshot_list, manifest_writer, dir_sync, flush_queue.progress, flush_queue.standby_wal, table_cache, block_cache, dead_keys, read_compaction_hints}` → `{compaction_notify, bg_error, builds}`.
+`lock_file` → `maintenance` / `write_queue` → `inner` → `compacting_files` → `{snapshot_list, manifest_writer, dir_sync → manifest_writer, flush_queue.progress, flush_queue.standby_wal, table_cache, block_cache, dead_keys → dead_key_sweep.owed, read_compaction_hints}` → `{compaction_notify, bg_error, builds}`.
+
+`dead_keys` nests `dead_key_sweep.owed`: registration, pruning and
+`clear_dead_keys` mutate the owed threshold cohort only while holding the
+registry write lock, and the flush/ingest re-arm reads the registry and the
+cohort together under the registry read lock.
+
+`filtered_dead_keys` is a standalone leaf lock: `LazyDeleteFilter::filter`
+releases `dead_keys` before recording a matched key, and `clear_dead_keys`,
+`close`, `Drop`, and post-compaction/sweep pruning acquire it only when no
+other lock is held.
+
+`flush_queue.crash_discard` is a leaf lock in production: crash-mode publication
+and discarding a locally prepared standby WAL hold it across the mode check and
+unlink. The discard path releases `progress`, `inner`, `standby_wal`, and the
+writer before taking it; production code acquires no other lock while it is
+held. Test builds additionally acquire the `after_discard_check` and
+`before_crash_store` hook mutexes under `crash_discard`.
+
+`manifest_writer` and `dir_sync` are siblings because most paths take one or
+the other. Under `DB::inner`, `VersionSet::maybe_compact_manifest` also nests
+them as `dir_sync` → `manifest_writer`. That nesting happens only after the
+`CURRENT` temp file is written and renamed and the new writer is installed
+(no parent-directory guard is held for those steps): while holding `dir_sync`
+for the post-rename parent-directory `sync_all`, it takes `manifest_writer`
+to poison the writer on a sync failure and to re-check the poison under both
+guards before unlinking the fallback `MANIFEST`. The reverse order is never
+taken. Independent locks — including `compaction_notify`, `bg_error` and
+`builds` — keep their listed order.
 
 `parking_lot` locks are non-reentrant. Group commit holds `inner` while
 appending and flushing or syncing the WAL and applying the group to memory.
@@ -54,8 +82,9 @@ their stack-backed requests only after leader completion.
 release its readers and directory lock. Both snapshot kinds are DB-bound.
 A cross-DB read returns `InvalidArgument` while the originating handle is
 open. Check dead-key sweep retries after snapshot release. `DB::close()`
-drains maintenance operations (flush, compact, compact range, and sorted
-ingestion), then waits for write leadership before stopping workers.
+drains maintenance operations (flush, compact, compact range, sorted
+ingestion, and the infallible lazy-delete publications), then waits for write
+leadership before stopping workers.
 
 ## Checklist
 

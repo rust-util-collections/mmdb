@@ -1,14 +1,10 @@
 //! MMDB Benchmarks — comparable to RocksDB's db_bench report format.
 //!
 //! Run:
-//!   cargo bench --bench benchmarks                   # all benchmarks
-//!   cargo bench --bench benchmarks -- "fillseq"      # specific group
-//!   cargo bench --bench benchmarks -- "small_cache"  # small block-cache scenarios
-//!   cargo bench --bench benchmarks -- "warm"         # warm-cache scenarios only
-//!
-//! `--bench benchmarks` selects only this bench target; without it, Cargo also
-//! runs the other root bench targets and passes the same Criterion filter to
-//! each.
+//!   cargo bench                   # all benchmarks
+//!   cargo bench -- "fillseq"      # specific group
+//!   cargo bench -- "small_cache"  # small block-cache scenarios
+//!   cargo bench -- "warm"         # warm-cache scenarios only
 //!
 //! Two configurations are tested for cache-sensitive operations:
 //! - **warm**: Large cache (256MB), data fits in memory — measures CPU/algorithm cost

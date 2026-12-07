@@ -17,14 +17,13 @@ lint:
 
 check:
 	cargo check --all-targets
-	cargo check --benches --features bench-metrics
 
 test:
 	$(CARGO_TEST)
 	$(CARGO_TEST) --release
 	$(CARGO_TEST) --lib --features bench-metrics
 
-# Same gate as .github/workflows/ci.yml. No release suite, no scale_profile.
+# Same gate as .github/workflows/ci.yml (debug suite).
 ci:
 	cargo fmt --all -- --check
 	$(MAKE) check
@@ -36,7 +35,6 @@ ci:
 	$(CARGO_TEST) --test e2e_scenarios
 	$(CARGO_TEST) --test integration
 	$(CARGO_TEST) --test proptest_db
-	$(CARGO_TEST) --test bidi_debug
 	$(CARGO_TEST) --test lazy_delete
 	$(CARGO_TEST) --test shared_cache
 	$(CARGO_TEST) --test grouped_reads

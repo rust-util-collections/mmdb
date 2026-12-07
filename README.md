@@ -41,7 +41,7 @@ temporary directory. [Example source](examples/basic.rs) ·
 
 ## Documentation
 
-Find the usage and upgrade guides, storage architecture, benchmark reports,
+Find the usage and upgrade guides, storage architecture,
 and contributor workflows in the [repository documentation index](https://github.com/rust-util-collections/mmdb/blob/master/docs/README.md).
 For method signatures and option types, see the [Rust API reference](https://docs.rs/mmdb).
 

@@ -33,7 +33,7 @@ A defect that also affects a supported target follows normal review and fix tria
 ```bash
 make all          # fmt + lint + test
 make test         # debug/release suites, then library tests with bench-metrics
-make ci           # fmt check + clippy + the CI test set (no release, no scale_profile)
+make ci           # fmt check + clippy + the CI test set (debug)
 make lint         # default and bench-metrics clippy, rustdoc
 make bench        # cargo bench with default features
 cargo test --test integration
@@ -78,7 +78,7 @@ commands explicitly. Each skill's `agents/openai.yaml` preserves explicit-only
 selection with `allow_implicit_invocation: false`.
 
 - [`$x-tidy-docs`](.agents/skills/x-tidy-docs/SKILL.md) — tidy all project documentation or the specified paths in the working tree
-- [`$x-review`](.agents/skills/x-review/SKILL.md) — review a scope (default: latest commit) and report findings in the response
+- [`$x-review`](.agents/skills/x-review/SKILL.md) — review a scope (default: latest commit), report findings in the response, and reconcile `docs/audit.md`, reporting its decisions
 - [`$x-fix`](.agents/skills/x-fix/SKILL.md) — resolve Open findings, one validated commit each
 - [`$x-commit`](.agents/skills/x-commit/SKILL.md) — review and commit the selected changes
 - [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — review, repair and locally commit one scope (default: latest commit).
@@ -99,8 +99,8 @@ The [MMDB skill rules](.agents/skill-rules/) link the storage, validation and re
 - Typed errors: `Error`/`ErrorKind` in `src/error.rs` (hand-rolled, no thiserror/ruc); propagate with `.ctx()` / `.with_ctx(|| ..)` — each hop records `file:line:column` via `#[track_caller]`
 - `tracing` for logging
 - Tests use `tempfile` for isolated DB directories
-- Feature `bench-metrics` enables per-worker write-stage timing and per-DB L0 statistics. Use the [engine workload profiles](docs/benchmarks/engine-profile/) and [L0 evidence](docs/benchmarks/l0-profile/) for benchmark configurations, controls and counter units. The [grouped read trials](docs/benchmarks/grouped-reads/) record returned-pin ownership, actual storage-read coverage and independent scalar controls.
+- Feature `bench-metrics` enables per-worker write-stage timing (`take_thread_write_profile()`) and per-DB L0 statistics (`L0CompactionProfile`). Use [`benches/benchmarks.rs`](benches/benchmarks.rs) for Criterion throughput and latency benchmarks.
 - Feature `test-utils` exposes `DB::simulate_crash()` for durability tests and `point_table_probes()` / `PinnedSlice::sst_backing_charge()` for grouped-read attribution. Under Miri it also exposes `concurrent_arena_pins()` for `cargo +nightly miri test --test arena_miri`
-- Unsafe code in the library (`src/`) is confined to the arena skiplist (`src/memtable/`), group-commit/file-lock and advisory WAL writeback paths (`src/db.rs`), advisory SST readahead (`src/sst/table_reader/mod.rs`), and the `#[cfg(test)]` counting allocator (`src/test_alloc.rs`); the tracked macOS benchmark harnesses (`benches/grouped_reads/macos.rs`, `benches/engine_profile/macos.rs`) and the four-host storage helper (`docs/benchmarks/four-host/storage/src/main.rs`) also contain small libc FFI blocks; derive the live inventory via search and follow [unsafe-audit.md](docs/ai/patterns/unsafe-audit.md)
+- Unsafe code in the library (`src/`) is confined to the arena skiplist (`src/memtable/`), group-commit/file-lock and advisory WAL writeback paths (`src/db.rs`), advisory SST readahead (`src/sst/table_reader/mod.rs`), and the `#[cfg(test)]` counting allocator (`src/test_alloc.rs`); derive the live inventory via search and follow [unsafe-audit.md](docs/ai/patterns/unsafe-audit.md)
 - [The crate root](src/lib.rs) defines the public API, including re-exported types and their public methods. Check feature-gated diagnostics and test helpers in the configuration that exposes them.
 - **No Co-Authored-By in commits** — never add `Co-Authored-By:` or similar trailers to commit messages; project commits are authored only by the human contributor

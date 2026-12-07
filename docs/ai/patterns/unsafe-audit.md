@@ -25,12 +25,6 @@ on static line counts:
   to `std::alloc::System` while updating allocation-free thread-local `Cell`
   counters
 
-The tracked macOS benchmark harnesses (`benches/grouped_reads/macos.rs`,
-`benches/engine_profile/macos.rs`) and the four-host storage helper
-(`docs/benchmarks/four-host/storage/src/main.rs`) also contain small libc FFI
-blocks for resource counters and mapping calls; they are harness code, not part
-of the library.
-
 Safe byte-slice parsing in `src/sst/block.rs`, `src/sst/filter.rs` (`#[repr(align(64))]`),
 `src/sst/format.rs`, and `src/types.rs` uses checked indexing and `from_le_bytes`
 rather than `unsafe`.
