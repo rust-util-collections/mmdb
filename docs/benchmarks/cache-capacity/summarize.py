@@ -5,10 +5,55 @@ from pathlib import Path
 from statistics import median
 
 
+def integer(value):
+    """A JSON integer: `bool` subclasses `int` but is not a measurement."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_packet(meta, trials):
+    small, large = meta.get('small_mib'), meta.get('large_mib')
+    if not (integer(small) and integer(large) and 0 < small < large):
+        raise ValueError('capacities must satisfy 0 < small_mib < large_mib')
+    if not integer(meta.get('rounds')) or meta['rounds'] <= 0:
+        raise ValueError('rounds must be positive')
+    for t in trials:
+        where = f"round {t.get('round')} {t.get('pair')} {t.get('arm')}"
+        # run.py records a failed or invalid-output arm without a measured
+        # section; report the failure instead of indexing into missing fields.
+        if t.get('exit_code') or 'invalid_output' in t:
+            raise ValueError(f'unsuccessful result for {where}')
+        m = t.get('measured')
+        if not isinstance(m, dict):
+            raise ValueError(f'missing measured result for {where}')
+        for field in ('p50_ns', 'p99_ns'):
+            if not integer(m.get(field)) or m[field] <= 0:
+                raise ValueError(f'{field} must be positive for {where}')
+        if not integer(m.get('read_bytes')) or m['read_bytes'] < 0:
+            raise ValueError(f'read_bytes must be nonnegative for {where}')
+        for field in ('hit_probes', 'miss_probes'):
+            if not integer(m.get(field)) or m[field] < 0:
+                raise ValueError(f'{field} must be nonnegative for {where}')
+        if m['hit_probes'] + m['miss_probes'] <= 0:
+            raise ValueError(f'probe total must be positive for {where}')
+        for phase in ('warm', 'end'):
+            gauges = t.get(phase)
+            if not isinstance(gauges, dict) or not integer(gauges.get('sst_bytes')) or gauges['sst_bytes'] <= 0:
+                raise ValueError(f'{phase} sst_bytes must be positive for {where}')
+        for phase, fields in (
+                ('open', ('available_kib',)),
+                ('warm', ('available_kib', 'segmented_bytes', 'overflow_bytes', 'sst_resident_bytes')),
+                ('end', ('available_kib', 'sst_resident_bytes', 'rss_kib', 'peak_kib'))):
+            gauges = t.get(phase)
+            if not isinstance(gauges, dict) or any(
+                    not integer(gauges.get(field)) or gauges[field] < 0 for field in fields):
+                raise ValueError(f'invalid {phase} gauges for {where}')
+
+
 def summarize(path, min_large_mib, max_small_mib):
     with path.open() as f:
         meta = json.loads(next(f))['metadata']
         trials = [json.loads(line) for line in f]
+    validate_packet(meta, trials)
     rounds = meta['rounds']
     pairs = {(t['round'], t['pair'], t['arm']): t for t in trials}
     expected = {(i, pair, arm) for i in range(1, rounds + 1)
@@ -30,8 +75,9 @@ def summarize(path, min_large_mib, max_small_mib):
         if (t['seed'] != seed or m['seed'] != seed or t['capacity_mib'] != cap or m['capacity_mib'] != cap
                 or m['samples'] != meta['samples'] or m['rows'] != meta['rows']):
             raise ValueError(f'unmatched result for round {i} {pair} {arm}')
-        other = pairs[i, pair, 'comparison' if arm == 'control' else 'control']
-        if sorted([t['order'], other['order']]) != [1, 2]:
+        reverse = (i + int(pair == 'AB')) % 2 == 0
+        expected_order = (2 if reverse else 1) if arm == 'control' else (1 if reverse else 2)
+        if not integer(t['order']) or t['order'] != expected_order:
             raise ValueError('invalid process order')
     def gain(r, pair):
         a, b = (pairs[r, pair, arm]['measured']['p99_ns'] for arm in ('control', 'comparison'))
