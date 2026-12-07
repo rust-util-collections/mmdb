@@ -1021,7 +1021,16 @@ mod tests {
     #[test]
     fn with_value_borrows_without_allocating_and_supports_reentrant_reads() {
         let dir = tempfile::tempdir().unwrap();
-        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        // A small block size keeps `sst_a` and `sst_b` in distinct data
+        // blocks, so a reentrant read of `sst_b` must miss the block cache
+        // instead of hitting the block warmed for `sst_a`.
+        let db = DB::open(
+            DbOptions::default()
+                .with_block_size(256)
+                .with_block_cache_capacity(1024 * 1024),
+            dir.path(),
+        )
+        .unwrap();
         let payload = vec![0x5au8; 2048];
         db.put(b"mem_key", &payload).unwrap();
         // Prime the current thread's ArcSwap debt slot once before counting.
@@ -1092,13 +1101,45 @@ mod tests {
             warm_alloc, 0,
             "warm SST with_value allocated {warm_alloc} bytes"
         );
+        let cache_misses = |db: &DB| {
+            db.get_property("stats.block_cache_misses")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
         let nested_warm = db
             .with_value(&ReadOptions::default(), b"sst_a", |outer| {
+                let before = cache_misses(&db);
                 let inner = db.get(b"sst_b").unwrap().unwrap();
-                (outer.unwrap()[0], inner)
+                let after_miss = cache_misses(&db);
+                assert!(
+                    after_miss > before,
+                    "nested read of a distinct sst_b block must miss the cache"
+                );
+                let hits_before_repeat = db
+                    .get_property("stats.block_cache_hits")
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                let inner_again = db.get(b"sst_b").unwrap().unwrap();
+                assert_eq!(
+                    cache_misses(&db),
+                    after_miss,
+                    "the block inserted by the nested miss must hit on repeat"
+                );
+                let hits_after_repeat = db
+                    .get_property("stats.block_cache_hits")
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                assert!(
+                    hits_after_repeat > hits_before_repeat,
+                    "repeated lookup must hit the cache"
+                );
+                (outer.unwrap()[0], inner, inner_again)
             })
             .unwrap();
-        assert_eq!(nested_warm, (0x5a, b"two".to_vec()));
+        assert_eq!(nested_warm, (0x5a, b"two".to_vec(), b"two".to_vec()));
     }
 
     #[test]
