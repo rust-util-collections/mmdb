@@ -5632,6 +5632,12 @@ mod tests {
     use crate::error::ErrorKind;
     use std::time::Instant;
 
+    fn canonical_child(path: &Path) -> PathBuf {
+        let parent = path.parent().expect("store entry must have a parent");
+        let name = path.file_name().expect("store entry must have a file name");
+        fs::canonicalize(parent).unwrap().join(name)
+    }
+
     fn check_tail_read_error(err: &Error) {
         use std::error::Error as _;
 
@@ -5655,6 +5661,7 @@ mod tests {
         let wal = dir
             .path()
             .join(format!("{:06}.wal", db.inner.lock().wal_number));
+        let canonical_wal = canonical_child(&wal);
         db.simulate_crash();
         let mut bytes = fs::read(&wal).unwrap();
         bytes.extend_from_slice(&[0; 7]);
@@ -5670,7 +5677,9 @@ mod tests {
             let error = result.err().expect("an unchecked WAL tail must abort open");
             check_tail_read_error(&error);
             assert!(
-                error.to_string().contains(&wal.display().to_string()),
+                error
+                    .to_string()
+                    .contains(&format!("checking WAL tail {}", canonical_wal.display())),
                 "{error}"
             );
             assert_eq!(fs::read(&wal).unwrap(), bytes);
@@ -5699,6 +5708,7 @@ mod tests {
         db.sync_wal().unwrap();
         db.simulate_crash();
         let manifest = dir.path().join("MANIFEST-000001");
+        let canonical_manifest = canonical_child(&manifest);
         let mut bytes = fs::read(&manifest).unwrap();
         bytes.extend_from_slice(&[0; 7]);
         fs::write(&manifest, &bytes).unwrap();
@@ -5715,7 +5725,10 @@ mod tests {
                 .expect("an unchecked MANIFEST tail must abort open");
             check_tail_read_error(&error);
             assert!(
-                error.to_string().contains(&manifest.display().to_string()),
+                error.to_string().contains(&format!(
+                    "checking MANIFEST tail {}",
+                    canonical_manifest.display()
+                )),
                 "{error}"
             );
             assert_eq!(fs::read(&manifest).unwrap(), bytes);
@@ -5743,31 +5756,46 @@ mod tests {
         let wal = dir
             .path()
             .join(format!("{:06}.wal", db.inner.lock().wal_number));
+        let canonical_wal = canonical_child(&wal);
         db.simulate_crash();
         let mut bytes = fs::read(&wal).unwrap();
         assert!(bytes.len() >= 7);
         bytes[6] = u8::MAX;
         fs::write(&wal, &bytes).unwrap();
 
-        for read_only in [true, false] {
-            let result = if read_only {
-                DB::open_read_only(dir.path())
-            } else {
-                DB::open(DbOptions::default(), dir.path())
-            };
-            let error = result.err().expect("a corrupt WAL must abort open");
-            assert_eq!(error.kind(), ErrorKind::Corruption);
-            let detail = error.to_string();
-            assert!(detail.contains("unknown WAL record type: 255"), "{detail}");
-            assert!(
-                detail.contains(&format!("replaying WAL {}", wal.display())),
-                "{detail}"
-            );
-            assert!(
-                !detail.contains("before the recoverable active tail"),
-                "{detail}"
-            );
-            assert_eq!(fs::read(&wal).unwrap(), bytes);
+        let mut open_paths = vec![dir.path().to_path_buf()];
+        #[cfg(unix)]
+        let _alias_dir = {
+            use std::os::unix::fs::symlink;
+
+            let alias_dir = tempfile::tempdir().unwrap();
+            let alias = alias_dir.path().join("store_alias");
+            symlink(dir.path(), &alias).unwrap();
+            open_paths.push(alias);
+            alias_dir
+        };
+
+        for open_path in &open_paths {
+            for read_only in [true, false] {
+                let result = if read_only {
+                    DB::open_read_only(open_path)
+                } else {
+                    DB::open(DbOptions::default(), open_path)
+                };
+                let error = result.err().expect("a corrupt WAL must abort open");
+                assert_eq!(error.kind(), ErrorKind::Corruption);
+                let detail = error.to_string();
+                assert!(detail.contains("unknown WAL record type: 255"), "{detail}");
+                assert!(
+                    detail.contains(&format!("replaying WAL {}", canonical_wal.display())),
+                    "{detail}"
+                );
+                assert!(
+                    !detail.contains("before the recoverable active tail"),
+                    "{detail}"
+                );
+                assert_eq!(fs::read(&wal).unwrap(), bytes);
+            }
         }
     }
 
@@ -5783,6 +5811,7 @@ mod tests {
         let wal = dir
             .path()
             .join(format!("{:06}.wal", db.inner.lock().wal_number));
+        let canonical_wal = canonical_child(&wal);
         db.simulate_crash();
         fs::remove_file(&wal).unwrap();
         fs::create_dir(&wal).unwrap();
@@ -5802,7 +5831,7 @@ mod tests {
             assert_eq!(source.raw_os_error(), Some(libc::EISDIR));
             let detail = error.to_string();
             assert!(
-                detail.contains(&format!("replaying WAL {}", wal.display())),
+                detail.contains(&format!("replaying WAL {}", canonical_wal.display())),
                 "{detail}"
             );
             assert!(!detail.contains("is corrupt"), "{detail}");

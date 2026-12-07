@@ -28,6 +28,12 @@ fn sorted_wal_paths(dir: &Path) -> Vec<PathBuf> {
     wal_files
 }
 
+fn canonical_child(path: &Path) -> PathBuf {
+    let parent = path.parent().expect("store entry must have a parent");
+    let name = path.file_name().expect("store entry must have a file name");
+    fs::canonicalize(parent).unwrap().join(name)
+}
+
 /// Frame one complete single-entry Put batch as a `Full` WAL physical record.
 /// Tests use this to give a successor WAL a sequence distinct from the tail
 /// they intentionally damage.
@@ -1813,6 +1819,7 @@ fn earlier_wal_truncated_after_block_trailer_fails_closed_while_tail_wal_recover
     db.simulate_crash();
 
     let wal1 = sorted_wal_paths(dir.path()).pop().unwrap();
+    let canonical_wal1 = canonical_child(&wal1);
     let full_wal1 = fs::read(&wal1).unwrap();
     assert!(
         full_wal1.len() > 32768,
@@ -1856,7 +1863,7 @@ fn earlier_wal_truncated_after_block_trailer_fails_closed_while_tail_wal_recover
         assert_eq!(error.kind(), mmdb::ErrorKind::Corruption);
         let detail = error.to_string();
         assert!(
-            detail.contains(&format!("replaying WAL {}", wal1.display())),
+            detail.contains(&format!("replaying WAL {}", canonical_wal1.display())),
             "{detail}"
         );
         assert!(
@@ -2048,6 +2055,7 @@ fn directory_floor_wal_does_not_truncate_a_torn_manifest_tail() {
     db.simulate_crash();
 
     let wal = sorted_wal_paths(dir.path()).pop().unwrap();
+    let canonical_wal = canonical_child(&wal);
     let wal_bytes = fs::read(&wal).unwrap();
     fs::remove_file(&wal).unwrap();
     fs::create_dir(&wal).unwrap();
@@ -2073,7 +2081,7 @@ fn directory_floor_wal_does_not_truncate_a_torn_manifest_tail() {
         assert_eq!(source.raw_os_error(), Some(libc::EISDIR));
         let detail = error.to_string();
         assert!(
-            detail.contains(&format!("replaying WAL {}", wal.display())),
+            detail.contains(&format!("replaying WAL {}", canonical_wal.display())),
             "{detail}"
         );
         assert_eq!(
@@ -2171,6 +2179,7 @@ fn wal_floor_symlink_loop_names_the_floor_in_both_open_modes() {
     let path = dir.path().to_path_buf();
     let (wal_number, wal_bytes) = crashed_store_with_durable_wal(&path);
     let wal = path.join(format!("{wal_number:06}.wal"));
+    let canonical_wal = canonical_child(&wal);
     fs::remove_file(&wal).unwrap();
     std::os::unix::fs::symlink(format!("{wal_number:06}.wal"), &wal).unwrap();
     let current = fs::read_to_string(path.join("CURRENT")).unwrap();
@@ -2193,7 +2202,9 @@ fn wal_floor_symlink_loop_names_the_floor_in_both_open_modes() {
             .expect("the floor metadata failure must retain its I/O source");
         assert_eq!(source.raw_os_error(), Some(libc::ELOOP));
         assert!(
-            error.to_string().contains(&wal.display().to_string()),
+            error
+                .to_string()
+                .contains(&canonical_wal.display().to_string()),
             "the failing floor path must be named: {error}"
         );
         assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
@@ -2236,6 +2247,7 @@ fn recoverable_tail_selection_propagates_metadata_errors() {
     // that failure as "non-empty" would classify the earlier zero-extended
     // tail as mid-log corruption instead of tolerating it.
     let successor = dir.path().join("000099.wal");
+    let canonical_successor = canonical_child(&successor);
     std::os::unix::fs::symlink("000099.wal", &successor).unwrap();
     for read_only in [true, false] {
         let result = if read_only {
@@ -2252,7 +2264,7 @@ fn recoverable_tail_selection_propagates_metadata_errors() {
         assert_eq!(source.raw_os_error(), Some(libc::ELOOP));
         let detail = error.to_string();
         assert!(
-            detail.contains(&successor.display().to_string()),
+            detail.contains(&canonical_successor.display().to_string()),
             "{detail}"
         );
         assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
@@ -2297,6 +2309,7 @@ fn directory_successor_wal_is_rejected_without_blaming_the_earlier_tail() {
     let dir = tempfile::tempdir().unwrap();
     let (_, wal_bytes) = crashed_store_with_durable_wal(dir.path());
     let earlier = sorted_wal_paths(dir.path()).pop().unwrap();
+    let canonical_earlier = canonical_child(&earlier);
     let mut torn_tail = wal_bytes;
     torn_tail.extend_from_slice(&[0; 7]);
     fs::write(&earlier, &torn_tail).unwrap();
@@ -2307,6 +2320,7 @@ fn directory_successor_wal_is_rejected_without_blaming_the_earlier_tail() {
     fs::write(&manifest, &manifest_bytes).unwrap();
 
     let successor = dir.path().join("000099.wal");
+    let canonical_successor = canonical_child(&successor);
     fs::create_dir(&successor).unwrap();
     fs::write(successor.join("nonempty"), b"not a WAL").unwrap();
 
@@ -2327,11 +2341,11 @@ fn directory_successor_wal_is_rejected_without_blaming_the_earlier_tail() {
         assert_eq!(source.raw_os_error(), Some(libc::EISDIR));
         let detail = error.to_string();
         assert!(
-            detail.contains(&successor.display().to_string()),
+            detail.contains(&canonical_successor.display().to_string()),
             "the failing successor must be named: {detail}"
         );
         assert!(
-            !detail.contains(&earlier.display().to_string()),
+            !detail.contains(&canonical_earlier.display().to_string()),
             "the earlier recoverable tail must not be blamed: {detail}"
         );
         assert_eq!(
@@ -2368,9 +2382,10 @@ fn nonregular_wal_is_rejected_before_eof_or_cleanup() {
             .and_then(|source| source.downcast_ref::<io::Error>())
             .expect("the metadata rejection must retain its I/O source");
         assert_eq!(source.kind(), io::ErrorKind::InvalidData);
+        let canonical_expected = canonical_child(expected);
         let detail = error.to_string();
         assert!(
-            detail.contains(&expected.display().to_string()),
+            detail.contains(&canonical_expected.display().to_string()),
             "the non-regular WAL must be named: {detail}"
         );
     }
@@ -2490,6 +2505,7 @@ fn wal_replay_error_names_the_failing_wal() {
     let dir = tempfile::tempdir().unwrap();
     crashed_store_with_durable_wal(dir.path());
     let successor = dir.path().join("000099.wal");
+    let canonical_successor = canonical_child(&successor);
     fs::write(&successor, encode_full_wal_record(1, b"dup", b"x")).unwrap();
     let current = fs::read_to_string(dir.path().join("CURRENT")).unwrap();
     let manifest = dir.path().join(current.trim());
@@ -2507,7 +2523,7 @@ fn wal_replay_error_names_the_failing_wal() {
         assert_eq!(error.kind(), mmdb::ErrorKind::Corruption);
         let detail = error.to_string();
         assert!(
-            detail.contains(&successor.display().to_string()),
+            detail.contains(&format!("replaying WAL {}", canonical_successor.display())),
             "the failing WAL must be named: {detail}"
         );
         assert!(detail.contains("not strictly greater"), "{detail}");
@@ -2527,6 +2543,7 @@ fn wal_open_error_names_the_failing_wal() {
     let dir = tempfile::tempdir().unwrap();
     crashed_store_with_durable_wal(dir.path());
     let wal = sorted_wal_paths(dir.path()).pop().unwrap();
+    let canonical_wal = canonical_child(&wal);
     let original = fs::metadata(&wal).unwrap().permissions();
     let mut unreadable = original.clone();
     unreadable.set_mode(0o000);
@@ -2556,7 +2573,7 @@ fn wal_open_error_names_the_failing_wal() {
         assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
         let detail = error.to_string();
         assert!(
-            detail.contains(&wal.display().to_string()),
+            detail.contains(&canonical_wal.display().to_string()),
             "the failing WAL must be named: {detail}"
         );
         assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
@@ -2616,9 +2633,10 @@ fn expect_nonregular_rejection(path: &Path, sibling: &Path, read_only: bool) {
         .err()
         .expect("a non-regular store file must abort the open");
     assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+    let canonical_sibling = canonical_child(sibling);
     let detail = error.to_string();
     assert!(
-        detail.contains(&sibling.display().to_string()),
+        detail.contains(&canonical_sibling.display().to_string()),
         "the failing path must be named: {detail}"
     );
 }
@@ -2853,6 +2871,7 @@ fn symlink_retryable_current_tmp_is_rejected_before_manifest_rewrite() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
     let tmp = path.join("CURRENT.tmp.1");
+    let canonical_tmp = canonical_child(&tmp);
     let target = path.join("target");
     let missing = path.join("missing-target");
     fs::write(&target, b"keep").unwrap();
@@ -2863,7 +2882,9 @@ fn symlink_retryable_current_tmp_is_rejected_before_manifest_rewrite() {
         .expect("a symlink temp with a live target must abort the open");
     assert_eq!(error.kind(), mmdb::ErrorKind::Io);
     assert!(
-        error.to_string().contains(&tmp.display().to_string()),
+        error
+            .to_string()
+            .contains(&canonical_tmp.display().to_string()),
         "the failing temp path must be named: {error}"
     );
     assert_eq!(fs::read(&target).unwrap(), b"keep");
@@ -2877,7 +2898,9 @@ fn symlink_retryable_current_tmp_is_rejected_before_manifest_rewrite() {
         .expect("a dangling symlink temp must not be treated as absent");
     assert_eq!(error.kind(), mmdb::ErrorKind::Io);
     assert!(
-        error.to_string().contains(&tmp.display().to_string()),
+        error
+            .to_string()
+            .contains(&canonical_tmp.display().to_string()),
         "the failing temp path must be named: {error}"
     );
     assert!(
@@ -2901,6 +2924,7 @@ fn symlink_uncommitted_manifest_is_rejected_before_manifest_rewrite() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_path_buf();
     let manifest = path.join("MANIFEST-000001");
+    let canonical_manifest = canonical_child(&manifest);
     let current = path.join("CURRENT");
     let target = path.join("target");
     let missing = path.join("missing-target");
@@ -2912,7 +2936,9 @@ fn symlink_uncommitted_manifest_is_rejected_before_manifest_rewrite() {
         .expect("a manifest symlink with a live target must abort the open");
     assert_eq!(error.kind(), mmdb::ErrorKind::Io);
     assert!(
-        error.to_string().contains(&manifest.display().to_string()),
+        error
+            .to_string()
+            .contains(&canonical_manifest.display().to_string()),
         "the failing manifest path must be named: {error}"
     );
     assert!(
@@ -2932,7 +2958,9 @@ fn symlink_uncommitted_manifest_is_rejected_before_manifest_rewrite() {
         .expect("a dangling manifest symlink must not be treated as absent");
     assert_eq!(error.kind(), mmdb::ErrorKind::Io);
     assert!(
-        error.to_string().contains(&manifest.display().to_string()),
+        error
+            .to_string()
+            .contains(&canonical_manifest.display().to_string()),
         "the failing manifest path must be named: {error}"
     );
     assert!(
@@ -2964,6 +2992,7 @@ fn zero_log_store_rejects_canonical_wal_symlink_to_fifo() {
     let fifo = path.join("fifo");
     make_fifo(&fifo);
     let wal = path.join("000099.wal");
+    let canonical_wal = canonical_child(&wal);
     std::os::unix::fs::symlink("fifo", &wal).unwrap();
 
     for read_only in [true, false] {
@@ -2972,7 +3001,9 @@ fn zero_log_store_rejects_canonical_wal_symlink_to_fifo() {
             .expect("a canonical WAL symlink to a FIFO must abort the open");
         assert_eq!(error.kind(), mmdb::ErrorKind::Io);
         assert!(
-            error.to_string().contains(&wal.display().to_string()),
+            error
+                .to_string()
+                .contains(&canonical_wal.display().to_string()),
             "the failing WAL path must be named: {error}"
         );
         assert_fifo(&fifo);
@@ -3005,6 +3036,7 @@ fn zero_log_store_reports_canonical_wal_directory_at_replay() {
     let manifest = path.join("MANIFEST-000001");
     let manifest_bytes = fs::read(&manifest).unwrap();
     let wal = path.join("000007.wal");
+    let canonical_wal = canonical_child(&wal);
     fs::create_dir(&wal).unwrap();
 
     for read_only in [true, false] {
@@ -3021,7 +3053,9 @@ fn zero_log_store_reports_canonical_wal_directory_at_replay() {
             "directory must reach the replay open: {error}"
         );
         assert!(
-            error.to_string().contains(&wal.display().to_string()),
+            error
+                .to_string()
+                .contains(&canonical_wal.display().to_string()),
             "the failing WAL path must be named: {error}"
         );
         assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
@@ -3048,6 +3082,8 @@ fn current_symlink_loop_names_current_in_both_open_modes() {
         .err()
         .expect("a CURRENT symlink loop must abort the open");
         assert_eq!(error.kind(), mmdb::ErrorKind::Io);
+        // The preflight CURRENT check runs before directory canonicalization,
+        // so it reports the caller's path rather than a canonicalized child.
         assert!(
             error.to_string().contains(&current.display().to_string()),
             "the failing CURRENT path must be named: {error}"
