@@ -109,8 +109,19 @@ impl PinnedSlice {
         Self(self.0.clone())
     }
 
-    /// Report the SST block identity and allocation charge for retention checks
-    /// in test-utils experiments. Memory addresses are used only as allocation IDs.
+    /// Report the SST-backed allocation a pin retains, as `(identity, charge)`
+    /// for grouped-read retention checks in `test-utils` experiments.
+    ///
+    /// `identity` names the retained backing for deduplication and is unique
+    /// only while that backing stays live (it is an address, never
+    /// dereferenced); `charge` is the retained capacity in bytes. A pin
+    /// holding a cached SST block reports the shared block's ID and the whole
+    /// block buffer's capacity. An uncached scalar read reports either the
+    /// block scratch buffer it retained for a large value, with that buffer's
+    /// capacity, or, when the value was copied out instead, the inline
+    /// value-only allocation, whose capacity equals the visible value length.
+    /// Memtable-backed and empty pins return `None` because they retain no
+    /// SST allocation.
     #[cfg(feature = "test-utils")]
     #[doc(hidden)]
     pub fn sst_backing_charge(&self) -> Option<(usize, usize)> {
