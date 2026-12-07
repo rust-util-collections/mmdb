@@ -2248,7 +2248,7 @@ impl DB {
                                 filtered_dead_keys: &bg_filtered_dead_keys,
                                 dead_key_sweep: &bg_dead_key_sweep,
                             }
-                            .prune_candidates(candidates, &should_stop);
+                            .prune_candidates(candidates, should_stop);
                         };
                         let mut retry_l0 = false;
                         loop {
