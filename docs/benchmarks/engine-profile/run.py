@@ -34,6 +34,10 @@ if platform.system() == "Darwin" and args.cpus != "native":
     parser.error("use --cpus native for macOS scheduling")
 if args.rounds < 1 or args.ops < 1:
     parser.error("ops and rounds must be positive")
+if args.saturation_seconds < 0:
+    parser.error("saturation-seconds must be non-negative")
+if args.handoff_rates is not None and min(args.handoff_rates) < 1:
+    parser.error("handoff-rates must be positive")
 if args.suite == "handoff" and args.candidate is None:
     parser.error("handoff requires --candidate")
 if args.suite == "memory-tail" and (args.rounds != 5 or args.ops != 20_000):

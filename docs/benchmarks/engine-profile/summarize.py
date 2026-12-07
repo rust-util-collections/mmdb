@@ -7,10 +7,15 @@ import json
 from statistics import median
 import sys
 
-from paced_load import load_kept
+from paced_load import load_kept, validate_class_counters
 
 
 MEMORY_ARMS = {"buffer": [(4, 16), (1, 16), (2, 16)], "envelope": [(4, 6), (1, 15), (2, 10)]}
+PUT_BYTES = 16 + 128
+BATCH_ENTRY_BYTES = 16 + 256
+DEFAULT_MIXED_BATCH_RATIO = 128
+DEFAULT_MIXED_BATCH_ENTRIES = 4096
+DEFAULT_MEMORY_BATCH_ENTRIES = 64
 
 
 def require(condition, message):
@@ -62,11 +67,149 @@ def metrics(record):
     return data
 
 
-def validate_record(record):
-    require(record["run"]["seconds"] > 0, f"invalid duration in {record['case']}")
-    require(record["run"]["peak_kib"] > 0, f"missing measured process peak RSS in {record['case']}")
+def fixed_count_schedule(record):
+    """Derive each stream's completions and logical bytes for a fixed request count."""
+    settings = record["settings"]
+    ops = settings["OPS"]
+    control = settings.get("CONTROL", "mixed")
+    if control == "reader":
+        return {"Read": (ops, 0)}
+    if control == "writer":
+        return {"SmallPut": (ops, ops * PUT_BYTES)}
+    if record["mode"] == "memory":
+        entries = settings.get("BATCH_ENTRIES", DEFAULT_MEMORY_BATCH_ENTRIES)
+        batches = 16 * ops
+        return {"SmallPut": (ops, ops * PUT_BYTES),
+                "Batch": (batches, batches * entries * BATCH_ENTRY_BYTES),
+                "Read": (ops, 0)}
+    ratio = settings.get("BATCH_RATIO", DEFAULT_MIXED_BATCH_RATIO)
+    entries = settings.get("BATCH_ENTRIES", DEFAULT_MIXED_BATCH_ENTRIES)
+    batches = (ops + ratio - 1) // ratio
+    return {"SmallPut": (ops, ops * PUT_BYTES),
+            "Batch": (batches, batches * entries * BATCH_ENTRY_BYTES),
+            "Read": (ops, 0), "FreshSnapshot": (ops, 0), "HeldSnapshot": (ops, 0)}
+
+
+def per_call_bytes(record, operation):
+    """Logical bytes the producer attributes to one completed call."""
+    if operation == "SmallPut":
+        return PUT_BYTES
+    if operation == "Batch":
+        default = (DEFAULT_MEMORY_BATCH_ENTRIES if record["mode"] == "memory"
+                   else DEFAULT_MIXED_BATCH_ENTRIES)
+        return record["settings"].get("BATCH_ENTRIES", default) * BATCH_ENTRY_BYTES
+    return 0
+
+
+def require_nonnegative_int(value, name, case):
+    require(isinstance(value, int) and not isinstance(value, bool) and value >= 0,
+            f"invalid {name} in {case}")
+
+
+def require_positive_int(value, name, case):
+    require(isinstance(value, int) and not isinstance(value, bool) and value > 0,
+            f"invalid {name} in {case}")
+
+
+def case_control(record):
+    """The workload control a measured case name encodes, if any."""
+    case = record["case"]
+    if case.startswith("same-db-") or (case.startswith("sync-") and "-entropy-" in case):
+        return "mixed"
+    if case.startswith(("writer-paced-", "writer-")):
+        return "writer"
+    if case.startswith(("reader-paced-", "reader-")):
+        return "reader"
+    return None
+
+
+def validate_record(record, check_schedule=True, meta=None):
+    case = record["case"]
+    require(record["run"]["seconds"] > 0, f"invalid duration in {case}")
+    require(record["run"]["peak_kib"] > 0, f"missing measured process peak RSS in {case}")
+    settings = record["settings"]
     classes = record["classes"]
-    control = record["settings"].get("CONTROL", "mixed")
+    control = settings.get("CONTROL", "mixed")
+    if meta is not None:
+        suite = meta.get("suite")
+        if suite in ("memory", "memory-tail"):
+            require(record["mode"] == "memory", f"invalid memory mode in {case}")
+        elif suite in ("mixed", "handoff"):
+            require(record["mode"] == "mixed", f"invalid mixed mode in {case}")
+    # The verdict uses the case name to pick its primary and control metrics,
+    # so the name must describe the workload the settings actually ran.
+    named = case_control(record)
+    if named is not None:
+        require(control == named,
+                f"case name disagrees with settings control in {case}")
+        require(record["mode"] == "mixed", f"invalid mixed mode in {case}")
+    if case == "single-stream":
+        require(record["mode"] == "mixed", f"invalid mixed mode in {case}")
+        require(record["arm"] in ("reader", "writer") and control == record["arm"],
+                f"single-stream arm disagrees with settings control in {case}")
+    if case.startswith("same-db-"):
+        require(settings.get("PLACEMENT", "hot") == "hot",
+                f"same-db case requires hot placement in {case}")
+    # The producer rejects a rate and a duration in the same run
+    # (`benches/engine_profile/main.rs`), so a record that sets both is not a
+    # real measurement. Enforcing it here stops a paced, fixed-count trace
+    # from masquerading as duration-based and skipping the schedule check.
+    rate = settings.get("RATE", 0)
+    seconds = settings.get("SECONDS", 0)
+    require_nonnegative_int(rate, "RATE", case)
+    require_nonnegative_int(seconds, "SECONDS", case)
+    require(rate == 0 or seconds == 0,
+            f"RATE and SECONDS are mutually exclusive in {case}")
+    # The mixed suite paces a fixed request count: `run.py` supplies a positive
+    # calibrated RATE and no SECONDS for every named mixed case. Dropping the
+    # rate to zero and claiming a duration would otherwise skip the fixed-count
+    # schedule check below.
+    if named == "mixed":
+        require(rate > 0, f"missing mixed pacing rate in {case}")
+        require(seconds == 0,
+                f"mixed cases run a fixed count, not a duration, in {case}")
+    if case.startswith("gauge-"):
+        require(record["mode"] == "memory", f"invalid memory mode in {case}")
+    if case.startswith(("buffer-", "envelope-")):
+        parts = case.split("-")
+        require(len(parts) == 3 and parts[1] in ("hot", "all")
+                and settings.get("PLACEMENT") == parts[1],
+                f"case placement disagrees with settings in {case}")
+        require(control == "mixed", f"invalid memory control in {case}")
+        require(record["mode"] == "memory", f"invalid memory mode in {case}")
+    if case.startswith(("writer-paced-", "reader-paced-")) or (
+            case.startswith(("buffer-", "envelope-")) and case.endswith("-paced")):
+        require(rate > 0 and seconds == 0, f"invalid paced load in {case}")
+    elif case.startswith(("writer-", "reader-")):
+        require(rate == 0 and seconds == 0, f"invalid unpaced control in {case}")
+    elif case.startswith(("buffer-", "envelope-")) and case.endswith("-saturation"):
+        saturation_seconds = None
+        if meta is not None and "saturation_seconds" in meta:
+            saturation_seconds = meta["saturation_seconds"]
+            require_nonnegative_int(saturation_seconds, "saturation_seconds", case)
+        require(rate == 0 and (
+            seconds == saturation_seconds if saturation_seconds is not None else seconds > 0
+        ), f"invalid saturation load in {case}")
+    ops = settings.get("OPS")
+    require(isinstance(ops, int) and not isinstance(ops, bool) and ops > 0,
+            f"invalid OPS in {record['case']}")
+    if meta is not None and meta.get("operations") is not None:
+        require(ops == meta["operations"],
+                f"OPS disagrees with the recorded operation count in {record['case']}")
+    # A batch stream is built with a positive entry count and ratio
+    # (`benches/engine_profile/concurrent.rs`); zero entries would credit
+    # completed batches with no work and inflate logical throughput.
+    if "Batch" in classes:
+        entries = settings.get(
+            "BATCH_ENTRIES",
+            DEFAULT_MEMORY_BATCH_ENTRIES if record["mode"] == "memory"
+            else DEFAULT_MIXED_BATCH_ENTRIES)
+        require_positive_int(entries, "BATCH_ENTRIES", record["case"])
+        if meta is not None and meta.get("suite") in ("memory", "memory-tail"):
+            require(entries == 32, f"invalid memory sweep BATCH_ENTRIES in {case}")
+        if record["mode"] != "memory":
+            ratio = settings.get("BATCH_RATIO", DEFAULT_MIXED_BATCH_RATIO)
+            require_positive_int(ratio, "BATCH_RATIO", record["case"])
     if control == "reader":
         expected = {"Read"}
     elif control == "writer":
@@ -77,16 +220,72 @@ def validate_record(record):
         expected = {"SmallPut", "Batch", "Read", "FreshSnapshot", "HeldSnapshot"}
     require(set(classes) == expected, f"missing or unexpected classes in {record['case']}")
     for op, c in classes.items():
+        validate_class_counters(op, c)
         require(c["offered"] == c["completed"] > 0 and c["rejected"] == 0
                 and 0 < sample_count(record, c) <= c["completed"], f"incomplete {record['case']} {op}")
+        # The producer sizes each duration-based reservoir at OPS slots per
+        # stream (16 Batch streams in memory mode); a larger retained sample
+        # cannot come from that producer.
+        if seconds > 0:
+            reservoir = ops * (16 if record["mode"] == "memory" and op == "Batch" else 1)
+            require(sample_count(record, c) <= reservoir,
+                    f"retained samples exceed the reservoir in {record['case']} {op}")
+    # A nonzero duration measures whatever the workers completed in the window.
+    # A fixed request count must instead match the producer's exact schedule.
+    # The memory-tail block verifies its own stronger fixed-count trace.
+    if check_schedule and record["settings"].get("SECONDS", 0) == 0:
+        require("OPS" in record["settings"], f"missing fixed request count in {record['case']}")
+        schedule = fixed_count_schedule(record)
+        for op, (completed, data_bytes) in schedule.items():
+            c = classes[op]
+            require(c["completed"] == completed and c["bytes"] == data_bytes,
+                    f"unexpected {op} completion or bytes in {record['case']}")
+    # Every schedule records one logical size per completed call, so a
+    # duration-based record cannot carry arbitrary totals into user_bytes_s
+    # and sst_output_per_logical_byte. The fixed-count block above pins the
+    # call count itself to the producer's plan; the memory-tail suite checks
+    # its own stronger fixed-count trace.
+    if check_schedule:
+        for op, c in classes.items():
+            require(c["bytes"] == c["completed"] * per_call_bytes(record, op),
+                    f"unexpected {op} logical bytes in {record['case']}")
+
+
+def case_labels(record):
+    """The (sync, entropy) tokens embedded in a measured case name."""
+    case = record["case"]
+    if case.startswith("same-db-"):
+        return case[len("same-db-"):], None
+    if case.startswith("sync-") and "-entropy-" in case:
+        sync, entropy = case[len("sync-"):].split("-entropy-", 1)
+        return sync, entropy
+    for prefix in ("writer-paced-", "reader-paced-", "writer-", "reader-"):
+        if case.startswith(prefix):
+            return case[len(prefix):], None
+    return None, None
 
 
 def validate_emitted_config(record, meta):
     settings = record["settings"]
-    if meta.get("seed") and record.get("round"):
+    sync, entropy = case_labels(record)
+    config = record.get("config")
+    if sync is not None:
+        require(sync in ("false", "true") and settings.get("SYNC") == sync,
+                f"case sync label disagrees with settings in {record['case']}")
+        if config is not None:
+            require(config.get("sync") == sync,
+                    f"case sync label disagrees with emitted config in {record['case']}")
+    if entropy is not None:
+        require(entropy in ("false", "true") and str(settings.get("ENTROPY", "true")) == entropy,
+                f"case entropy label disagrees with settings in {record['case']}")
+        if config is not None:
+            require(str(config.get("entropy")) == entropy,
+                    f"case entropy label disagrees with emitted config in {record['case']}")
+    # A base seed of zero still fixes the per-round seed; only an absent seed
+    # leaves the historical fixed records unchecked.
+    if meta.get("seed") is not None and record.get("round"):
         require(settings.get("SEED") == meta["seed"] + record["round"],
                 f"unexpected round seed in {record['case']} round {record['round']}")
-    config = record.get("config")
     if config is not None:
         expected_pool = settings.get("POOL_MIB", 64)
         require(config.get("mode") == record["mode"]
@@ -102,9 +301,14 @@ def validate_emitted_config(record, meta):
                 f"emitted child config disagrees with settings in {record['case']}")
     run = record.get("run")
     if run is not None:
-        if "placement" in run and "PLACEMENT" in settings:
-            require(run["placement"] == settings["PLACEMENT"],
+        placement = settings.get("PLACEMENT", "hot")
+        if "placement" in run:
+            require(run["placement"] == placement,
                     f"emitted placement disagrees with settings in {record['case']}")
+        if "dbs" in run:
+            count = 16 if record["mode"] == "memory" else (2 if placement == "split" else 1)
+            require(type(run["dbs"]) is int and run["dbs"] == count,
+                    f"emitted database count disagrees with settings in {record['case']}")
         if "instrumented" in run:
             expected_inst = "true" if record["arm"] == "stage-timing" else "false"
             require(str(run["instrumented"]) == expected_inst,
@@ -163,7 +367,7 @@ def guard(suite, case, label, values, gains, noise, qualified_load):
         return "fewer-than-five-pairs"
     gain = median(gains)
     if primary:
-        return ("primary-met" if gain >= 15 and gain > noise and sum(g > 0 for g in gains[:5]) >= 4
+        return ("primary-met" if gain >= 15 and gain > noise and sum(g > 0 for g in gains) >= 4
                 else "primary-unmet")
     if noise > 5:
         return "guard-inconclusive-AA"
@@ -177,6 +381,8 @@ def summarize_reopen(records, rounds, writer, meta):
     cells = defaultdict(dict)
     wal_bytes = {}
     for r in records:
+        if "mode" in r:
+            require(r["mode"] == "reopen", f"invalid reopen mode in {r['case']}")
         validate_emitted_config(r, meta)
         settings = r["settings"]
         size = settings["OPS"]
@@ -221,7 +427,7 @@ def summarize(meta, records, writer):
         return
     groups = defaultdict(lambda: defaultdict(dict))
     for record in records:
-        validate_record(record)
+        validate_record(record, check_schedule=suite != "memory-tail", meta=meta)
         if suite == "memory-tail":
             placement = record["settings"]["PLACEMENT"]
             expected_rate = {"hot": 251, "all": 1381}.get(placement)
@@ -291,8 +497,12 @@ def summarize(meta, records, writer):
                 check_pair(a, b)
                 check_pair(aa1, a2)
                 observed.append(tuple(metrics(r) for r in (a, b, a2, aa1)))
-                load_ok.append(all(load_kept(r) for r in (a, b, a2, aa1)))
-            for key in observed[0][0]:
+                load_ok.append(all([load_kept(r) for r in (a, b, a2, aa1)]))
+            metric_keys = list(observed[0][0])
+            for round_obs in observed:
+                for run_obs in round_obs:
+                    require(set(run_obs) == set(metric_keys), f"mismatched metric keys in {case} {arm}")
+            for key in metric_keys:
                 paired = [tuple(r[key] for r in runs) for runs in observed]
                 eligible = sum(all(x is not None for x in row) for row in paired)
                 columns = [""] * 9
