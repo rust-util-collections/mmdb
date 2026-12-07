@@ -26,8 +26,7 @@ on static line counts:
   counters
 
 The tracked macOS benchmark harnesses (`benches/grouped_reads/macos.rs`,
-`benches/engine_profile/macos.rs`) and the four-host storage helper
-(`docs/archived/benchmarks/four-host/storage/src/main.rs`) also contain small libc FFI
+`benches/engine_profile/macos.rs`) also contain small libc FFI
 blocks for resource counters and mapping calls; they are harness code, not part
 of the library.
 

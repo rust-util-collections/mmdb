@@ -2,7 +2,7 @@
 
 For a first write and snapshot read, start with the example in the
 [project README](../README.md#getting-started). The guides here describe
-MMDB v6. Each benchmark report identifies the engine revision it measured.
+MMDB v6.
 
 ## Use the library
 
@@ -32,8 +32,8 @@ the implementation and its invariants. [Storage architecture](architecture.md) Â
 
 ## Evaluate or maintain MMDB
 
-- For performance results, select the workload and host. Each report links its
-  measurements, controls, and reproduction instructions. [Benchmark index](archived/benchmarks/README.md)
+- For local performance profiling, run the Criterion suite and focused
+  harnesses under [`benches/`](../benches/). [Profiling counters](architecture.md#profiling-foreground-and-background-work)
 - For development commands, conventions, and explicitly invoked project
   workflows, start with the [contributor guide](../AGENTS.md).
 - For a change under review, match the affected source area to its invariants

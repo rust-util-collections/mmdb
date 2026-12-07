@@ -68,5 +68,4 @@ purging other members' entries. [Block cache and pin map](../../src/cache/block_
 Pin a nonempty SST value with `get_pinned`, then call `close()`.
 `db.memory_usage()` now reports zero for every gauge. A block-backed pin still
 keeps its block alive; an uncached scalar read can instead retain an inline
-value copy. Other open DBs can still use the shared pool. [DB memory gauges](../../src/db/memory.rs) ·
-[Cache capacity experiment](../archived/benchmarks/cache-capacity/README.md)
+value copy. Other open DBs can still use the shared pool. [DB memory gauges](../../src/db/memory.rs)
