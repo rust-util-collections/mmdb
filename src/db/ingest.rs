@@ -303,6 +303,12 @@ impl DB {
             self.read.stats.record_write(total_user_bytes);
         }
         drop(claim);
+        drop(_build);
+        drop(_leader);
+        self.prune_settled_dead_keys(Some(DEAD_KEY_PRUNE_PER_FLUSH), None, None);
+        if super::flush::rearm_dead_key_sweep(&self.dead_keys, &self.dead_key_sweep) {
+            self.read.signal_compaction();
+        }
 
         Ok(count)
     }

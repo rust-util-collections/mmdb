@@ -685,3 +685,61 @@ fn compact_and_compact_range_full_sweep_deepest_levels_first() {
         assert_eq!(db.get(b"z").unwrap(), Some(b"keep_z".to_vec()));
     }
 }
+
+/// A closed handle cannot publish a lazy-delete registration: admission is
+/// refused before the registry insert and before the sweep scheduler is armed.
+#[test]
+fn lazy_delete_after_close_is_a_noop() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(
+        DbOptions::default()
+            .with_create_if_missing(true)
+            .with_lazy_delete_compaction_threshold(1),
+        dir.path(),
+    )
+    .unwrap();
+    db.close().unwrap();
+    db.lazy_delete(b"single");
+    db.lazy_delete_batch([b"a".as_slice(), b"b"]);
+    db.lazy_delete_batch(std::iter::once(b"singleton".as_slice()));
+    assert_eq!(db.dead_key_count(), 0);
+}
+
+/// The batch iterator is consumed before admission, so it may close the same
+/// handle; the staged keys must not be published afterwards.
+#[test]
+fn lazy_delete_batch_iterator_can_close_handle_without_registration() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(
+        DbOptions::default()
+            .with_create_if_missing(true)
+            .with_lazy_delete_compaction_threshold(1),
+        dir.path(),
+    )
+    .unwrap();
+    let db_ref = &db;
+    let mut seen = 0usize;
+    db.lazy_delete_batch([b"a".as_slice(), b"b", b"c"].into_iter().inspect(move |_| {
+        seen += 1;
+        if seen == 2 {
+            db_ref.close().unwrap();
+        }
+    }));
+    assert_eq!(db.dead_key_count(), 0);
+}
+
+/// Control: a read-only handle never registers (it has no workers and no
+/// writable store), matching the documented no-op contract.
+#[test]
+fn lazy_delete_on_read_only_handle_is_a_noop() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        db.put(b"k", b"v").unwrap();
+    }
+    let db = DB::open_read_only(dir.path()).unwrap();
+    db.lazy_delete(b"k");
+    db.lazy_delete_batch([b"a".as_slice(), b"b"]);
+    assert_eq!(db.dead_key_count(), 0);
+    assert_eq!(db.get(b"k").unwrap().as_deref(), Some(b"v".as_slice()));
+}

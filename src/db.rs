@@ -105,22 +105,127 @@ impl DeadKeySweepState {
 /// Coalesces sweep requests without losing work queued during a running pass.
 struct DeadKeySweepScheduler {
     state: AtomicU8,
+    /// Registrations that were live when a threshold crossing last requested
+    /// a sweep and have not been pruned since. SST publication re-arms a sweep
+    /// only while this set is non-empty, so a request cannot migrate to a
+    /// registration that never reached `lazy_delete_compaction_threshold`
+    /// after the crossing cohort was partially pruned.
+    ///
+    /// This is always a subset of the registry and is mutated only while the
+    /// registry's write lock is held; `rearm_dead_key_sweep` reads it while
+    /// holding the registry's read lock, so membership and the registry are
+    /// observed together.
+    owed: Mutex<HashSet<Vec<u8>>>,
     /// Per-DB seams for scheduling real workers without affecting other tests.
     #[cfg(test)]
     before_deferred_finish: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs at the top of `rearm_dead_key_sweep`, before either the registry
+    /// or the owed set is read. A regression test uses it to hand the
+    /// contested state to a mutator deterministically.
+    #[cfg(test)]
+    before_rearm_decision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     completed_passes: AtomicUsize,
+    #[cfg(test)]
+    started_sweeps: AtomicUsize,
+    /// Cohort keys visited by the last marking calls (test observation). A
+    /// batch registration above the threshold must mark only its own keys, not
+    /// rescan the registry.
+    #[cfg(test)]
+    cohort_examined: AtomicUsize,
 }
 
 impl DeadKeySweepScheduler {
     fn new() -> Self {
         Self {
             state: AtomicU8::new(DeadKeySweepState::Idle as u8),
+            owed: Mutex::new(HashSet::new()),
             #[cfg(test)]
             before_deferred_finish: Mutex::new(None),
             #[cfg(test)]
+            before_rearm_decision: Mutex::new(None),
+            #[cfg(test)]
             completed_passes: AtomicUsize::new(0),
+            #[cfg(test)]
+            started_sweeps: AtomicUsize::new(0),
+            #[cfg(test)]
+            cohort_examined: AtomicUsize::new(0),
         }
+    }
+
+    /// Add one registration to the owed cohort. The caller holds the registry
+    /// write lock; a registration made while the registry is already at or
+    /// above the threshold joins the cohort that the pending sweep covers.
+    fn mark_owed(&self, key: &[u8]) {
+        #[cfg(test)]
+        self.cohort_examined.fetch_add(1, Ordering::Relaxed);
+        self.owed.lock().insert(key.to_vec());
+    }
+
+    /// Add each key in `keys` to the owed cohort, skipping keys already owed.
+    /// The caller holds the registry write lock.
+    fn mark_owed_many<'a>(&self, keys: impl IntoIterator<Item = &'a [u8]>) {
+        let mut owed = self.owed.lock();
+        for key in keys {
+            #[cfg(test)]
+            self.cohort_examined.fetch_add(1, Ordering::Relaxed);
+            if !owed.contains(key) {
+                owed.insert(key.to_vec());
+            }
+        }
+    }
+
+    /// Record that `keys` (the whole registry at the moment a threshold was
+    /// crossed) are owed a sweep. The caller holds the registry write lock.
+    fn mark_cohort(&self, keys: &HashSet<Vec<u8>>) {
+        let mut owed = self.owed.lock();
+        // Once the registry is at or above the threshold the cohort already
+        // contains every live registration, so re-adding the whole registry on
+        // each batch would clone it for nothing. Only keys that are not owed
+        // yet are new; they still need a copy because `owed` outlives the
+        // registry entries it mirrors.
+        for key in keys {
+            #[cfg(test)]
+            self.cohort_examined.fetch_add(1, Ordering::Relaxed);
+            if !owed.contains(key) {
+                owed.insert(key.clone());
+            }
+        }
+    }
+
+    /// Drop pruned registrations from the owed cohort. The caller holds the
+    /// registry write lock.
+    fn forget_owed<'a>(&self, keys: impl IntoIterator<Item = &'a Vec<u8>>) {
+        let mut owed = self.owed.lock();
+        for key in keys {
+            owed.remove(key);
+        }
+        if owed.is_empty() {
+            self.cancel_pending();
+        }
+    }
+
+    /// Whether any registration that reached the threshold is still live.
+    fn is_owed(&self) -> bool {
+        !self.owed.lock().is_empty()
+    }
+
+    /// Forget the threshold-triggered sweep once no registrations remain.
+    fn clear_request(&self) {
+        self.owed.lock().clear();
+        self.cancel_pending();
+    }
+
+    fn cancel_pending(&self) {
+        let _ = self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                match DeadKeySweepState::from_raw(state) {
+                    DeadKeySweepState::Pending => Some(DeadKeySweepState::Idle as u8),
+                    DeadKeySweepState::RunningPending => Some(DeadKeySweepState::Running as u8),
+                    _ => None,
+                }
+            });
     }
 
     fn queue(&self) {
@@ -141,17 +246,28 @@ impl DeadKeySweepScheduler {
     }
 
     fn try_start(&self) -> bool {
-        self.state
+        let owed = self.owed.lock();
+        if owed.is_empty() {
+            self.cancel_pending();
+            return false;
+        }
+        let started = self
+            .state
             .compare_exchange(
                 DeadKeySweepState::Pending as u8,
                 DeadKeySweepState::Running as u8,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
-            .is_ok()
+            .is_ok();
+        #[cfg(test)]
+        if started {
+            self.started_sweeps.fetch_add(1, Ordering::Relaxed);
+        }
+        started
     }
 
-    fn retry_after_snapshot_release(&self) -> bool {
+    fn retry_if_running(&self) -> bool {
         match self
             .state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
@@ -168,6 +284,10 @@ impl DeadKeySweepScheduler {
                 DeadKeySweepState::Pending | DeadKeySweepState::RunningPending
             ),
         }
+    }
+
+    fn retry_after_snapshot_release(&self) -> bool {
+        self.retry_if_running()
     }
 
     fn finish(&self, retry: bool) {
@@ -478,6 +598,7 @@ fn publish_installed_compaction(
     l0_inputs: impl IntoIterator<Item = u64>,
     l0_count: &AtomicUsize,
     super_version: &ArcSwap<SuperVersion>,
+    dead_key_sweep: Option<&DeadKeySweepScheduler>,
 ) -> Option<Arc<Mutex<Option<WalWriter>>>> {
     if !cleanup.installed {
         return None;
@@ -486,6 +607,9 @@ fn publish_installed_compaction(
     unpin_departed_l0_inputs(&current, block_cache, l0_inputs);
     l0_count.store(current.l0_file_count(), Ordering::Relaxed);
     refresh_super_version(super_version, inner);
+    if let Some(sweep) = dead_key_sweep {
+        sweep.retry_if_running();
+    }
     Some(inner.versions.manifest_sync_handle())
 }
 
@@ -513,7 +637,7 @@ fn l0_build_opts(options: &DbOptions) -> TableBuildOptions {
 }
 
 enum RewriteMode<'a> {
-    Foreground(&'a ReadState),
+    Foreground(&'a ReadState, &'a DeadKeySweepScheduler),
     Background {
         shutdown: &'a AtomicBool,
         has_bg_error: &'a AtomicBool,
@@ -539,6 +663,7 @@ struct LevelRewrite<'a> {
 struct LevelRewriteOutcome {
     swept: bool,
     blocked_by_snapshot: bool,
+    waited_for_claim: bool,
 }
 
 impl LevelRewrite<'_> {
@@ -556,11 +681,12 @@ impl LevelRewrite<'_> {
     ) -> Result<LevelRewriteOutcome> {
         let _build = ctx.builds.enter();
         let mut blocked_by_snapshot = false;
+        let mut waited_for_claim = false;
         loop {
             let (task, numbers, snapshots, bottom, epoch, claim) = {
                 let inner = self.inner.lock();
                 match self.mode {
-                    RewriteMode::Foreground(read) => {
+                    RewriteMode::Foreground(read, _) => {
                         if let Some(fatal) = read.fail_stop_error() {
                             return Err(fatal);
                         }
@@ -580,6 +706,7 @@ impl LevelRewrite<'_> {
                             return Ok(LevelRewriteOutcome {
                                 swept: false,
                                 blocked_by_snapshot: true,
+                                waited_for_claim,
                             });
                         }
                     }
@@ -589,6 +716,7 @@ impl LevelRewrite<'_> {
                     return Ok(LevelRewriteOutcome {
                         swept: false,
                         blocked_by_snapshot,
+                        waited_for_claim,
                     });
                 }
                 let mut claimed = self.claims.lock();
@@ -598,7 +726,7 @@ impl LevelRewrite<'_> {
                 // synchronizes with that release, before picking the
                 // released inputs again.
                 match self.mode {
-                    RewriteMode::Foreground(read) => {
+                    RewriteMode::Foreground(read, _) => {
                         if let Some(fatal) = read.fail_stop_error() {
                             return Err(fatal);
                         }
@@ -618,6 +746,7 @@ impl LevelRewrite<'_> {
                             return Ok(LevelRewriteOutcome {
                                 swept: false,
                                 blocked_by_snapshot: true,
+                                waited_for_claim,
                             });
                         }
                     }
@@ -631,12 +760,14 @@ impl LevelRewrite<'_> {
                     if move_l0 && level == 0 && version.l0_file_count() != 0 {
                         drop(claimed);
                         drop(inner);
+                        waited_for_claim = true;
                         self.claims.wait_until_empty();
                         continue;
                     }
                     return Ok(LevelRewriteOutcome {
                         swept: level != 0 || inner.immutable_memtables.is_empty(),
                         blocked_by_snapshot,
+                        waited_for_claim,
                     });
                 };
                 let inputs: Vec<_> = task
@@ -649,6 +780,7 @@ impl LevelRewrite<'_> {
                 if selected.iter().any(|n| claimed.contains(n)) {
                     drop(claimed);
                     drop(inner);
+                    waited_for_claim = true;
                     self.claims.wait_until_empty();
                     continue;
                 }
@@ -676,7 +808,7 @@ impl LevelRewrite<'_> {
             };
             let panic_publisher = match &self.mode {
                 RewriteMode::Background { on_panic, .. } => Some(*on_panic),
-                RewriteMode::Foreground(_) => None,
+                RewriteMode::Foreground(_, _) => None,
             };
             let _publish_panic = PublishFailStopOnPanic(panic_publisher);
             // The background dead-key sweep may skip an in-place rewrite of a
@@ -699,6 +831,7 @@ impl LevelRewrite<'_> {
                 return Ok(LevelRewriteOutcome {
                     swept: true,
                     blocked_by_snapshot,
+                    waited_for_claim,
                 });
             }
             let ctx = CompactionContext {
@@ -745,6 +878,10 @@ impl LevelRewrite<'_> {
                     .then(|| task.input_files_level.iter().map(|tf| tf.meta.number))
                     .into_iter()
                     .flatten();
+                let dead_key_sweep = match self.mode {
+                    RewriteMode::Foreground(_, sweep) => Some(sweep),
+                    RewriteMode::Background { .. } => None,
+                };
                 let manifest = publish_installed_compaction(
                     &cleanup,
                     &inner,
@@ -752,6 +889,7 @@ impl LevelRewrite<'_> {
                     l0_iter,
                     self.l0_count,
                     self.super_version,
+                    dead_key_sweep,
                 );
                 (cleanup, manifest)
             };
@@ -766,6 +904,7 @@ impl LevelRewrite<'_> {
             return Ok(LevelRewriteOutcome {
                 swept: !move_l0,
                 blocked_by_snapshot,
+                waited_for_claim,
             });
         }
     }
@@ -800,12 +939,20 @@ struct DeferredTeardown {
     super_version: Arc<ArcSwap<SuperVersion>>,
     dir_sync: Arc<Mutex<Option<fs::File>>>,
     lock_file: Option<DirLock>,
+    /// Whether `DB::simulate_crash` initiated this teardown. A crash abandons
+    /// an unused standby WAL (leaving the 0-byte file for recovery) instead
+    /// of unlinking it.
+    crash: bool,
 }
 
 impl DeferredTeardown {
     fn run(self) {
         self.block_cache.detach();
-        self.flush_queue.cleanup_standby_wal(&self.storage_path);
+        if self.crash {
+            self.flush_queue.abandon_standby_wal_for_crash();
+        } else {
+            self.flush_queue.cleanup_standby_wal(&self.storage_path);
+        }
         let mut inner = self.inner.lock();
         inner.wal_writer.take();
         inner.versions.release_files();
@@ -2058,6 +2205,7 @@ impl DB {
                                                     l0_inputs.iter().copied(),
                                                     &bg_l0_count,
                                                     &bg_sv,
+                                                    Some(&bg_dead_key_sweep),
                                                 );
                                                 (cleanup, manifest_handle)
                                             };
@@ -2216,6 +2364,7 @@ impl DB {
                                                                 std::iter::empty(),
                                                                 &bg_l0_count,
                                                                 &bg_sv,
+                                                                Some(&bg_dead_key_sweep),
                                                             );
                                                         (cleanup, manifest_handle)
                                                     };
@@ -2258,6 +2407,7 @@ impl DB {
 
                                         let mut blocked_by_snapshot = false;
                                         let mut deferred_l0 = false;
+                                        let mut waited_for_claim = false;
                                         for level in (0..bg_options.num_levels).rev() {
                                             if should_stop() {
                                                 bg_dead_key_sweep.finish(true);
@@ -2302,6 +2452,7 @@ impl DB {
                                                     format!("dead-key sweep error at L{level}: {e}")
                                                 })?;
                                             blocked_by_snapshot |= outcome.blocked_by_snapshot;
+                                            waited_for_claim |= outcome.waited_for_claim;
                                             if level == 0 {
                                                 deferred_l0 = !outcome.swept;
                                                 retry_l0 = !outcome.swept && !retry_l0;
@@ -2318,8 +2469,11 @@ impl DB {
                                                 hook();
                                             }
                                         }
+                                        // A claim holder may have installed output in a
+                                        // deeper level already visited by this pass.
+                                        // Revisit all levels after waiting for it.
                                         bg_dead_key_sweep
-                                            .finish(blocked_by_snapshot || deferred_l0);
+                                            .finish(blocked_by_snapshot || deferred_l0 || waited_for_claim);
                                         // Publish Pending before checking whether the
                                         // flush is still in flight. Another worker may
                                         // have consumed its notification while this
@@ -3006,9 +3160,9 @@ impl DB {
     /// Compact all keys in the given range across all levels.
     /// If `begin` is None, starts from the beginning. If `end` is None, goes to the end.
     ///
-    /// An empty interval — including `(None, Some(b""))`, because no byte key
-    /// sorts before the empty key — returns `Ok(())` without flushing the
-    /// active memtable or selecting any file.
+    /// After the writable-handle check, an empty interval — including
+    /// `(None, Some(b""))`, because no byte key sorts before the empty key —
+    /// returns `Ok(())` without flushing the active memtable or selecting any file.
     ///
     /// An unbounded end selects every file overlapping that side, so
     /// `compact_range(None, None)` compacts the whole store with the same
@@ -3189,6 +3343,7 @@ impl DB {
                     l0_inputs.iter().copied(),
                     &self.l0_file_count,
                     &self.read.super_version,
+                    Some(&self.dead_key_sweep),
                 );
                 (cleanup, manifest_handle)
             };
@@ -3234,6 +3389,11 @@ impl DB {
     /// later compactions reach that data, exactly as with
     /// [`compact`](Self::compact).
     ///
+    /// While a threshold-triggered sweep is still owed, each subsequent flush
+    /// that publishes an SST re-arms it, because a pass that ran before the
+    /// key was published could not inspect it. Registrations that never
+    /// reached the threshold do not arm a sweep from a flush.
+    ///
     /// Each level's sweep claims its input files, releases the DB mutex
     /// during SST construction, then verifies the inputs before install.
     /// Snapshots taken during a filter rewrite retain their original values.
@@ -3249,7 +3409,8 @@ impl DB {
     /// re-registered.
     ///
     /// A registration is pruned automatically once no visible version of
-    /// the key remains (checked after flushes, after explicit
+    /// the key remains (checked after flushes, after
+    /// [`ingest_sorted`](Self::ingest_sorted), after explicit
     /// [`compact`](Self::compact), and for registrations inside `[begin, end)`
     /// after [`compact_range`](Self::compact_range)), so a fully applied lazy
     /// deletion stops consuming memory. A key written *after* its registration
@@ -3258,22 +3419,43 @@ impl DB {
     /// other registered key — do not reuse a key until its lazy deletion has
     /// completed or [`clear_dead_keys`](Self::clear_dead_keys) has been called.
     ///
-    /// This method is a no-op when the DB was opened read-only.
+    /// This method is a no-op when the DB was opened read-only, is closing, or
+    /// has already been closed: a registration published from such a handle
+    /// could otherwise outlive the workers that enforce it.
     pub fn lazy_delete(&self, key: &[u8]) {
-        if self.read.read_only {
+        let Some(_admission) = self.begin_lazy_delete() else {
             return;
-        }
+        };
         self.register_dead_key(key.to_vec());
     }
 
+    /// Publish one registration. The caller holds a [`Self::begin_lazy_delete`]
+    /// guard so the insert and any queued sweep are serialized with shutdown.
     fn register_dead_key(&self, key: Vec<u8>) {
         let threshold = self.options.lazy_delete_compaction_threshold;
         let mut set = self.dead_keys.write();
+        let before = set.len();
+        // Only the "already above threshold" branch needs the key after it is
+        // moved into the registry; the crossing branch re-marks the whole set.
+        let key_copy = (threshold > 0 && before >= threshold).then(|| key.clone());
         let inserted = set.insert(key);
         let len = set.len();
+        let arm = threshold > 0 && len >= threshold && inserted;
+        if arm {
+            if before < threshold {
+                // The insert crossed the threshold: every live registration is
+                // part of the cohort this request covers.
+                self.dead_key_sweep.mark_cohort(&set);
+            } else if let Some(key) = key_copy {
+                // Already above the threshold, so every earlier registration is
+                // owed; only the new key joins the cohort.
+                self.dead_key_sweep.mark_owed(&key);
+            }
+            self.dead_key_sweep.queue();
+        }
         drop(set);
-        if threshold > 0 && len >= threshold && inserted {
-            self.request_dead_key_sweep();
+        if arm {
+            self.read.signal_compaction();
         }
     }
 
@@ -3287,9 +3469,14 @@ impl DB {
     /// disabled — opt-in only), a batch containing any newly registered key
     /// queues a background sweep — see [`lazy_delete`](Self::lazy_delete) for
     /// the scheduling and snapshot semantics.
-    /// This method is a no-op when the DB was opened read-only.
+    /// This method is a no-op when the DB was opened read-only, is closing, or
+    /// has already been closed; a registration is dropped instead of being
+    /// published after shutdown has begun. For a handle that is open and
+    /// writable at entry the caller's iterator is consumed before admission,
+    /// so it may itself close or read this handle; a read-only or non-open
+    /// handle returns before consuming it.
     pub fn lazy_delete_batch(&self, keys: impl IntoIterator<Item = impl AsRef<[u8]>>) {
-        if self.read.read_only {
+        if self.read.read_only || self.read.lifecycle.load(Ordering::Acquire) != read::OPEN {
             return;
         }
         let mut keys = keys.into_iter();
@@ -3297,7 +3484,12 @@ impl DB {
             return;
         };
         let Some(second) = keys.next() else {
+            // Run the iterator's destructor (which may close the DB) before
+            // admitting the singleton publication.
             drop(keys);
+            let Some(_admission) = self.begin_lazy_delete() else {
+                return;
+            };
             self.register_dead_key(first);
             return;
         };
@@ -3332,9 +3524,24 @@ impl DB {
         }
 
         // Publish once, after every caller-controlled callback and destructor.
+        // The iterator above may have closed the handle; admission now refuses
+        // the publication and serializes it with shutdown when it succeeds.
+        let Some(_admission) = self.begin_lazy_delete() else {
+            return;
+        };
         let threshold = self.options.lazy_delete_compaction_threshold;
         let mut set = self.dead_keys.write();
         let before = set.len();
+        // At or above the threshold every live registration is already owed,
+        // so only this batch's keys can be new. Mark those directly instead of
+        // rescanning the whole registry, which would make repeated small
+        // batches quadratic in the registry size. A below-threshold registry
+        // has no such guarantee; its crossing still re-marks the whole set.
+        let above_threshold = threshold > 0 && before >= threshold;
+        if above_threshold {
+            self.dead_key_sweep
+                .mark_owed_many(distinct.iter().map(|key| key.as_slice()));
+        }
         if distinct.len() > before {
             mem::swap(&mut *set, &mut distinct);
         }
@@ -3342,6 +3549,14 @@ impl DB {
             set.insert(key);
         }
         let mut changed = set.len() > before;
+        if above_threshold {
+            let mut start = 0;
+            self.dead_key_sweep.mark_owed_many(ends.iter().map(|&end| {
+                let key = &bytes[start..end];
+                start = end;
+                key
+            }));
+        }
         let mut start = 0;
         for end in ends {
             let key = &bytes[start..end];
@@ -3354,21 +3569,19 @@ impl DB {
             start = end;
         }
         let len = set.len();
-        drop(set);
-        if threshold > 0 && len >= threshold && changed {
-            self.request_dead_key_sweep();
+        let arm = threshold > 0 && len >= threshold && changed;
+        if arm && !above_threshold {
+            // The insert crossed the threshold: every live registration joins
+            // the cohort this request covers.
+            self.dead_key_sweep.mark_cohort(&set);
         }
-    }
-
-    /// Arm the background dead-key sweep and wake the compaction thread.
-    /// The sweep force-rewrites every populated level through the
-    /// compaction filter — a plain `signal_compaction()` is not enough,
-    /// because the background thread's debt-driven picks find nothing to
-    /// do on a settled store and the registered keys would never be
-    /// physically removed.
-    fn request_dead_key_sweep(&self) {
-        self.dead_key_sweep.queue();
-        self.read.signal_compaction();
+        if arm {
+            self.dead_key_sweep.queue();
+        }
+        drop(set);
+        if arm {
+            self.read.signal_compaction();
+        }
     }
 
     /// Remove dead-key registrations that have been fully applied.
@@ -3438,9 +3651,16 @@ impl DB {
             fill_cache: false,
             ..ReadOptions::default()
         };
+        // Existence only: `contains_key_with_options` projects `usize` at the
+        // visible entry, so a wide value is never copied into a fresh `Vec`.
         let settled: Vec<Vec<u8>> = candidates
             .into_iter()
-            .filter(|key| matches!(self.get_with_options(&read_options, key), Ok(None)))
+            .filter(|key| {
+                matches!(
+                    self.contains_key_with_options(&read_options, key),
+                    Ok(false)
+                )
+            })
             .collect();
         if settled.is_empty() {
             return;
@@ -3480,14 +3700,28 @@ impl DB {
             let _barrier = self.acquire_write_barrier();
             let reconfirmed: Vec<&Vec<u8>> = chunk
                 .iter()
-                .filter(|key| matches!(self.get_with_options(&read_options, key), Ok(None)))
+                .filter(|key| {
+                    matches!(
+                        self.contains_key_with_options(&read_options, key),
+                        Ok(false)
+                    )
+                })
                 .collect();
             if reconfirmed.is_empty() {
                 continue;
             }
             let mut set = self.dead_keys.write();
-            for key in reconfirmed {
-                set.remove(key);
+            for key in &reconfirmed {
+                set.remove(*key);
+            }
+            // Pruned registrations leave the owed cohort too: a request paid
+            // for by an earlier threshold crossing must not outlive the
+            // registrations that justified it. The registry lock keeps a
+            // concurrent registration from joining the cohort between the
+            // removals and the emptiness check.
+            self.dead_key_sweep.forget_owed(reconfirmed.iter().copied());
+            if set.is_empty() {
+                self.dead_key_sweep.clear_request();
             }
         }
     }
@@ -3509,7 +3743,9 @@ impl DB {
     /// compaction will be silently abandoned — those keys will remain
     /// in the database and will not be removed unless re-registered.
     pub fn clear_dead_keys(&self) {
-        self.dead_keys.write().clear();
+        let mut set = self.dead_keys.write();
+        set.clear();
+        self.dead_key_sweep.clear_request();
     }
 
     /// Close the database.
@@ -3562,6 +3798,13 @@ impl DB {
             first_error = result.err();
         }
         self.stop_background_and_detach_cache();
+        // No admitted registration or sweep worker can add to this cohort
+        // after shutdown. Keep the public registry intact, but release its
+        // scheduler-only copies even if the closed DB handle stays alive.
+        {
+            let _registry = self.dead_keys.write();
+            self.dead_key_sweep.clear_request();
+        }
         self.read.lifecycle.store(read::CLOSED, Ordering::Release);
         self.flush_queue.cleanup_standby_wal(&self.storage_path);
         let mut inner = self.inner.lock();
@@ -3646,6 +3889,24 @@ impl DB {
         if let Some(t) = wake {
             t.unpark();
         }
+    }
+
+    /// Whether the current thread is one of this DB's background workers or
+    /// is running inside one of its SST build callbacks. Such a thread must
+    /// not join itself; teardown is deferred to the last worker exit instead.
+    fn on_worker_or_callback_thread(&self) -> bool {
+        let current_id = thread::current().id();
+        self.read.builds.contains_current_thread()
+            || self
+                .flush_worker
+                .lock()
+                .as_ref()
+                .is_some_and(|h| h.thread().id() == current_id)
+            || self
+                .compaction_handles
+                .lock()
+                .iter()
+                .any(|h| h.thread().id() == current_id)
     }
 
     fn stop_background_and_detach_cache(&self) {
@@ -4455,6 +4716,27 @@ impl DB {
         Ok(MaintenanceGuard(self))
     }
 
+    /// Admission for an infallible lazy-delete publication.
+    ///
+    /// `lazy_delete` and `lazy_delete_batch` cannot return an error, so a
+    /// closed or closing handle silently drops the registration. Reading the
+    /// lifecycle under the maintenance guard gives one linearization point
+    /// against [`DB::close`]: close first stores `CLOSING`, then waits here
+    /// for outstanding guards. A caller that observes `OPEN` is therefore
+    /// ordered before close began, and close cannot finish shutting workers
+    /// down between admission and the registry/scheduler publication.
+    fn begin_lazy_delete(&self) -> Option<MaintenanceGuard<'_>> {
+        if self.read.read_only || self.read.lifecycle.load(Ordering::Acquire) != read::OPEN {
+            return None;
+        }
+        let mut state = self.maintenance.lock();
+        if state.closing || self.read.lifecycle.load(Ordering::Acquire) != read::OPEN {
+            return None;
+        }
+        state.active += 1;
+        Some(MaintenanceGuard(self))
+    }
+
     fn flush_generation(&self) -> Result<()> {
         let mut barrier = self.acquire_write_barrier();
         self.check_writable()?;
@@ -4558,6 +4840,8 @@ impl DB {
             manifest_poisoned: self.read.manifest_poisoned.clone(),
             has_bg_error: self.read.has_bg_error.clone(),
             bg_error: self.read.bg_error.clone(),
+            dead_keys: self.dead_keys.clone(),
+            dead_key_sweep: self.dead_key_sweep.clone(),
         }
     }
 
@@ -4709,6 +4993,7 @@ impl DB {
                     l0_inputs.iter().copied(),
                     &self.l0_file_count,
                     &self.read.super_version,
+                    Some(&self.dead_key_sweep),
                 );
                 (cleanup, manifest_handle)
             };
@@ -4758,7 +5043,7 @@ impl DB {
             block_cache: &self.block_cache,
             super_version: &self.read.super_version,
             l0_count: &self.l0_file_count,
-            mode: RewriteMode::Foreground(&self.read),
+            mode: RewriteMode::Foreground(&self.read, &self.dead_key_sweep),
         }
     }
 
@@ -5124,9 +5409,34 @@ impl DB {
 impl DB {
     /// Simulate a crash: shut down background threads without flushing memtable.
     /// Useful for testing WAL recovery without lingering background compaction threads.
+    ///
+    /// An ordinary caller returns only after every worker has exited and the
+    /// buffered tails have been discarded. When called from one of this DB's
+    /// workers or from inside an SST build callback it cannot join itself, so
+    /// it stops and detaches its peers and returns; the last worker exit then
+    /// runs the deferred teardown that releases `LOCK`, the caches, and the
+    /// file handles. The WAL becomes recoverable in either case because the
+    /// buffered tails are discarded before the handle is consumed.
     pub fn simulate_crash(self) {
+        // Publish crash mode before `stop()` publishes shutdown, so a flush
+        // worker preparing a standby WAL observes both together.
+        self.flush_queue.mark_crash_teardown();
         self.read.lifecycle.store(read::CLOSED, Ordering::Release);
-        self.stop_background_and_detach_cache();
+        if self.on_worker_or_callback_thread() {
+            // Do not join the current thread. Leaving the join handles and the
+            // flush-worker handle in place lets `DB::drop` recognize this
+            // still-live worker and defer resource teardown to the last exit.
+            self.flush_queue.stop();
+            {
+                let (lock, cvar) = &*self.read.compaction_notify;
+                let _guard = lock.lock();
+                self.compaction_shutdown.store(true, Ordering::Release);
+                cvar.notify_all();
+            }
+            self.rate_limiter.stop();
+        } else {
+            self.stop_background_and_detach_cache();
+        }
         self.flush_queue.abandon_standby_wal_for_crash();
         let mut inner = self.inner.lock();
         if let Some(wal) = inner.wal_writer.take() {
@@ -5141,6 +5451,10 @@ impl DB {
 
 impl Drop for DB {
     fn drop(&mut self) {
+        {
+            let _registry = self.dead_keys.write();
+            self.dead_key_sweep.clear_request();
+        }
         if self.read.lifecycle.swap(read::CLOSED, Ordering::AcqRel) == read::OPEN
             && let Some(ref mut wal) = self.inner.lock().wal_writer
         {
@@ -5148,19 +5462,7 @@ impl Drop for DB {
             // Users should call db.close() explicitly to detect and handle sync errors.
             let _ = wal.sync();
         }
-        let current_id = thread::current().id();
-        let on_worker_or_callback = self.read.builds.contains_current_thread()
-            || self
-                .flush_worker
-                .lock()
-                .as_ref()
-                .is_some_and(|h| h.thread().id() == current_id)
-            || self
-                .compaction_handles
-                .lock()
-                .iter()
-                .any(|h| h.thread().id() == current_id);
-        if on_worker_or_callback {
+        if self.on_worker_or_callback_thread() {
             self.flush_queue.stop();
             {
                 let (lock, cvar) = &*self.read.compaction_notify;
@@ -5180,6 +5482,7 @@ impl Drop for DB {
                 super_version: Arc::clone(&self.read.super_version),
                 dir_sync: Arc::clone(&self.dir_sync),
                 lock_file: self.lock_file.lock().take(),
+                crash: self.flush_queue.is_crash_teardown(),
             });
             return;
         }
@@ -5194,6 +5497,7 @@ impl Drop for DB {
             super_version: Arc::clone(&self.read.super_version),
             dir_sync: Arc::clone(&self.dir_sync),
             lock_file: self.lock_file.lock().take(),
+            crash: self.flush_queue.is_crash_teardown(),
         }
         .run();
     }
@@ -5439,6 +5743,120 @@ mod tests {
         for key in keys.into_iter().chain([b"callback".as_slice()]) {
             assert!(registered.contains(key));
         }
+    }
+
+    /// A closed handle must not publish a lazy-delete registration or arm the
+    /// sweep scheduler after shutdown has stopped the workers that enforce it.
+    #[test]
+    fn lazy_delete_after_close_is_a_noop() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            DbOptions::default().with_lazy_delete_compaction_threshold(1),
+            dir.path(),
+        )
+        .unwrap();
+        db.close().unwrap();
+        let scheduler_before = db.dead_key_sweep.state.load(Ordering::Acquire);
+        assert_eq!(scheduler_before, DeadKeySweepState::Idle as u8);
+
+        db.lazy_delete(b"single");
+        db.lazy_delete_batch([b"a".as_slice(), b"b"]);
+        db.lazy_delete_batch(std::iter::once(b"singleton".as_slice()));
+
+        assert_eq!(db.dead_key_count(), 0);
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            scheduler_before,
+            "a closed handle must not arm the sweep scheduler"
+        );
+    }
+
+    /// The batch iterator runs outside the registry and admission locks, so it
+    /// may close the handle. The pending publication must then be refused.
+    #[test]
+    fn lazy_delete_batch_refuses_publication_when_iterator_closes_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            DbOptions::default().with_lazy_delete_compaction_threshold(1),
+            dir.path(),
+        )
+        .unwrap();
+        let db_ref = &db;
+        let mut seen = 0usize;
+        db.lazy_delete_batch([b"a".as_slice(), b"b", b"c"].into_iter().inspect(move |_| {
+            seen += 1;
+            if seen == 2 {
+                db_ref.close().unwrap();
+            }
+        }));
+
+        assert_eq!(db.read.lifecycle.load(Ordering::Acquire), read::CLOSED);
+        assert_eq!(db.dead_key_count(), 0);
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            DeadKeySweepState::Idle as u8
+        );
+    }
+
+    /// The singleton batch shortcut drops the caller's iterator before it
+    /// registers, so a destructor that closes the handle must also refuse the
+    /// publication.
+    #[test]
+    fn lazy_delete_batch_singleton_refuses_when_iterator_drop_closes_db() {
+        struct CloseOnDrop {
+            item: Option<Vec<u8>>,
+            db: Arc<DB>,
+        }
+        impl Iterator for CloseOnDrop {
+            type Item = Vec<u8>;
+            fn next(&mut self) -> Option<Vec<u8>> {
+                self.item.take()
+            }
+        }
+        impl Drop for CloseOnDrop {
+            fn drop(&mut self) {
+                self.db.close().unwrap();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            DB::open(
+                DbOptions::default().with_lazy_delete_compaction_threshold(1),
+                dir.path(),
+            )
+            .unwrap(),
+        );
+        db.lazy_delete_batch(CloseOnDrop {
+            item: Some(b"only".to_vec()),
+            db: Arc::clone(&db),
+        });
+
+        assert_eq!(db.read.lifecycle.load(Ordering::Acquire), read::CLOSED);
+        assert_eq!(db.dead_key_count(), 0);
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            DeadKeySweepState::Idle as u8
+        );
+    }
+
+    /// Control: an open handle still admits registrations and an iterator may
+    /// read the same handle while it is being consumed.
+    #[test]
+    fn lazy_delete_batch_control_admits_reentrant_open_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            DbOptions::default().with_lazy_delete_compaction_threshold(1),
+            dir.path(),
+        )
+        .unwrap();
+        db.put(b"live", b"value").unwrap();
+        let db_ref = &db;
+        db.lazy_delete_batch([b"a".as_slice(), b"b"].into_iter().inspect(move |key| {
+            assert_eq!(db_ref.get(key).unwrap(), None);
+        }));
+        assert_eq!(db.read.lifecycle.load(Ordering::Acquire), read::OPEN);
+        assert_eq!(db.dead_key_count(), 2);
     }
 
     #[test]
@@ -5927,6 +6345,7 @@ mod tests {
     #[test]
     fn dead_key_sweep_scheduler_preserves_requests_queued_while_running() {
         let scheduler = DeadKeySweepScheduler::new();
+        scheduler.mark_owed(b"key");
 
         assert!(!scheduler.try_start());
         scheduler.queue();
@@ -5945,6 +6364,7 @@ mod tests {
     #[test]
     fn dead_key_sweep_scheduler_retries_after_snapshot_release() {
         let scheduler = DeadKeySweepScheduler::new();
+        scheduler.mark_owed(b"key");
 
         assert!(!scheduler.retry_after_snapshot_release());
         scheduler.queue();
@@ -5958,6 +6378,777 @@ mod tests {
         scheduler.finish(true);
         assert!(scheduler.try_start());
         scheduler.finish(false);
+    }
+
+    #[test]
+    fn dead_key_sweep_cancels_unowed_retries() {
+        let scheduler = DeadKeySweepScheduler::new();
+        scheduler.mark_owed(b"key");
+        scheduler.queue();
+        assert!(scheduler.try_start());
+        scheduler.queue();
+        scheduler.clear_request();
+        assert_eq!(
+            scheduler.state.load(Ordering::Acquire),
+            DeadKeySweepState::Running as u8
+        );
+        scheduler.finish(true);
+        assert!(!scheduler.try_start());
+        assert_eq!(
+            scheduler.state.load(Ordering::Acquire),
+            DeadKeySweepState::Idle as u8
+        );
+    }
+
+    fn wait_for_sweep_idle(db: &DB, baseline: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(db.dead_key_sweep.completed_passes.load(Ordering::Acquire) > baseline
+            && db.dead_key_sweep.state.load(Ordering::Acquire) == DeadKeySweepState::Idle as u8)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "the dead-key sweep did not return to Idle"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn wait_for_key_absent(db: &DB, key: &[u8]) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while db.get(key).unwrap().is_some() {
+            assert!(
+                Instant::now() < deadline,
+                "flush publication did not re-arm the dead-key sweep"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn lazy_delete_sweep_options() -> DbOptions {
+        DbOptions::default()
+            .with_lazy_delete_compaction_threshold(1)
+            .with_write_buffer_size(1 << 20)
+            .with_l0_compaction_trigger(usize::MAX)
+            .with_l0_slowdown_trigger(usize::MAX)
+            .with_l0_stop_trigger(usize::MAX)
+    }
+
+    #[test]
+    fn ingest_publication_rearms_owed_dead_key_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(lazy_delete_sweep_options(), dir.path()).unwrap();
+        let baseline = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        db.lazy_delete(b"ingested");
+        wait_for_sweep_idle(&db, baseline);
+        assert!(db.dead_key_sweep.is_owed());
+        db.ingest_sorted([(b"ingested", b"value")]).unwrap();
+        wait_for_sweep_idle(&db, baseline + 1);
+        assert_eq!(db.get(b"ingested").unwrap(), None);
+    }
+
+    /// Regression: once a background sweep removes a registered key, `ingest_sorted`
+    /// must prune settled registrations before checking whether to re-arm;
+    /// otherwise every subsequent unrelated ingest triggers another full-level
+    /// rewrite forever in ingest-only workloads.
+    #[test]
+    fn ingest_sorted_prunes_settled_dead_keys_before_rearming() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(lazy_delete_sweep_options(), dir.path()).unwrap();
+        db.ingest_sorted([(b"a", b"1"), (b"b", b"2")]).unwrap();
+
+        let baseline = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        db.lazy_delete(b"a");
+        wait_for_sweep_idle(&db, baseline);
+        assert_eq!(db.get(b"a").unwrap(), None);
+
+        let passes_after_sweep = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        let compactions_after_sweep = db.read.stats.compactions_completed.load(Ordering::Acquire);
+        let compaction_bytes_after_sweep = db
+            .read
+            .stats
+            .compaction_bytes_written
+            .load(Ordering::Acquire);
+
+        for (k, v) in [(b"c", b"3"), (b"d", b"4"), (b"e", b"5")] {
+            db.ingest_sorted([(k, v)]).unwrap();
+        }
+        thread::sleep(Duration::from_millis(50));
+
+        assert_eq!(db.dead_key_count(), 0);
+        assert!(!db.dead_key_sweep.is_owed());
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            DeadKeySweepState::Idle as u8
+        );
+        assert_eq!(
+            db.dead_key_sweep.completed_passes.load(Ordering::Acquire),
+            passes_after_sweep
+        );
+        assert_eq!(
+            db.read.stats.compactions_completed.load(Ordering::Acquire),
+            compactions_after_sweep
+        );
+        assert_eq!(
+            db.read
+                .stats
+                .compaction_bytes_written
+                .load(Ordering::Acquire),
+            compaction_bytes_after_sweep
+        );
+    }
+
+    /// Regression: a concurrent compaction that picked pre-registration data in a
+    /// shallower level may install into a deeper level the running sweep already
+    /// visited without colliding on claims. Installing while the sweep is running
+    /// must re-arm the pass so the stale output does not survive an Idle sweep.
+    #[test]
+    fn concurrent_compaction_install_during_sweep_rearms_idle_race() {
+        use crate::BlockPropertyCollector;
+        use std::sync::mpsc;
+
+        type ProbeGate = Arc<Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>>;
+
+        struct ProbeCollector {
+            arm_a: Arc<AtomicBool>,
+            arm_z: Arc<AtomicBool>,
+            gate_a: ProbeGate,
+            gate_z: ProbeGate,
+            saw_a: bool,
+            saw_z: bool,
+        }
+
+        impl BlockPropertyCollector for ProbeCollector {
+            fn name(&self) -> &str {
+                "sweep_install_race_probe"
+            }
+
+            fn add(&mut self, key: &[u8]) {
+                if key.starts_with(b"a") && self.arm_a.load(Ordering::Acquire) {
+                    self.saw_a = true;
+                }
+                if key.starts_with(b"z") && self.arm_z.load(Ordering::Acquire) {
+                    self.saw_z = true;
+                }
+            }
+
+            fn finish_block(&mut self) -> Vec<u8> {
+                if self.saw_a
+                    && let Some((tx, rx)) = self.gate_a.lock().take()
+                {
+                    tx.send(()).unwrap();
+                    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                if self.saw_z
+                    && let Some((tx, rx)) = self.gate_z.lock().take()
+                {
+                    tx.send(()).unwrap();
+                    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+                Vec::new()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let arm_a = Arc::new(AtomicBool::new(false));
+        let arm_z = Arc::new(AtomicBool::new(false));
+        let (a_ready_tx, a_ready_rx) = mpsc::channel();
+        let (a_release_tx, a_release_rx) = mpsc::channel();
+        let (z_ready_tx, z_ready_rx) = mpsc::channel();
+        let (z_release_tx, z_release_rx) = mpsc::channel();
+        let gate_a = Arc::new(Mutex::new(Some((a_ready_tx, a_release_rx))));
+        let gate_z = Arc::new(Mutex::new(Some((z_ready_tx, z_release_rx))));
+
+        let arm_a_cb = Arc::clone(&arm_a);
+        let arm_z_cb = Arc::clone(&arm_z);
+        let gate_a_cb = Arc::clone(&gate_a);
+        let gate_z_cb = Arc::clone(&gate_z);
+        let options = DbOptions {
+            block_property_collectors: vec![Arc::new(move || {
+                Box::new(ProbeCollector {
+                    arm_a: Arc::clone(&arm_a_cb),
+                    arm_z: Arc::clone(&arm_z_cb),
+                    gate_a: Arc::clone(&gate_a_cb),
+                    gate_z: Arc::clone(&gate_z_cb),
+                    saw_a: false,
+                    saw_z: false,
+                })
+            })],
+            ..DbOptions::default()
+        }
+        .with_num_levels(3)
+        .with_lazy_delete_compaction_threshold(1)
+        .with_l0_compaction_trigger(1)
+        .with_l0_slowdown_trigger(usize::MAX)
+        .with_l0_stop_trigger(usize::MAX);
+
+        let db = DB::open(options, dir.path()).unwrap();
+        // Put `z` directly at L2 (num_levels - 1) and move two disjoint files
+        // (`a` and `b`) into L1 so `compact_range([a, c))` merges `input_files_level.len() == 2`
+        // (avoiding a trivial move) and does not claim anything in L2.
+        db.ingest_sorted([(b"z", b"keep_z")]).unwrap();
+        for (k, v) in [
+            (b"a", b"stale-pre-registration-output".as_slice()),
+            (b"b", b"keep_b".as_slice()),
+        ] {
+            db.put(k, v).unwrap();
+            db.flush().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while db.get_property("num-files-at-level0").as_deref() != Some("0") {
+                assert!(Instant::now() < deadline, "L0->L1 move did not finish");
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(db.get_property("num-files-at-level1").as_deref(), Some("2"));
+        assert_eq!(db.get_property("num-files-at-level2").as_deref(), Some("1"));
+
+        arm_a.store(true, Ordering::Release);
+        thread::scope(|scope| {
+            let compact = scope.spawn(|| db.compact_range(Some(b"a"), Some(b"c")));
+            a_ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("concurrent compaction did not reach pause before install");
+
+            let baseline = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+            let starts_before = db.dead_key_sweep.started_sweeps.load(Ordering::Acquire);
+            arm_z.store(true, Ordering::Release);
+            db.lazy_delete(b"a");
+            z_ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("dead-key sweep did not enter L2 rewrite of z");
+
+            // Install `a` (and `b`) into L2 and finish `compact_range` while L2
+            // is still running, before the sweep advances to L1.
+            a_release_tx.send(()).unwrap();
+            compact.join().unwrap().unwrap();
+            assert_eq!(db.get_property("num-files-at-level1").as_deref(), Some("0"));
+            assert_eq!(db.get_property("num-files-at-level2").as_deref(), Some("2"));
+
+            z_release_tx.send(()).unwrap();
+            wait_for_sweep_idle(&db, baseline);
+            let starts = db.dead_key_sweep.started_sweeps.load(Ordering::Acquire);
+            assert!(
+                starts >= starts_before + 2,
+                "expected sweep to re-arm after concurrent L2 install (starts={starts}, starts_before={starts_before})"
+            );
+            assert_eq!(db.get(b"a").unwrap(), None);
+            assert_eq!(db.get(b"b").unwrap().as_deref(), Some(b"keep_b".as_slice()));
+            assert_eq!(db.get(b"z").unwrap().as_deref(), Some(b"keep_z".as_slice()));
+            assert_eq!(
+                db.dead_key_sweep.state.load(Ordering::Acquire),
+                DeadKeySweepState::Idle as u8
+            );
+        });
+    }
+
+    /// Regression: a threshold-triggered sweep that finishes while the key is
+    /// still in the active memtable cannot remove it. The next flush has to
+    /// make the sweep eligible again once it publishes the L0 file; otherwise
+    /// the registration is stranded until an unrelated registration or a
+    /// manual compaction.
+    #[test]
+    fn flush_publication_rearms_dead_key_sweep_for_single_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(lazy_delete_sweep_options(), dir.path()).unwrap();
+        db.put(b"sweep_single", b"value").unwrap();
+        let baseline = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        db.lazy_delete(b"sweep_single");
+        wait_for_sweep_idle(&db, baseline);
+        assert_eq!(
+            db.get(b"sweep_single").unwrap().as_deref(),
+            Some(b"value".as_slice()),
+            "a memtable-only key cannot be swept before it is published"
+        );
+
+        db.flush().unwrap();
+        wait_for_key_absent(&db, b"sweep_single");
+        assert_eq!(db.get(b"sweep_single").unwrap(), None);
+    }
+
+    /// Same re-arm for a batch registration.
+    #[test]
+    fn flush_publication_rearms_dead_key_sweep_for_batch_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(lazy_delete_sweep_options(), dir.path()).unwrap();
+        db.put(b"batch_a", b"a").unwrap();
+        db.put(b"batch_b", b"b").unwrap();
+        let baseline = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        db.lazy_delete_batch([b"batch_a".as_slice(), b"batch_b"]);
+        wait_for_sweep_idle(&db, baseline);
+        assert!(db.get(b"batch_a").unwrap().is_some());
+
+        db.flush().unwrap();
+        wait_for_key_absent(&db, b"batch_a");
+        wait_for_key_absent(&db, b"batch_b");
+    }
+
+    /// A write that rotates the active memtable must re-arm the sweep through
+    /// the resulting flush publication, not through a new registration.
+    #[test]
+    fn write_triggered_rotation_rearms_dead_key_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            lazy_delete_sweep_options()
+                .with_write_buffer_size(4096)
+                .with_max_immutable_memtables(2),
+            dir.path(),
+        )
+        .unwrap();
+        db.put(b"rotated", b"value").unwrap();
+        let baseline = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        db.lazy_delete(b"rotated");
+        wait_for_sweep_idle(&db, baseline);
+
+        // Cross the write buffer with an unregistered filler so the write path
+        // freezes and flushes the memtable that holds the registered key.
+        db.put(b"filler", &[0x77u8; 8192]).unwrap();
+        wait_for_key_absent(&db, b"rotated");
+        assert!(db.get(b"filler").unwrap().is_some());
+    }
+
+    /// Control: with the feature disabled (threshold zero), a flush must not
+    /// arm the sweep; the key stays until an explicit compaction.
+    #[test]
+    fn flush_publication_does_not_rearm_sweep_at_threshold_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            lazy_delete_sweep_options().with_lazy_delete_compaction_threshold(0),
+            dir.path(),
+        )
+        .unwrap();
+        db.put(b"threshold_zero", b"value").unwrap();
+        db.lazy_delete(b"threshold_zero");
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            DeadKeySweepState::Idle as u8
+        );
+
+        db.flush().unwrap();
+        // Give a mis-armed sweep a chance to run before asserting it did not.
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            DeadKeySweepState::Idle as u8,
+            "threshold zero must never arm the sweep"
+        );
+        assert_eq!(
+            db.get(b"threshold_zero").unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+
+        db.compact().unwrap();
+        assert_eq!(db.get(b"threshold_zero").unwrap(), None);
+    }
+
+    /// Control: a positive threshold that the registry has not reached must
+    /// not let a flush start the first full-store sweep. Only a threshold
+    /// that was reached is re-armed after publication.
+    #[test]
+    fn flush_publication_does_not_arm_sweep_below_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            lazy_delete_sweep_options().with_lazy_delete_compaction_threshold(5),
+            dir.path(),
+        )
+        .unwrap();
+        db.put(b"below_threshold", b"value").unwrap();
+        db.lazy_delete(b"below_threshold");
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            DeadKeySweepState::Idle as u8
+        );
+
+        db.flush().unwrap();
+        // Give a mis-armed sweep a chance to run before asserting it did not.
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            DeadKeySweepState::Idle as u8,
+            "a flush must not arm the first sweep below the threshold"
+        );
+        assert_eq!(
+            db.get(b"below_threshold").unwrap().as_deref(),
+            Some(b"value".as_slice()),
+            "a below-threshold registration stays pending until the threshold is reached"
+        );
+
+        // The registration is still live: once the threshold is reached the
+        // normal threshold-triggered sweep applies it.
+        db.lazy_delete_batch([b"a".as_slice(), b"b", b"c", b"d"]);
+        wait_for_key_absent(&db, b"below_threshold");
+    }
+
+    /// Regression: a threshold-triggered request belongs to the registrations
+    /// that crossed the threshold. If those are pruned without emptying the
+    /// registry, the request must not transfer to a registration added later
+    /// below the threshold, or a flush of an unrelated key would run a
+    /// full-store rewrite that removes a key whose own registration never
+    /// reached the threshold.
+    ///
+    /// Organic compaction is disabled, so only an erroneously re-armed sweep
+    /// can remove the on-disk survivor.
+    #[test]
+    fn partially_pruned_threshold_request_does_not_transfer_to_a_later_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            lazy_delete_sweep_options().with_lazy_delete_compaction_threshold(3),
+            dir.path(),
+        )
+        .unwrap();
+        // Only the survivor exists on disk; it is not registered yet.
+        db.put(b"survivor", b"value").unwrap();
+        db.flush().unwrap();
+
+        // Three absent registrations cross the threshold and queue a sweep.
+        let baseline = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        db.lazy_delete(b"a");
+        db.lazy_delete(b"b");
+        db.lazy_delete(b"c");
+        wait_for_sweep_idle(&db, baseline);
+
+        // Prune the first two without emptying the registry: only `c` remains
+        // and `b"c"` still carries the cohort's request.
+        db.compact_range(Some(b"a"), Some(b"c")).unwrap();
+        assert_eq!(db.dead_key_count(), 1);
+
+        // Register the survivor below the threshold; it must not inherit the
+        // earlier crossing's request.
+        db.lazy_delete(b"survivor");
+        assert_eq!(db.dead_key_count(), 2);
+
+        // Pruning `c` leaves only the below-threshold survivor registration.
+        db.compact_range(Some(b"c"), Some(b"d")).unwrap();
+        assert_eq!(db.dead_key_count(), 1);
+
+        // A flush that publishes an unrelated key must not re-arm the spent
+        // request. Give a mis-armed sweep time to run before asserting.
+        db.put(b"unrelated", b"z").unwrap();
+        db.flush().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            db.get(b"survivor").unwrap().as_deref(),
+            Some(b"value".as_slice()),
+            "a threshold request paid by pruned registrations must not remove the survivor"
+        );
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            DeadKeySweepState::Idle as u8
+        );
+    }
+
+    #[test]
+    fn snapshot_deferred_sweep_is_cancelled_when_owed_cohort_is_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            lazy_delete_sweep_options().with_lazy_delete_compaction_threshold(3),
+            dir.path(),
+        )
+        .unwrap();
+        db.put(b"d", b"value").unwrap();
+        db.flush().unwrap();
+        let baseline = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        db.lazy_delete_batch([b"a", b"b", b"c"]);
+        wait_for_sweep_idle(&db, baseline);
+        db.compact_range(Some(b"a"), Some(b"c")).unwrap();
+        db.lazy_delete(b"d");
+        let snapshot = db.arc_snapshot();
+        db.put(b"z", b"value").unwrap();
+        db.flush().unwrap();
+        assert_eq!(db.dead_key_count(), 1);
+        assert!(!db.dead_key_sweep.is_owed());
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            DeadKeySweepState::Idle as u8
+        );
+        let starts = db.dead_key_sweep.started_sweeps.load(Ordering::Acquire);
+        drop(snapshot);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            db.dead_key_sweep.started_sweeps.load(Ordering::Acquire),
+            starts
+        );
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            DeadKeySweepState::Idle as u8
+        );
+        assert_eq!(db.get(b"d").unwrap().as_deref(), Some(b"value".as_slice()));
+    }
+
+    #[test]
+    fn surviving_arc_snapshot_does_not_retain_dead_key_cohort() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            lazy_delete_sweep_options().with_lazy_delete_compaction_threshold(1),
+            dir.path(),
+        )
+        .unwrap();
+        let snapshot = db.arc_snapshot();
+        let scheduler = Arc::downgrade(&db.dead_key_sweep);
+        let keys: Vec<Vec<u8>> = (0u32..1024)
+            .map(|i| {
+                let mut key = vec![0u8; 1024];
+                key[..4].copy_from_slice(&i.to_le_bytes());
+                key
+            })
+            .collect();
+        db.lazy_delete_batch(&keys);
+        assert_eq!(db.dead_key_sweep.owed.lock().len(), keys.len());
+        drop(db);
+        assert!(
+            scheduler.upgrade().is_none(),
+            "snapshot retained the scheduler"
+        );
+        drop(snapshot);
+    }
+
+    #[test]
+    fn close_releases_scheduler_cohort_but_preserves_registration_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            lazy_delete_sweep_options().with_lazy_delete_compaction_threshold(1),
+            dir.path(),
+        )
+        .unwrap();
+        let snapshot = db.arc_snapshot();
+        let keys: Vec<Vec<u8>> = (0u32..1024)
+            .map(|i| {
+                let mut key = vec![0u8; 1024];
+                key[..4].copy_from_slice(&i.to_le_bytes());
+                key
+            })
+            .collect();
+        db.lazy_delete_batch(&keys);
+        assert_eq!(db.dead_key_sweep.owed.lock().len(), keys.len());
+        db.close().unwrap();
+        assert!(db.dead_key_sweep.owed.lock().is_empty());
+        assert_eq!(db.dead_key_count(), keys.len());
+        drop(snapshot);
+    }
+
+    /// Regression: a batch registered while the registry is already above the
+    /// threshold must not clone the whole live registry into the owed cohort
+    /// on every call. The cohort already contains every live registration, so
+    /// re-adding them is pure allocation churn; only the batch's new keys join
+    /// the cohort.
+    #[test]
+    fn batch_registration_above_threshold_does_not_reclone_the_cohort() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(lazy_delete_sweep_options(), dir.path()).unwrap();
+        // Keep the background sweep from pruning the registrations while the
+        // cohort is being measured.
+        stop_background_workers(&db);
+        let keys: Vec<Vec<u8>> = (0..1024)
+            .map(|i| {
+                let mut key = format!("key{i:05}").into_bytes();
+                key.resize(256, b'x');
+                key
+            })
+            .collect();
+        db.lazy_delete_batch(keys.iter());
+        assert_eq!(db.dead_key_count(), 1024);
+        let ((), allocations) = crate::test_alloc::count_allocated(|| {
+            db.lazy_delete_batch([b"probe_a".as_slice(), b"probe_b".as_slice()]);
+        });
+        assert!(
+            allocations < 32 * 1024,
+            "a two-key batch above the threshold allocated {allocations} bytes; \
+             the whole registry was cloned into the owed cohort"
+        );
+        assert_eq!(db.dead_key_count(), 1026);
+    }
+
+    /// Regression: a two-key batch registered while a large registry is
+    /// already at the threshold must visit only its own keys while marking the
+    /// owed cohort. Rescanning every registration under the registry write
+    /// lock makes repeated small batches quadratic in the registry size.
+    #[test]
+    fn batch_registration_above_threshold_does_not_rescan_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(lazy_delete_sweep_options(), dir.path()).unwrap();
+        stop_background_workers(&db);
+        let keys: Vec<Vec<u8>> = (0..1024)
+            .map(|i| {
+                let mut key = format!("key{i:05}").into_bytes();
+                key.resize(256, b'x');
+                key
+            })
+            .collect();
+        db.lazy_delete_batch(keys.iter());
+        assert_eq!(db.dead_key_count(), 1024);
+        let examined = db.dead_key_sweep.cohort_examined.load(Ordering::Relaxed);
+        db.lazy_delete_batch([b"probe_a".as_slice(), b"probe_b".as_slice()]);
+        let rescanned = db.dead_key_sweep.cohort_examined.load(Ordering::Relaxed) - examined;
+        assert!(
+            rescanned <= 8,
+            "a two-key batch above the threshold examined {rescanned} cohort keys; \
+             only its own keys should be marked"
+        );
+        assert_eq!(db.dead_key_count(), 1026);
+    }
+
+    /// Regression: the flush re-arm decision must read the owed cohort while
+    /// holding the registry read lock. The test holds the cohort mutex, so a
+    /// decision that reads the cohort before acquiring the registry lock
+    /// blocks without holding that lock, while a decision that takes the
+    /// registry lock first blocks inside it. `try_write` observes the
+    /// difference: it fails only while the decision holds the read guard.
+    #[test]
+    fn flush_rearm_reads_registry_and_request_under_one_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            lazy_delete_sweep_options().with_lazy_delete_compaction_threshold(5),
+            dir.path(),
+        )
+        .unwrap();
+        stop_background_workers(&db);
+        {
+            // Simulate an owed cohort left by an earlier threshold crossing.
+            // The registry and the cohort are mutated under one write guard,
+            // as production registration does.
+            let mut set = db.dead_keys.write();
+            set.insert(b"owed".to_vec());
+            db.dead_key_sweep.mark_owed(b"owed");
+        }
+
+        let owed = db.dead_key_sweep.owed.lock();
+        let decision_dead_keys = Arc::clone(&db.dead_keys);
+        let decision_scheduler = Arc::clone(&db.dead_key_sweep);
+        let decision = thread::spawn(move || {
+            super::flush::rearm_dead_key_sweep(&decision_dead_keys, &decision_scheduler)
+        });
+
+        // Wait until the decision holds the registry read lock while blocked
+        // on the cohort mutex we hold. A decision that reads the cohort first
+        // never blocks here holding the registry lock, so `try_write` keeps
+        // succeeding until the deadline.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if db.dead_keys.try_write().is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rearm read the owed cohort before acquiring the registry lock"
+            );
+            thread::yield_now();
+        }
+        drop(owed);
+        assert!(
+            decision.join().unwrap(),
+            "an owed registration that is still live must re-arm"
+        );
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            DeadKeySweepState::Pending as u8
+        );
+    }
+
+    /// Regression: a threshold request cleared together with the registry must
+    /// not pair with a fresh below-threshold registration. The decision thread
+    /// is paused at the very top of `rearm_dead_key_sweep` (a test-only
+    /// rendezvous before any read). The mutator then clears the registry and
+    /// the cohort and installs the fresh key, and *finishes* before the
+    /// decision is released. A decision that cached the owed state before this
+    /// point therefore re-arms from the stale value; reading the registry and
+    /// the cohort together under the lock observes the clear.
+    #[test]
+    fn flush_rearm_ignores_a_completed_clear_and_below_threshold_registration() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            lazy_delete_sweep_options().with_lazy_delete_compaction_threshold(5),
+            dir.path(),
+        )
+        .unwrap();
+        // Simulate an owed cohort left by an earlier threshold crossing.
+        {
+            let mut set = db.dead_keys.write();
+            set.insert(b"owed".to_vec());
+            db.dead_key_sweep.mark_owed(b"owed");
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *db.dead_key_sweep.before_rearm_decision.lock() = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+
+        let dead_keys = Arc::clone(&db.dead_keys);
+        let scheduler = Arc::clone(&db.dead_key_sweep);
+        let (go_tx, go_rx) = mpsc::channel();
+        let (cleared_tx, cleared_rx) = mpsc::channel();
+        let mutator = thread::spawn(move || {
+            go_rx.recv().unwrap();
+            let mut set = dead_keys.write();
+            set.clear();
+            scheduler.clear_request();
+            set.insert(b"fresh".to_vec());
+            drop(set);
+            cleared_tx.send(()).unwrap();
+        });
+
+        let decision_dead_keys = Arc::clone(&db.dead_keys);
+        let decision_scheduler = Arc::clone(&db.dead_key_sweep);
+        let (decision_tx, decision_rx) = mpsc::channel();
+        let decision = thread::spawn(move || {
+            decision_tx
+                .send(super::flush::rearm_dead_key_sweep(
+                    &decision_dead_keys,
+                    &decision_scheduler,
+                ))
+                .unwrap();
+        });
+        // The decision has entered the decision path: a read placed above the
+        // rendezvous would see the stale cohort.
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Let the mutator win the state entirely before the decision reads it.
+        go_tx.send(()).unwrap();
+        cleared_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        release_tx.send(()).unwrap();
+
+        assert!(
+            !decision_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "a cleared request followed by a below-threshold registration must not re-arm"
+        );
+        mutator.join().unwrap();
+        decision.join().unwrap();
+        assert_eq!(db.dead_key_count(), 1);
+    }
+
+    /// Control: a live snapshot defers the flush re-arm until it is released.
+    #[test]
+    fn live_snapshot_defers_flush_rearm_until_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(lazy_delete_sweep_options(), dir.path()).unwrap();
+        db.put(b"snap_key", b"value").unwrap();
+        let baseline = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        db.lazy_delete(b"snap_key");
+        // The pass that ran before publication cannot see the active memtable,
+        // so it finishes Idle with the registration still owed. Open the
+        // snapshot only after that pass settles: the flush alone must then
+        // arm the deferred sweep.
+        wait_for_sweep_idle(&db, baseline);
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            DeadKeySweepState::Idle as u8,
+            "an unpublished key must leave the sweep idle"
+        );
+        let snapshot = db.snapshot();
+
+        db.flush().unwrap();
+        assert_eq!(
+            db.dead_key_sweep.state.load(Ordering::Acquire),
+            DeadKeySweepState::Pending as u8,
+            "a live snapshot must leave the flush re-arm pending"
+        );
+        assert_eq!(
+            db.get(b"snap_key").unwrap().as_deref(),
+            Some(b"value".as_slice()),
+            "the sweep must not rewrite while the snapshot is live"
+        );
+        drop(snapshot);
+        wait_for_key_absent(&db, b"snap_key");
     }
 
     /// `sync: true` must fsync the WAL before acknowledging, so a failed
@@ -7211,6 +8402,11 @@ mod tests {
         db.put(b"k", b"v").unwrap();
         let frozen = db.freeze_memtable().unwrap();
         // The pass has seen the in-flight flush and skipped L0.
+        {
+            let mut keys = db.dead_keys.write();
+            keys.insert(b"k".to_vec());
+            db.dead_key_sweep.mark_owed(b"k");
+        }
         db.dead_key_sweep.queue();
         assert!(db.dead_key_sweep.try_start());
         *db.read.compaction_notify.0.lock() = false;
@@ -7411,6 +8607,126 @@ mod tests {
             0,
             "every still-absent registration must still be pruned"
         );
+    }
+
+    /// Regression: the settled-key absence probe must not materialize the
+    /// value it is only checking for existence. The `Vec<u8>` projection used
+    /// to copy each visible value into a fresh allocation, so a single wide
+    /// registration made every flush/compaction-driven prune allocate its
+    /// full size. `contains_key_with_options` projects `usize` instead.
+    #[test]
+    fn prune_settled_dead_keys_checks_existence_without_copying_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_test_db(dir.path());
+        let wide = vec![0xabu8; 1 << 20];
+        // A visible wide value that must be retained, and a matched wide
+        // value that is present but never registered: the probe must not copy
+        // either one into a fresh allocation.
+        db.put(b"wide_visible", &wide).unwrap();
+        db.put(b"wide_control", &wide).unwrap();
+        db.lazy_delete(b"settled_gone");
+        // Prime the read path before measuring the probe itself.
+        assert!(db.contains_key(b"wide_visible").unwrap());
+        assert!(db.contains_key(b"wide_control").unwrap());
+
+        // Matched unregistered control: the same prune scans one absent
+        // registration (`settled_gone`) while the wide, unregistered
+        // `wide_control` value sits in the store untouched.
+        let ((), control_alloc) =
+            crate::test_alloc::count_allocated(|| db.prune_settled_dead_keys(None, None, None));
+        assert_eq!(db.dead_key_count(), 0);
+        assert!(db.contains_key(b"wide_control").unwrap());
+
+        // Register the visible key alongside the absent one so the measured
+        // probe has two candidates: a wrong-key removal would leave the same
+        // count of one and only the membership assertions below distinguish it.
+        db.lazy_delete(b"wide_visible");
+        db.lazy_delete(b"settled_gone");
+        let ((), probe_alloc) =
+            crate::test_alloc::count_allocated(|| db.prune_settled_dead_keys(None, None, None));
+        assert!(
+            control_alloc < 64 * 1024,
+            "control allocated {control_alloc} bytes"
+        );
+        assert!(
+            probe_alloc < 64 * 1024,
+            "probe allocated {probe_alloc} bytes"
+        );
+        assert!(
+            probe_alloc < control_alloc + 64 * 1024,
+            "existence probe allocated {probe_alloc} bytes against a \
+             {control_alloc}-byte matched control; a visible value was copied"
+        );
+        // Registry membership, not just the count: the visible key's
+        // registration must survive and the settled one must be gone.
+        let registry = db.dead_keys.read();
+        assert!(registry.contains(b"wide_visible".as_slice()));
+        assert!(!registry.contains(b"settled_gone".as_slice()));
+        drop(registry);
+        assert_eq!(
+            db.dead_key_count(),
+            1,
+            "the visible registration must be retained and the settled one removed"
+        );
+        assert!(db.contains_key(b"wide_visible").unwrap());
+        assert!(!db.contains_key(b"settled_gone").unwrap());
+    }
+
+    /// Regression: the chunked write-barrier re-confirmation must also only
+    /// test existence. Land a wide rewrite in the probe/re-confirm window via
+    /// `PRUNE_SETTLED_RACE_HOOK` and assert the registration survives without
+    /// a value-sized allocation.
+    #[test]
+    fn prune_settled_dead_keys_reconfirms_without_copying_rewritten_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_test_db(dir.path());
+        let wide = vec![0xcdu8; 1 << 20];
+        db.lazy_delete(b"race_wide");
+        assert_eq!(db.dead_key_count(), 1);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (written_tx, written_rx) = std::sync::mpsc::channel::<()>();
+        PRUNE_SETTLED_RACE_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                started_tx.send(()).unwrap();
+                written_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            }));
+        });
+
+        // Spawn the writer before counting so thread creation is not measured;
+        // the wide value lives in the active memtable, so the only value-sized
+        // work left is the existence projection itself.
+        let rewritten = wide.clone();
+        thread::scope(|scope| {
+            let writer_db = &db;
+            let writer = scope.spawn(move || {
+                started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                writer_db.put(b"race_wide", &rewritten).unwrap();
+                written_tx.send(()).unwrap();
+            });
+            let ((), reconfirm_alloc) =
+                crate::test_alloc::count_allocated(|| db.prune_settled_dead_keys(None, None, None));
+            assert!(
+                reconfirm_alloc < 64 * 1024,
+                "re-confirmation allocated {reconfirm_alloc} bytes; the rewritten value was copied"
+            );
+            writer.join().unwrap();
+        });
+
+        assert_eq!(
+            db.dead_key_count(),
+            1,
+            "a value rewritten inside the probe window must keep its registration"
+        );
+        assert_eq!(
+            db.get(b"race_wide").unwrap().as_deref(),
+            Some(wide.as_slice())
+        );
+        // A later compaction still applies the active registration.
+        db.flush().unwrap();
+        db.compact().unwrap();
+        assert_eq!(db.get(b"race_wide").unwrap(), None);
+        assert_eq!(db.dead_key_count(), 0);
     }
 
     #[test]
@@ -7852,9 +9168,17 @@ mod tests {
 
     #[test]
     fn test_close_serializes_with_compact_range() {
-        // compact_range holds write_queue across flush+install. Concurrent close
-        // must either wait for that barrier before detaching LOCK or reject the
-        // range job via check_usable — never both detach and let install finish.
+        // compact_range holds a maintenance guard for its whole call. Inside
+        // flush_generation's freeze/submit handoff it acquires `write_queue`
+        // briefly to claim write leadership, drops that guard before
+        // submit_active, and releases write leadership before flush_queue.wait
+        // and the range install. It reacquires `write_queue` per chunk in the
+        // final settled-dead-key pruning pass, never across the range install.
+        // close() serializes through `maintenance.closing`: it waits for this
+        // guard to drop before detaching LOCK. A later compact_range is
+        // rejected at entry by check_writable (lifecycle is no longer OPEN)
+        // before it even reaches begin_maintenance. The run must never detach
+        // LOCK while an install is still in flight.
         let dir = tempfile::tempdir().unwrap();
         let opts = DbOptions {
             create_if_missing: true,
@@ -7941,6 +9265,34 @@ mod tests {
         fn is_noop(&self) -> bool {
             false
         }
+    }
+
+    #[test]
+    fn sweep_revisits_deeper_levels_after_waiting_for_l0_claim() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let options = lazy_delete_sweep_options()
+            .with_num_levels(2)
+            .with_compaction_filter(Some(Arc::new(GateFilter {
+                entered: Mutex::new(Some(entered_tx)),
+                release: Mutex::new(Some(release_rx)),
+            })));
+        let db = Arc::new(DB::open(options, dir.path()).unwrap());
+        db.put(b"key", b"value").unwrap();
+        db.flush_generation().unwrap();
+        let worker_db = Arc::clone(&db);
+        let worker = thread::spawn(move || worker_db.drain_l0(L0Drain::WaitForClaims).unwrap());
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let baseline = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        db.lazy_delete(b"key");
+        wait_for_compaction_worker(|| db.compacting_files.waiters.load(Ordering::Acquire) > 0);
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        wait_for_sweep_idle(&db, baseline);
+        assert_eq!(db.get(b"key").unwrap(), None);
     }
 
     #[test]
@@ -9427,6 +10779,9 @@ mod tests {
             store: Arc<Mutex<Weak<DB>>>,
             upgraded_tx: Mutex<Option<mpsc::Sender<()>>>,
             release_rx: Mutex<Option<mpsc::Receiver<()>>>,
+            lock_held_during_work: Arc<AtomicBool>,
+            storage_path: PathBuf,
+            crash: bool,
         }
         impl CompactionFilter for SubcompactionDropFilter {
             fn filter(
@@ -9442,9 +10797,34 @@ mod tests {
                     assert!(db.get(key).unwrap().is_some());
                     self.upgraded_tx.lock().take().unwrap().send(()).unwrap();
                     rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                    // Dropping `db` here runs `DB::drop` on a scoped subcompaction
-                    // worker while the parent compaction worker waits in `thread::scope`.
-                    drop(db);
+                    // Consuming the final DB handle here tears down on a scoped
+                    // subcompaction worker while the parent compaction worker
+                    // waits in `thread::scope`. Ordinary `DB::drop` and crash
+                    // teardown must both defer resource release instead of
+                    // joining themselves.
+                    if self.crash {
+                        let db = Arc::try_unwrap(db)
+                            .unwrap_or_else(|_| panic!("callback must hold the final DB handle"));
+                        db.simulate_crash();
+                    } else {
+                        drop(db);
+                    }
+                    // Even after teardown started on the subcompaction worker,
+                    // `LOCK` must stay held while workers are still live.
+                    #[cfg(unix)]
+                    {
+                        let probe = DB::open(
+                            DbOptions::default()
+                                .with_num_levels(3)
+                                .with_max_subcompactions(2)
+                                .with_max_bytes_for_level_base(128),
+                            &self.storage_path,
+                        );
+                        self.lock_held_during_work
+                            .store(probe.is_err(), Ordering::Release);
+                    }
+                    #[cfg(not(unix))]
+                    self.lock_held_during_work.store(true, Ordering::Release);
                 }
                 CompactionFilterDecision::Keep
             }
@@ -9453,41 +10833,153 @@ mod tests {
             }
         }
 
+        fn run(crash: bool) {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(Mutex::new(Weak::new()));
+            let (upgraded_tx, upgraded_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let lock_held = Arc::new(AtomicBool::new(false));
+            let opts = DbOptions::default()
+                .with_num_levels(3)
+                .with_l0_compaction_trigger(1)
+                .with_max_subcompactions(2)
+                .with_max_bytes_for_level_base(128)
+                .with_compaction_filter(Some(Arc::new(SubcompactionDropFilter {
+                    store: Arc::clone(&store),
+                    upgraded_tx: Mutex::new(Some(upgraded_tx)),
+                    release_rx: Mutex::new(Some(release_rx)),
+                    lock_held_during_work: Arc::clone(&lock_held),
+                    storage_path: dir.path().to_path_buf(),
+                    crash,
+                })));
+            let db = Arc::new(DB::open(opts, dir.path()).unwrap());
+            *store.lock() = Arc::downgrade(&db);
+            let lifecycle = Arc::clone(&db.worker_lifecycle);
+
+            // Two disjoint L2 files give `compute_split_points` an interior split,
+            // forcing `execute_compaction_io` onto the `thread::scope` parallel path
+            // once an overlapping L1 file pushes L1 over its 128-byte budget.
+            assert_eq!(db.ingest_sorted([(b"a0", b"1"), (b"m0", b"2")]).unwrap(), 2);
+            let reopen_opts = DbOptions::default()
+                .with_num_levels(3)
+                .with_max_subcompactions(2)
+                .with_max_bytes_for_level_base(128);
+            assert_eq!(db.ingest_sorted([(b"n0", b"3"), (b"z0", b"4")]).unwrap(), 2);
+            db.put(b"b0", &[b'x'; 256]).unwrap();
+            db.put(b"y0", &[b'y'; 256]).unwrap();
+            db.flush().unwrap();
+
+            upgraded_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("parallel subcompaction never entered filter callback");
+            drop(db);
+            release_tx.send(()).unwrap();
+
+            let (done_tx, done_rx) = mpsc::channel();
+            let waiter = thread::spawn(move || {
+                lifecycle.wait_until_stopped();
+                done_tx.send(()).unwrap();
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("workers deadlocked after subcompaction callback dropped final Arc<DB>");
+            waiter.join().unwrap();
+            assert!(
+                lock_held.load(Ordering::Acquire),
+                "LOCK must remain held until worker teardown completes"
+            );
+
+            let reopened = DB::open(reopen_opts, dir.path()).unwrap();
+            assert_eq!(
+                reopened.get(b"b0").unwrap().as_deref(),
+                Some(&[b'x'; 256][..])
+            );
+            assert_eq!(
+                reopened.get(b"y0").unwrap().as_deref(),
+                Some(&[b'y'; 256][..])
+            );
+            reopened.close().unwrap();
+        }
+
+        // Ordinary `DB::drop` and crash teardown from the same starting state.
+        run(false);
+        run(true);
+    }
+
+    /// Regression: a callback-initiated crash can begin while the flush worker
+    /// is between a shutdown check and standby publication. The unused
+    /// 0-byte standby WAL must survive on disk for recovery; neither the
+    /// resuming worker nor the deferred crash teardown may unlink it.
+    fn crash_teardown_keeps_the_standby_wal(late: bool) {
+        use std::sync::mpsc;
+
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(Mutex::new(Weak::new()));
-        let (upgraded_tx, upgraded_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let opts = DbOptions::default()
-            .with_num_levels(3)
-            .with_l0_compaction_trigger(1)
-            .with_max_subcompactions(2)
-            .with_max_bytes_for_level_base(128)
-            .with_compaction_filter(Some(Arc::new(SubcompactionDropFilter {
-                store: Arc::clone(&store),
-                upgraded_tx: Mutex::new(Some(upgraded_tx)),
-                release_rx: Mutex::new(Some(release_rx)),
-            })));
-        let db = Arc::new(DB::open(opts, dir.path()).unwrap());
-        *store.lock() = Arc::downgrade(&db);
+        let db = Arc::new(
+            DB::open(
+                DbOptions::default().with_write_buffer_size(8 << 10),
+                dir.path(),
+            )
+            .unwrap(),
+        );
+        let active_wal = db.inner.lock().wal_number;
         let lifecycle = Arc::clone(&db.worker_lifecycle);
+        let builds = Arc::clone(&db.read.builds);
 
-        // Two disjoint L2 files give `compute_split_points` an interior split,
-        // forcing `execute_compaction_io` onto the `thread::scope` parallel path
-        // once an overlapping L1 file pushes L1 over its 128-byte budget.
-        assert_eq!(db.ingest_sorted([(b"a0", b"1"), (b"m0", b"2")]).unwrap(), 2);
-        let reopen_opts = DbOptions::default()
-            .with_num_levels(3)
-            .with_max_subcompactions(2)
-            .with_max_bytes_for_level_base(128);
-        assert_eq!(db.ingest_sorted([(b"n0", b"3"), (b"z0", b"4")]).unwrap(), 2);
-        db.put(b"b0", &[b'x'; 256]).unwrap();
-        db.put(b"y0", &[b'y'; 256]).unwrap();
-        db.flush().unwrap();
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let pause = move || {
+            paused_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        };
+        if late {
+            // After the final shutdown/crash re-check: the worker still
+            // publishes, so the deferred crash teardown must abandon the slot
+            // instead of unlinking it.
+            db.flush_queue.on_before_publish_standby_slot(pause);
+        } else {
+            db.flush_queue.on_before_publish_standby(pause);
+        }
 
-        upgraded_rx
+        // Cross half of the write buffer without filling it: the flush worker
+        // creates a 0-byte standby WAL and pauses before publishing the slot.
+        db.put_with_options(
+            &WriteOptions::default().with_durability(DurabilityMode::WalSync),
+            b"durable",
+            &[b'x'; 4500],
+        )
+        .unwrap();
+        paused_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("parallel subcompaction never entered filter callback");
-        drop(db);
+            .expect("flush worker never reached standby publication");
+
+        let standby_path = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .find(|path| {
+                path.extension().and_then(|ext| ext.to_str()) == Some("wal")
+                    && path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .and_then(|stem| stem.parse::<u64>().ok())
+                        .is_some_and(|number| number > active_wal)
+            })
+            .expect("the standby WAL was not created");
+        assert_eq!(fs::metadata(&standby_path).unwrap().len(), 0);
+
+        // Consume the final DB handle on a thread registered as an SST build
+        // callback, so `simulate_crash` defers teardown to the last worker
+        // exit instead of joining itself.
+        let (crashed_tx, crashed_rx) = mpsc::channel();
+        let crash = thread::spawn(move || {
+            let _build = builds.enter();
+            let db = Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("the callback must hold the final DB handle"));
+            db.simulate_crash();
+            crashed_tx.send(()).unwrap();
+        });
+        crashed_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("simulate_crash did not return");
         release_tx.send(()).unwrap();
 
         let (done_tx, done_rx) = mpsc::channel();
@@ -9497,17 +10989,143 @@ mod tests {
         });
         done_rx
             .recv_timeout(Duration::from_secs(10))
-            .expect("workers deadlocked after subcompaction callback dropped final Arc<DB>");
+            .expect("crash teardown did not complete");
         waiter.join().unwrap();
+        crash.join().unwrap();
 
-        let reopened = DB::open(reopen_opts, dir.path()).unwrap();
-        assert_eq!(
-            reopened.get(b"b0").unwrap().as_deref(),
-            Some(&[b'x'; 256][..])
+        assert!(
+            standby_path.is_file(),
+            "a crash must leave the unused standby WAL on disk for recovery"
         );
+        assert_eq!(fs::metadata(&standby_path).unwrap().len(), 0);
+
+        // Recovery observes the durable write and unlinks the 0-byte orphan.
+        let reopened = DB::open(
+            DbOptions::default().with_write_buffer_size(8 << 10),
+            dir.path(),
+        )
+        .unwrap();
         assert_eq!(
-            reopened.get(b"y0").unwrap().as_deref(),
-            Some(&[b'y'; 256][..])
+            reopened.get(b"durable").unwrap().as_deref(),
+            Some(&[b'x'; 4500][..])
+        );
+        assert!(
+            !standby_path.exists(),
+            "writable recovery must unlink the unused 0-byte standby WAL"
+        );
+        reopened.close().unwrap();
+    }
+
+    #[test]
+    fn crash_teardown_from_callback_keeps_the_standby_wal_for_recovery() {
+        crash_teardown_keeps_the_standby_wal(false);
+    }
+
+    /// The crash begins after the worker's final shutdown/crash re-check, so
+    /// the worker still publishes the slot. Only the deferred crash teardown
+    /// can keep that published standby WAL on disk.
+    #[test]
+    fn crash_teardown_after_the_standby_recheck_keeps_the_standby_wal() {
+        crash_teardown_keeps_the_standby_wal(true);
+    }
+
+    /// Regression: the crash can also begin after the final re-check when the
+    /// resuming worker discards the standby instead of publishing it (a
+    /// concurrent rotation already advanced the WAL number past the standby).
+    /// The discard branch must re-read crash mode rather than trust the cached
+    /// value, or it unlinks the 0-byte file recovery expects.
+    #[test]
+    fn crash_teardown_discarding_a_stale_standby_keeps_the_standby_wal() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(
+            DB::open(
+                DbOptions::default().with_write_buffer_size(8 << 10),
+                dir.path(),
+            )
+            .unwrap(),
+        );
+        let active_wal = db.inner.lock().wal_number;
+        let lifecycle = Arc::clone(&db.worker_lifecycle);
+        let builds = Arc::clone(&db.read.builds);
+        let inner = Arc::clone(&db.inner);
+
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        // Make the new standby stale after the final re-check, then pause at
+        // the actual discard boundary, after entering the discard branch.
+        db.flush_queue.on_before_publish_standby_slot(move || {
+            inner.lock().wal_number = u64::MAX;
+        });
+        db.flush_queue.on_before_discard_standby(move || {
+            paused_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        });
+
+        db.put_with_options(
+            &WriteOptions::default().with_durability(DurabilityMode::WalSync),
+            b"durable",
+            &[b'x'; 4500],
+        )
+        .unwrap();
+        paused_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("flush worker never reached standby publication");
+
+        let standby_path = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .find(|path| {
+                path.extension().and_then(|ext| ext.to_str()) == Some("wal")
+                    && path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .and_then(|stem| stem.parse::<u64>().ok())
+                        .is_some_and(|number| number > active_wal)
+            })
+            .expect("the standby WAL was not created");
+        assert_eq!(fs::metadata(&standby_path).unwrap().len(), 0);
+
+        let (crashed_tx, crashed_rx) = mpsc::channel();
+        let crash = thread::spawn(move || {
+            let _build = builds.enter();
+            let db = Arc::try_unwrap(db)
+                .unwrap_or_else(|_| panic!("the callback must hold the final DB handle"));
+            db.simulate_crash();
+            crashed_tx.send(()).unwrap();
+        });
+        crashed_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("simulate_crash did not return");
+        release_tx.send(()).unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            lifecycle.wait_until_stopped();
+            done_tx.send(()).unwrap();
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("crash teardown did not complete");
+        waiter.join().unwrap();
+        crash.join().unwrap();
+
+        assert!(
+            standby_path.is_file(),
+            "a crash must leave the discarded standby WAL on disk for recovery"
+        );
+        assert_eq!(fs::metadata(&standby_path).unwrap().len(), 0);
+
+        // Recovery still sees the durable write and cleans up the orphan.
+        let reopened = DB::open(
+            DbOptions::default().with_write_buffer_size(8 << 10),
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(
+            reopened.get(b"durable").unwrap().as_deref(),
+            Some(&[b'x'; 4500][..])
         );
         reopened.close().unwrap();
     }
@@ -10336,6 +11954,7 @@ mod tests {
                     [l0_num],
                     &db.l0_file_count,
                     &db.read.super_version,
+                    None,
                 )
                 .is_none()
             );

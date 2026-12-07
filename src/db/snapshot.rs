@@ -137,7 +137,7 @@ struct SnapshotLease {
     db_id: u64,
     reader: Weak<ReadState>,
     snapshots: Arc<SnapshotList>,
-    sweep: Arc<DeadKeySweepScheduler>,
+    sweep: Weak<DeadKeySweepScheduler>,
 }
 
 impl Drop for SnapshotLease {
@@ -145,7 +145,8 @@ impl Drop for SnapshotLease {
         self.snapshots.release(self.seq);
         if let Some(reader) = self.reader.upgrade()
             && reader.is_open()
-            && self.sweep.retry_after_snapshot_release()
+            && let Some(sweep) = self.sweep.upgrade()
+            && sweep.retry_after_snapshot_release()
         {
             reader.signal_compaction();
         }
@@ -169,7 +170,7 @@ impl ArcSnapshot {
             db_id: db.read.db_id,
             reader: Arc::downgrade(&db.read),
             snapshots: db.snapshot_list.clone(),
-            sweep: db.dead_key_sweep.clone(),
+            sweep: Arc::downgrade(&db.dead_key_sweep),
         }))
     }
 

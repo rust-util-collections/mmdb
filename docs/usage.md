@@ -214,7 +214,21 @@ cross-level passes as an empty begin. A positive
 `lazy_delete` and `lazy_delete_batch` register keys in memory for removal by
 a later compaction. A registered key can remain readable until the rewrite,
 and restarting loses pending registrations. Use a point or range delete for a
-deletion that must be visible when the call returns. [Compaction and snapshots](architecture/compaction.md)
+deletion that must be visible when the call returns. Both methods are infallible
+and return without publishing anything when the handle is read-only, closing, or
+already closed; when the handle is open and writable at entry,
+`lazy_delete_batch` consumes its iterator before admission, so an iterator may
+close or read the same handle (an already read-only or non-open handle returns
+without consuming it). A positive `lazy_delete_compaction_threshold` schedules
+a full-store sweep once registrations reach it; the request covers the
+registrations live at that crossing, and a registration added while the registry
+is still at or above the threshold joins it. The request is forgotten once every
+owed registration has been pruned, so a registration added later below the
+threshold does not inherit it. While the request is still owed, a flush or
+sorted ingestion that publishes an SST re-arms the sweep. Closing the handle
+does not wait for an owed sweep, so a pending registration is not guaranteed
+to be applied before `close` returns.
+[Compaction and snapshots](architecture/compaction.md)
 
 ### Measuring storage and memory
 
