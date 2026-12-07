@@ -48,6 +48,18 @@ fn disk_reads() -> u64 {
         .unwrap()
 }
 
+// Match the Python driver's device-name grammar in
+// docs/benchmarks/four-host/retest_storage.py:
+// re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", name)
+fn valid_device_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    match bytes.next() {
+        Some(first) if first.is_ascii_alphanumeric() || first == b'_' || first == b'-' => {}
+        _ => return false,
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 // Linux whole-device sectors are supplementary evidence. On ZFS the process
 // counter alone can also rise on ARC hits.
 fn device_read_sectors() -> Option<u64> {
@@ -57,8 +69,8 @@ fn device_read_sectors() -> Option<u64> {
             .split(',')
             .map(|name| {
                 assert!(
-                    !name.is_empty()
-                        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    valid_device_name(name),
+                    "invalid Linux block-device name {name:?}"
                 );
                 let stats = fs::read_to_string(format!("/sys/class/block/{name}/stat")).unwrap();
                 stats
@@ -240,5 +252,40 @@ fn main() {
             wal_child(Path::new(&args[4]), mode, args[3].parse().unwrap());
         }
         _ => panic!("expected sst or wal"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_device_name;
+
+    #[test]
+    fn device_name_matches_driver_grammar() {
+        // Expected values are the Python driver's own verdicts for
+        // re.fullmatch(DEVICE_NAME, name) in
+        // docs/benchmarks/four-host/retest_storage.py. The four-host
+        // test_analysis.py suite re-evaluates this same table against that
+        // expression, so a drift in either grammar is caught.
+        let cases = [
+            ("sda", true),
+            ("nvme0n1", true),
+            ("nvme0n1p1", true),
+            ("dm-0", true),
+            ("md_raid", true),
+            ("_dm-0", true),
+            ("-sda", true),
+            ("sda.1", true),
+            ("sda_1.2", true),
+            ("disk-1.part_2", true),
+            ("sda..1", true),
+            ("", false),
+            (".sda", false),
+            ("sda/1", false),
+            ("a.b/c", false),
+            ("sda ", false),
+        ];
+        for (name, valid) in cases {
+            assert_eq!(valid_device_name(name), valid, "{name:?}");
+        }
     }
 }

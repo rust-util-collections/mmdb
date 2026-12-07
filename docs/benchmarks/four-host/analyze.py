@@ -4,6 +4,7 @@ from collections import defaultdict
 import csv
 import gzip
 import json
+from math import isfinite
 from pathlib import Path
 from statistics import median
 import subprocess
@@ -23,6 +24,13 @@ PAIRED_FIELDS = ("location", "case", "metric", "reference", "candidate",
                  "gain_pct", "max_aa_pct", "positive_pairs", "min_gain_pct",
                  "max_gain_pct", "eligible_pairs", "rounds", "evidence")
 SINGLE_FIELDS = ("location", "case", "metric", "median", "min", "max", "observations")
+# Every measured arm must carry a finite, strictly positive p99 before its
+# ratio is meaningful, in microseconds or in the raw nanosecond storage/wal
+# metrics. Lateness-free issue delay is legitimate for unpaced calls.
+POSITIVE_LATENCIES = frozenset({"request_p99_us", "smallput_p99_us", "read_p99_us",
+                                "write_p99_us", "smallput_service_p99_us",
+                                "read_p99_ns", "put_p99_ns"})
+ISSUE_DELAY = "smallput_issue_delay_p99_us"
 
 
 def require(condition, message):
@@ -49,6 +57,25 @@ def paired(location, case, group, *, higher=()):
     result = []
     for metric in group[1, "B"][0]:
         data = [{arm: group[i, arm][0][metric] for arm in ARMS} for i in range(1, 6)]
+        # Validate every arm that produced a value before deciding whether the
+        # whole metric is complete. A missing (under-sampled) value in one arm
+        # must not hide an invalid measurement in another arm.
+        if metric in POSITIVE_LATENCIES:
+            for record in data:
+                for arm, value in record.items():
+                    if value is None:
+                        continue
+                    require(not isinstance(value, bool) and isinstance(value, (int, float))
+                            and isfinite(value) and value > 0,
+                            f"{location} {case}: nonpositive or nonfinite {metric} in {arm}")
+        elif metric == ISSUE_DELAY:
+            for record in data:
+                for arm, value in record.items():
+                    if value is None:
+                        continue
+                    require(not isinstance(value, bool) and isinstance(value, (int, float))
+                            and isfinite(value) and value >= 0,
+                            f"{location} {case}: negative or nonfinite {metric} in {arm}")
         if any(None in values.values() for values in data):
             continue
         sign = 1 if metric in higher else -1
@@ -162,6 +189,14 @@ def input_receipt(folder, revision=REVISION, *, warm_measured=True):
                 sst_lengths=lengths)
 
 
+def grouped_order(round_no, pair, arm):
+    """Reproduce the grouped-read producer's arm order within each pair."""
+    arms = ["baseline", "comparison"]
+    if (round_no - 1 + (pair == "AB")) % 2:
+        arms.reverse()
+    return arms.index(arm) + 1
+
+
 def read_results(location, path, kind, revision=REVISION):
     meta = json.loads(path.with_suffix(".metadata.json").read_text())
     with path.open() as f:
@@ -180,13 +215,22 @@ def read_results(location, path, kind, revision=REVISION):
                 f"{path}: ZFS process accounting needs corroborating physical I/O in every arm")
     group = {}
     coverage = []
+    orders = set()
     for row in rows:
         round_no = int(row["round"])
         require(row["regime"] == kind and row["locality"] == shape and int(row["fanout"]) == 32
                 and int(row["samples"]) == samples and int(row["seed"]) == 20261125 + (round_no-1)*1021,
                 f"{path}: different request trace")
+        require((round_no, row["pair"], int(row["order"])) not in orders,
+                f"{path}: duplicate arm order for {row['pair']} round {round_no}")
+        orders.add((round_no, row["pair"], int(row["order"])))
+        require(int(row["order"]) == grouped_order(round_no, row["pair"], row["arm"]),
+                f"{path}: wrong arm order for {row['pair']} round {round_no}")
+        require(int(row["p99_ns"]) > 0 and int(row["blocks"]) > 0,
+                f"{path}: nonpositive request p99 or block acquisitions")
         require(int(row["tables"]) == expected_table_probes(row, meta), f"{path}: incorrect SST probes")
-        require(int(row["peak_pin_bytes"]) <= int(row["pin_budget"]), f"{path}: pin budget exceeded")
+        require(0 <= int(row["peak_pin_bytes"]) <= int(row["pin_budget"]),
+                f"{path}: pin measurement outside 0..pin_budget")
         arms = {("AA", "baseline"): "A1", ("AA", "comparison"): "A2",
                 ("AB", "baseline"): "AB1", ("AB", "comparison"): "B"}
         arm = arms[row["pair"], row["arm"]]
@@ -229,6 +273,9 @@ def storage_results(location, path, revision=REVISION):
         s = row["sst"]
         require(s["rows"] == 262144 and s["lookups"] == 40000 and s["files"] > 0 and s["sst_bytes"] > 0,
                 f"{path}: incomplete SST work")
+        latency = s["read_p99_ns"]
+        require(type(latency) in (int, float) and isfinite(latency) and latency > 0,
+                f"{path}: invalid storage read_p99_ns")
         storage_ok = s["process_read_bytes"] == 0
         if location == "9950x-zfs":
             # On this stack ARC hits can increment process read_bytes. Use the
@@ -247,6 +294,10 @@ def storage_results(location, path, revision=REVISION):
     for arm in ("async", "sync"):
         require(set(wal[arm]) == set(range(1,6)), f"{path}: incomplete WAL runs")
         for key in ("put_p99_ns", "puts_us", "fence_us"):
+            if key == "put_p99_ns":
+                require(all(isinstance(r[key], (int, float)) and not isinstance(r[key], bool)
+                            and isfinite(r[key]) and r[key] > 0 for r in wal[arm].values()),
+                        f"{path}: invalid WAL {key}")
             desc.append(single(location, "wal-" + arm, key, [r[key] for r in wal[arm].values()]))
     return pairs, desc
 
@@ -286,11 +337,17 @@ def volume_results(location, path, revision=REVISION):
         case = r["case"]
         if case == "wal-sync":
             require(r["wal"]["puts"] == r["verified"]["rows"] == 10000, f"{path}: invalid WAL work")
+            latency = r["wal"]["put_p99_ns"]
+            require(isinstance(latency, (int, float)) and not isinstance(latency, bool)
+                    and isfinite(latency) and latency > 0, f"{path}: invalid WAL put_p99_ns")
             add(groups[case], r, {k: r["wal"][k] for k in ("put_p99_ns","puts_us","fence_us")})
         else:
             s = r["sst"]
             require(case == "sst-none-entropy" and s["rows"] == 262144 and s["lookups"] == 40000,
                     f"{path}: invalid SST work")
+            latency = s["read_p99_ns"]
+            require(isinstance(latency, (int, float)) and not isinstance(latency, bool)
+                    and isfinite(latency) and latency > 0, f"{path}: invalid storage read_p99_ns")
             add(groups[case], r, {k: s[k] for k in ("ingest_us","sst_bytes","allocated_bytes")})
             zfs = location == "9950x-ext4-to-zfs" and r["arm"] == "B"
             ok = s["device_read_sectors"] == 0 if zfs else s["process_read_bytes"] == 0

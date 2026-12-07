@@ -18,6 +18,8 @@ from storage_trials import observations, schedule
 BASE_SEED = 20261126
 DISK_PACKET = "volume-pairs.jsonl.gz"
 VERSION_PACKET = "version-bridge.jsonl.gz"
+# Grammar the storage child mirrors in storage/src/main.rs.
+DEVICE_NAME = r"[A-Za-z0-9_-][A-Za-z0-9_.-]*"
 
 
 def job(stack, case, arm, argv, *, binary="storage", packet=None, settings=None):
@@ -271,7 +273,7 @@ def main():
         if o.cpus != "native":
             names = devices.split(",")
             if (len(names) != len(set(names)) or
-                    any(not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", name)
+                    any(not re.fullmatch(DEVICE_NAME, name)
                         or not (Path("/sys/class/block") / name / "stat").is_file() for name in names)):
                 parser.error("supply the distinct Linux backing block-device names for each volume")
         elif devices != "-":
