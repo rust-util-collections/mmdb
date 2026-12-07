@@ -4,12 +4,22 @@ from collections import defaultdict
 import csv
 import gzip
 import json
+from math import isfinite
 from pathlib import Path
 from statistics import median
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine-profile"))
 from paced_load import load_kept
+
+# Arrival latencies produced by the Apple engine and L0 producers. A measured
+# arm must report a finite, strictly positive p99 before it contributes a gain.
+LATENCY_KEYS = ("smallput_p99_us", "read_p99_us", "write_p99_us")
+
+
+def validate_latency(metric, value, where):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
+        raise ValueError(f"nonpositive or nonfinite {metric} in {where}")
 
 
 def counters(line):
@@ -52,6 +62,25 @@ def observation(row):
                 result[key] = data[key]
         return result, None
 
+    # The engine_profile producer rejects a rate and a duration in the same
+    # run (`benches/engine_profile/main.rs`), and builds every batch stream
+    # with positive entries and ratio (`benches/engine_profile/concurrent.rs`).
+    # These are the same record invariants the Linux summarizer enforces.
+    rate = settings.get("RATE", 0)
+    seconds = settings.get("SECONDS", 0)
+    for name, value in (("RATE", rate), ("SECONDS", seconds)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"invalid {name} in {row['case']}")
+    if rate and seconds:
+        raise ValueError(f"RATE and SECONDS are mutually exclusive in {row['case']}")
+    if row["mode"] == "mixed":
+        # Every mixed case is paced with a positive calibrated rate over a
+        # fixed count, matching the Linux summarizer. Dropping the rate to zero
+        # and claiming a duration would otherwise skip the fixed-count check.
+        if rate <= 0:
+            raise ValueError(f"missing mixed pacing rate in {row['case']}")
+        if seconds != 0:
+            raise ValueError(f"mixed cases run a fixed count, not a duration, in {row['case']}")
     lines = row["raw"].splitlines()
     cfg = counters(next(line for line in lines if line.startswith("config ")))
     run = counters(next(line for line in lines if line.startswith("run ")))
@@ -74,6 +103,10 @@ def observation(row):
             data = counters(line)
             if not (data["offered"] == data["completed"] > 0 and data["rejected"] == 0):
                 raise ValueError("incomplete request stream")
+            if not 0 < data["sampled"] <= data["completed"]:
+                raise ValueError("invalid retained sample count")
+            if seconds and data["sampled"] > settings["OPS"] * (16 if row["mode"] == "memory" and data["op"] == "Batch" else 1):
+                raise ValueError("retained samples exceed the reservoir")
             classes[data["op"]] = data
     required = {"SmallPut", "Read", "Batch"}
     if row["mode"] == "mixed":
@@ -82,6 +115,11 @@ def observation(row):
         raise ValueError("missing stream, positive RSS or timed duration")
     memory = row["mode"] == "memory"
     entries = settings.get("BATCH_ENTRIES", 64 if memory else 4096)
+    if isinstance(entries, bool) or not isinstance(entries, int) or entries <= 0:
+        raise ValueError(f"invalid BATCH_ENTRIES in {row['case']}")
+    ratio = settings.get("BATCH_RATIO", 128)
+    if not memory and (isinstance(ratio, bool) or not isinstance(ratio, int) or ratio <= 0):
+        raise ValueError(f"invalid BATCH_RATIO in {row['case']}")
     batch = classes["Batch"]
     put = classes["SmallPut"]
     if (batch["bytes"] != batch["completed"] * entries * (16 + 256)
@@ -89,12 +127,12 @@ def observation(row):
             or any(data["bytes"] for op, data in classes.items() if op not in ("Batch", "SmallPut"))):
         raise ValueError("logical bytes differ from the completed writes")
     issuers = 16 if memory else 1
+    expected_dbs = 16 if memory else (2 if run.get("placement") == "split" else 1)
     if (batch["streams"] != issuers or any(data["streams"] != 1 for op, data in classes.items() if op != "Batch")
-            or memory and (run["dbs"] != 16 or entries != 32)):
+            or run.get("dbs") != expected_dbs or (memory and entries != 32)):
         raise ValueError("unexpected stream, DB or batch-entry count")
-    if not settings.get("SECONDS", 0):
+    if not seconds:
         ops = settings["OPS"]
-        ratio = settings.get("BATCH_RATIO", 128)
         expected_batches = issuers * ops if memory else (ops + ratio - 1) // ratio
         if (batch["completed"] != expected_batches
                 or any(data["completed"] != ops for op, data in classes.items() if op != "Batch")):
@@ -135,14 +173,35 @@ def validate_pair_group(case, round_num, seed_base, group):
               and sa.get("SUBS") == 1 and sb.get("SUBS") == 2
               and {k: v for k, v in sa.items() if k != "SUBS"} == {k: v for k, v in sb.items() if k != "SUBS"})
     elif case.startswith("handoff-"):
-        ok = a["mode"] == b["mode"] == "mixed" and a.get("binary") == "control" and b.get("binary") == "handoff" and sa == sb
+        sync = case.split("-", 1)[1]
+        # The producer only emits the true/false durability tokens, so a
+        # label, settings and emitted config that agree on anything else
+        # (e.g. "unknown", or "None" from an omitted SYNC) is mislabeled.
+        ok = (sync in ("true", "false")
+              and a["mode"] == b["mode"] == "mixed" and a.get("binary") == "control" and b.get("binary") == "handoff"
+              and sa == sb and all(str(r["settings"].get("SYNC")) == sync
+                                   and r["settings"].get("PLACEMENT") == "hot"
+                                   for r in rows.values()))
     elif case.startswith("mixed-"):
-        ok = (a["mode"] == b["mode"] == "mixed" and a.get("binary") == b.get("binary") == "control"
+        sync = case.split("-", 1)[1]
+        ok = (sync in ("true", "false")
+              and a["mode"] == b["mode"] == "mixed" and a.get("binary") == b.get("binary") == "control"
               and sa.get("PLACEMENT") == "hot" and sb.get("PLACEMENT") == "split"
-              and {k: v for k, v in sa.items() if k != "PLACEMENT"} == {k: v for k, v in sb.items() if k != "PLACEMENT"})
+              and {k: v for k, v in sa.items() if k != "PLACEMENT"} == {k: v for k, v in sb.items() if k != "PLACEMENT"}
+              and all(str(r["settings"].get("SYNC")) == sync for r in rows.values()))
     elif a["mode"] == "memory":
         varying = {"IMMUTABLES", "BUFFER_MIB"}
-        ok = (b["mode"] == "memory" and a.get("binary") == b.get("binary") == "control"
+        parts = case.split("-")
+        label_ok = (len(parts) == 2 and parts[0] in ("hot", "all")
+                    and parts[1] in ("paced", "saturation")
+                    and all(r["settings"].get("PLACEMENT") == parts[0]
+                            and ((r["settings"].get("RATE", 0) > 0
+                                  and r["settings"].get("SECONDS", 0) == 0)
+                                 if parts[1] == "paced"
+                                 else (r["settings"].get("RATE", 0) == 0
+                                       and r["settings"].get("SECONDS", 0) > 0))
+                            for r in rows.values()))
+        ok = (label_ok and b["mode"] == "memory" and a.get("binary") == b.get("binary") == "control"
               and (sa.get("IMMUTABLES"), sa.get("BUFFER_MIB")) == (4, 6)
               and (sb.get("IMMUTABLES"), sb.get("BUFFER_MIB")) == (2, 10)
               and {k: v for k, v in sa.items() if k not in varying} == {k: v for k, v in sb.items() if k not in varying})
@@ -179,6 +238,12 @@ def summarize(packet, output):
             values = [{arm: trial[1][metric] for arm, trial in group.items()} for group in rounds.values()]
             if any(None in v.values() for v in values):
                 continue
+            # A latency input must be a finite positive measurement on every
+            # arm before its ratio can contribute a gain.
+            if metric in LATENCY_KEYS:
+                for v in values:
+                    for arm, value in v.items():
+                        validate_latency(metric, value, f"{case} arm {arm}")
             # Concurrency and ending debt describe the work performed in an arm.
             diagnostic = metric in ("peak_ranges", "l0_end", "rewrite_jobs", "final_l0", "final_immutables")
             direction = 1 if metric == "logical_MiB_s" else -1

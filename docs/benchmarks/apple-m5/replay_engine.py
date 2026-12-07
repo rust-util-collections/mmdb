@@ -9,6 +9,23 @@ import platform
 import subprocess
 
 
+def replay_metadata(header, roles, tmpdir):
+    """Describe the replay process, keeping any campaign seed base."""
+    metadata = {
+        "original_binary_sha256": header["binary_sha256"],
+        "binary_sha256": {role: hashlib.sha256(path.read_bytes()).hexdigest() for role, path in roles.items()},
+        "platform": platform.platform(),
+        "scheduler": "native",
+        "tmpdir": str(tmpdir.resolve()),
+        "filesystem": subprocess.check_output(["df", "-P", str(tmpdir)], text=True).strip(),
+    }
+    # Packet types that predate seed tracking omit the field; keep compatibility
+    # while carrying an available base, including zero, into the replay output.
+    if "seed_base" in header:
+        metadata["seed_base"] = header["seed_base"]
+    return metadata
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("packet", type=Path)
@@ -30,14 +47,7 @@ def main():
     missing = {row["binary"] for row in rows} - roles.keys()
     if missing:
         parser.error("missing --binary for " + ", ".join(sorted(missing)))
-    metadata = {
-        "original_binary_sha256": header["binary_sha256"],
-        "binary_sha256": {role: hashlib.sha256(path.read_bytes()).hexdigest() for role, path in roles.items()},
-        "platform": platform.platform(),
-        "scheduler": "native",
-        "tmpdir": str(args.tmpdir.resolve()),
-        "filesystem": subprocess.check_output(["df", "-P", str(args.tmpdir)], text=True).strip(),
-    }
+    metadata = replay_metadata(header, roles, args.tmpdir)
     with gzip.open(args.output, "xt") as output:
         print(json.dumps({"metadata": metadata}), file=output)
         for row in rows:

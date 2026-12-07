@@ -12,6 +12,12 @@ root = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], tex
 sys.path.insert(0, str(root / "docs/benchmarks/engine-profile/writer-trace"))
 from replay import load, replay
 
+# Counters aggregated by the prefix summary. Zero is legitimate for stall and
+# ending debt on the cut arm; a negative value is not a measurement.
+PREFIX_COUNTERS = ("flushes", "flushed_ssts", "rewrite_jobs", "logical_cold_emitted_bytes",
+                   "output_file_bytes", "output_bytes_after_workers",
+                   "initial_cold_consumed_bytes", "l0_stall_ns", "l0_end")
+
 
 def prefix(path):
     with path.open() as f:
@@ -23,6 +29,16 @@ def prefix(path):
         assert set(pair) == {(kind, arm) for kind in ["aa", "ab"] for arm in ["A", "B"]}
         for (kind, arm), row in pair.items():
             cut = kind == "ab" and arm == "B"
+            arms = ["A", "B"]
+            if (rep + (kind == "ab")) % 2:
+                arms.reverse()
+            if int(row["order"]) != arms.index(arm) + 1:
+                raise ValueError(f"pair {rep} {kind} {arm}: wrong alternating arm order")
+            if int(row["read_arrival_p99_ns"]) <= 0 or int(row["write_arrival_p99_ns"]) <= 0:
+                raise ValueError(f"pair {rep} {kind} {arm}: nonpositive arrival p99")
+            for field in PREFIX_COUNTERS:
+                if int(row[field]) < 0:
+                    raise ValueError(f"pair {rep} {kind} {arm}: negative {field}")
             assert int(row["seed"]) == 6 + rep and int(row["rate"]) == 20000
             assert int(row["subs"]) == int(row["peak_ranges"]) == 1 and row["trace_cold"] == "true"
             assert int(row["write_ops"]) == int(row["read_ops"]) == 16384
@@ -88,9 +104,11 @@ def writer(folder):
         assert abs(peak - float(traced["measurements"]["SmallPut"]["arrival_p99_us"]) * 1000) <= 1
         gain = 100 * (1 - ideal["small_p99_ns"] / peak)
         assert gain == traced["ideal_p99_gain_percent"]
+        sensitivity_gain = 100 * (1 - sensitivity["small_p99_ns"] / peak)
+        assert sensitivity_gain == traced["sensitivity_p99_gain_percent"]
         pairs.append({"rep": rep, "observed_ms": peak / 1e6, "modeled_ms": ideal["small_p99_ns"] / 1e6,
                       "control_ms": float(control["measurements"]["SmallPut"]["arrival_p99_us"])/1e3,
-                      "ideal_gain_pct": gain, "sensitivity_gain_pct": traced["sensitivity_p99_gain_percent"],
+                      "ideal_gain_pct": gain, "sensitivity_gain_pct": sensitivity_gain,
                       "overlaps": ideal["overlap_groups"], "overlap_ms": ideal["overlapping_ns"] / 1e6})
     gains = [p["ideal_gain_pct"] for p in pairs]
     passing = sum(g >= 15 for g in gains)
