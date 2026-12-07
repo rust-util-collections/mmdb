@@ -206,8 +206,29 @@ impl DeadKeySweepScheduler {
     }
 
     /// Whether any registration that reached the threshold is still live.
+    #[cfg(test)]
     fn is_owed(&self) -> bool {
         !self.owed.lock().is_empty()
+    }
+
+    /// Whether the owed cohort is non-empty and satisfies `predicate`.
+    pub(super) fn is_owed_matching(
+        &self,
+        predicate: impl FnOnce(&HashSet<Vec<u8>>) -> bool,
+    ) -> bool {
+        let owed = self.owed.lock();
+        !owed.is_empty() && predicate(&owed)
+    }
+
+    /// Clone owed registrations falling inside the inclusive user-key span
+    /// `[lower, upper]`. The caller holds at least the registry read lock.
+    pub(super) fn owed_in_inclusive_range(&self, lower: &[u8], upper: &[u8]) -> Vec<Vec<u8>> {
+        self.owed
+            .lock()
+            .iter()
+            .filter(|k| k.as_slice() >= lower && k.as_slice() <= upper)
+            .cloned()
+            .collect()
     }
 
     /// Forget the threshold-triggered sweep once no registrations remain.
@@ -291,13 +312,20 @@ impl DeadKeySweepScheduler {
     }
 
     fn finish(&self, retry: bool) {
+        let owed = self.owed.lock();
+        let owed_nonempty = !owed.is_empty();
         let _ = self
             .state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 match DeadKeySweepState::from_raw(current) {
-                    DeadKeySweepState::Running if retry => Some(DeadKeySweepState::Pending as u8),
+                    DeadKeySweepState::Running if retry && owed_nonempty => {
+                        Some(DeadKeySweepState::Pending as u8)
+                    }
                     DeadKeySweepState::Running => Some(DeadKeySweepState::Idle as u8),
-                    DeadKeySweepState::RunningPending => Some(DeadKeySweepState::Pending as u8),
+                    DeadKeySweepState::RunningPending if owed_nonempty => {
+                        Some(DeadKeySweepState::Pending as u8)
+                    }
+                    DeadKeySweepState::RunningPending => Some(DeadKeySweepState::Idle as u8),
                     DeadKeySweepState::Idle | DeadKeySweepState::Pending => None,
                 }
             });
@@ -516,7 +544,6 @@ impl WriteQueueState {
 /// dropping the guard wakes the head queued writer when no leader or other
 /// barrier remains active.
 pub(super) struct WriteBarrier<'a> {
-    db: &'a DB,
     wq: Option<MutexGuard<'a, WriteQueueState>>,
 }
 
@@ -530,7 +557,6 @@ impl WriteBarrier<'_> {
 
 impl Drop for WriteBarrier<'_> {
     fn drop(&mut self) {
-        let _ = self.db;
         if let Some(wq) = self.wq.take() {
             let wake = if !wq.leader_active && wq.waiting_barriers == 0 {
                 DB::wake_queue_head(&wq)
@@ -540,6 +566,133 @@ impl Drop for WriteBarrier<'_> {
             drop(wq);
             if let Some(t) = wake {
                 t.unpark();
+            }
+        }
+    }
+}
+
+fn acquire_write_barrier_on<'a>(
+    write_queue: &'a Mutex<WriteQueueState>,
+    write_cv: &Condvar,
+) -> WriteBarrier<'a> {
+    let mut wq = write_queue.lock();
+    if wq.leader_active {
+        wq.waiting_barriers += 1;
+        while wq.leader_active {
+            write_cv.wait(&mut wq);
+        }
+        wq.waiting_barriers -= 1;
+        if wq.waiting_barriers > 0 {
+            write_cv.notify_all();
+        }
+    }
+    WriteBarrier { wq: Some(wq) }
+}
+
+struct DeadKeyPruneCtx<'a> {
+    read: &'a ReadState,
+    write_queue: &'a Mutex<WriteQueueState>,
+    write_cv: &'a Condvar,
+    dead_keys: &'a RwLock<HashSet<Vec<u8>>>,
+    filtered_dead_keys: &'a Mutex<HashSet<Vec<u8>>>,
+    dead_key_sweep: &'a DeadKeySweepScheduler,
+}
+
+impl DeadKeyPruneCtx<'_> {
+    /// Probe `candidates` for absence outside locks, then re-verify in
+    /// `DEAD_KEY_RECONFIRM_CHUNK` batches under `write_queue` before pruning from
+    /// `dead_keys` and `dead_key_sweep.owed`. Exits early when `should_stop()`
+    /// returns true.
+    fn prune_candidates(&self, candidates: Vec<Vec<u8>>, should_stop: impl Fn() -> bool) {
+        if candidates.is_empty() || should_stop() {
+            return;
+        }
+        // One-shot probes: don't let them evict hot blocks from the cache.
+        let read_options = ReadOptions {
+            fill_cache: false,
+            ..ReadOptions::default()
+        };
+        // Existence only: `point_lookup::<usize>` projects `usize` at the
+        // visible entry, so a wide value is never copied into a fresh `Vec`.
+        let mut settled = Vec::new();
+        for key in candidates {
+            if should_stop() {
+                return;
+            }
+            if matches!(
+                self.read.point_lookup::<usize>(&read_options, &key),
+                Ok(None)
+            ) {
+                settled.push(key);
+            }
+        }
+        if settled.is_empty() {
+            return;
+        }
+
+        // Test-only: let a regression test deterministically run a
+        // concurrent write right here — after the absence probe above but
+        // before the re-verify-and-remove step below.
+        #[cfg(test)]
+        if let Some(hook) = PRUNE_SETTLED_RACE_HOOK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+
+        // The probe above is a lock-free, unlocked scan so a large candidate
+        // set never stalls writers — but that leaves a check-then-act gap: a
+        // concurrent put/write_batch can commit a new version of a key we
+        // just saw absent before we remove its registration below, and the
+        // removal would then permanently hide a rewrite that raced the
+        // pruning decision from any future compaction filter. Re-verify each
+        // key while holding `write_queue` after any in-flight leader
+        // finishes: no writer can even enqueue past that lock (`write()`
+        // takes the same mutex before joining or becoming leader), so nothing
+        // can commit between a key's second check and its removal — the same
+        // serialization `compact`/`compact_range`/`close` already rely on.
+        //
+        // Only each key's own re-verify-and-remove pair has to be atomic with
+        // respect to writes, so the pass is chunked and the lock is released
+        // between chunks.
+        for chunk in settled.chunks(DEAD_KEY_RECONFIRM_CHUNK) {
+            if should_stop() {
+                return;
+            }
+            #[cfg(test)]
+            PRUNE_SETTLED_LOCK_COUNT.with(|c| c.set(c.get() + 1));
+            let reconfirmed: Vec<&Vec<u8>> = {
+                let _barrier = acquire_write_barrier_on(self.write_queue, self.write_cv);
+                let reconfirmed: Vec<&Vec<u8>> = chunk
+                    .iter()
+                    .filter(|key| {
+                        matches!(
+                            self.read.point_lookup::<usize>(&read_options, key),
+                            Ok(None)
+                        )
+                    })
+                    .collect();
+                if reconfirmed.is_empty() {
+                    continue;
+                }
+                let mut set = self.dead_keys.write();
+                for key in &reconfirmed {
+                    set.remove(*key);
+                }
+                // Pruned registrations leave the owed cohort too: a request paid
+                // for by an earlier threshold crossing must not outlive the
+                // registrations that justified it. The registry lock keeps a
+                // concurrent registration from joining the cohort between the
+                // removals and the emptiness check.
+                self.dead_key_sweep.forget_owed(reconfirmed.iter().copied());
+                if set.is_empty() {
+                    self.dead_key_sweep.clear_request();
+                }
+                reconfirmed
+            };
+            let mut filtered = self.filtered_dead_keys.lock();
+            if !filtered.is_empty() {
+                for key in reconfirmed {
+                    filtered.remove(key);
+                }
             }
         }
     }
@@ -1196,8 +1349,8 @@ pub struct DB {
     /// Global sequence number (next to assign).
     sequence: Arc<AtomicU64>,
     /// Write queue and condvar for group commit.
-    write_queue: Mutex<WriteQueueState>,
-    write_cv: Condvar,
+    write_queue: Arc<Mutex<WriteQueueState>>,
+    write_cv: Arc<Condvar>,
     next_write_group_id: AtomicU64,
     flush_queue: Arc<FlushQueue>,
     flush_worker: Mutex<Option<JoinHandle<()>>>,
@@ -1237,6 +1390,9 @@ pub struct DB {
     /// Keys registered for lazy deletion. Checked during compaction
     /// and dropped without writing tombstones.
     dead_keys: Arc<RwLock<HashSet<Vec<u8>>>>,
+    /// Leaf queue of dead keys matched with `Remove` by `LazyDeleteFilter`.
+    /// Drained and pruned after installed background compactions and sweeps.
+    filtered_dead_keys: Arc<Mutex<HashSet<Vec<u8>>>>,
     /// State machine for automatic dead-key sweeping. New unique registrations
     /// at or above the threshold queue another pass; a request arriving during
     /// a pass is retained for the next pass.
@@ -1295,16 +1451,19 @@ struct SuperVersion {
 /// delegating to an optional user-provided filter.
 struct LazyDeleteFilter {
     dead_keys: Arc<RwLock<HashSet<Vec<u8>>>>,
+    filtered_keys: Arc<Mutex<HashSet<Vec<u8>>>>,
     user_filter: Option<Arc<dyn CompactionFilter>>,
 }
 
 impl CompactionFilter for LazyDeleteFilter {
     fn filter(&self, level: usize, key: &[u8], value: &[u8]) -> CompactionFilterDecision {
-        {
-            let set = self.dead_keys.read();
-            if set.contains(key) {
-                return CompactionFilterDecision::Remove;
+        let matched = self.dead_keys.read().contains(key);
+        if matched {
+            let mut filtered = self.filtered_keys.lock();
+            if !filtered.contains(key) {
+                filtered.insert(key.to_vec());
             }
+            return CompactionFilterDecision::Remove;
         }
         if let Some(ref f) = self.user_filter {
             return f.filter(level, key, value);
@@ -1951,9 +2110,11 @@ impl DB {
 
         // Wrap the user's compaction filter with lazy-delete support.
         let dead_keys = Arc::new(RwLock::new(HashSet::new()));
+        let filtered_dead_keys = Arc::new(Mutex::new(HashSet::new()));
         {
             let lazy_filter = LazyDeleteFilter {
                 dead_keys: dead_keys.clone(),
+                filtered_keys: filtered_dead_keys.clone(),
                 user_filter: options.compaction_filter.take(),
             };
             options.compaction_filter = Some(Arc::new(lazy_filter));
@@ -1978,11 +2139,36 @@ impl DB {
             (l0, sv)
         };
         let read_compaction_hints = Arc::new(Mutex::new(Vec::<CompactionHint>::new()));
+        let read = Arc::new(ReadState {
+            read_only,
+            committed_sequence,
+            lifecycle: AtomicU8::new(read::OPEN),
+            builds: builds.clone(),
+            db_id: NEXT_DB_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("database ID space exhausted"),
+            has_bg_error: has_bg_error.clone(),
+            bg_error: bg_error.clone(),
+            manifest_poisoned: manifest_poisoned.clone(),
+            stats: stats.clone(),
+            compaction_notify: compaction_notify.clone(),
+            super_version: super_version.clone(),
+            read_compaction_hints: read_compaction_hints.clone(),
+        });
+        let write_queue = Arc::new(Mutex::new(WriteQueueState {
+            waiting_barriers: 0,
+            queue: VecDeque::new(),
+            leader_active: false,
+        }));
+        let write_cv = Arc::new(Condvar::new());
         let snapshot_list = Arc::new(SnapshotList::new());
         let flush_queue = Arc::new(FlushQueue::default());
         let worker_lifecycle = Arc::new(WorkerLifecycle::default());
         for i in 0..num_compaction_threads {
             let bg_flush_queue = flush_queue.clone();
+            let bg_read = Arc::clone(&read);
+            let bg_write_queue = Arc::clone(&write_queue);
+            let bg_write_cv = Arc::clone(&write_cv);
             let bg_inner = Arc::clone(&inner);
             let bg_path = path.clone();
             let bg_options = options.clone();
@@ -2000,6 +2186,8 @@ impl DB {
             let bg_has_error = has_bg_error.clone();
             let bg_error_msg = bg_error.clone();
             let bg_compacting_files = compacting_files.clone();
+            let bg_dead_keys = dead_keys.clone();
+            let bg_filtered_dead_keys = filtered_dead_keys.clone();
             let bg_dead_key_sweep = dead_key_sweep.clone();
             let bg_manifest_poisoned = manifest_poisoned.clone();
             let bg_dir_sync = dir_sync.clone();
@@ -2043,6 +2231,24 @@ impl DB {
                             shutdown.load(Ordering::Acquire)
                                 || bg_has_error.load(Ordering::Acquire)
                                 || bg_manifest_poisoned.load(Ordering::Acquire)
+                        };
+                        let drain_and_prune_filtered = || {
+                            if should_stop() {
+                                return;
+                            }
+                            let candidates: Vec<Vec<u8>> =
+                                mem::take(&mut *bg_filtered_dead_keys.lock())
+                                    .into_iter()
+                                    .collect();
+                            DeadKeyPruneCtx {
+                                read: &bg_read,
+                                write_queue: &bg_write_queue,
+                                write_cv: &bg_write_cv,
+                                dead_keys: &bg_dead_keys,
+                                filtered_dead_keys: &bg_filtered_dead_keys,
+                                dead_key_sweep: &bg_dead_key_sweep,
+                            }
+                            .prune_candidates(candidates, &should_stop);
                         };
                         let mut retry_l0 = false;
                         loop {
@@ -2222,6 +2428,7 @@ impl DB {
                                                 LeveledCompaction::run_post_compaction_cleanup(
                                                     &cleanup, &bg_path,
                                                 );
+                                                drain_and_prune_filtered();
                                             }
                                         }
 
@@ -2383,6 +2590,7 @@ impl DB {
                                                         LeveledCompaction::run_post_compaction_cleanup(
                                                             &cleanup, &bg_path,
                                                         );
+                                                        drain_and_prune_filtered();
                                                     }
                                                 }
                                             }
@@ -2459,6 +2667,11 @@ impl DB {
                                             }
                                             blocked_by_snapshot |= !bg_snapshot_list.is_empty();
                                         }
+                                        // Prune keys removed by this pass while the sweep is still
+                                        // `Running` / `RunningPending` (and all compaction claims
+                                        // are released) so settled registrations clear `owed`
+                                        // before `finish` and before another worker can start.
+                                        drain_and_prune_filtered();
                                         #[cfg(test)]
                                         if deferred_l0 {
                                             let hook = bg_dead_key_sweep
@@ -2605,34 +2818,15 @@ impl DB {
         }
 
         let db = Self {
-            read: Arc::new(ReadState {
-                read_only,
-                committed_sequence,
-                lifecycle: AtomicU8::new(read::OPEN),
-                builds,
-                db_id: NEXT_DB_ID
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-                    .expect("database ID space exhausted"),
-                has_bg_error,
-                bg_error,
-                manifest_poisoned,
-                stats,
-                compaction_notify,
-                super_version,
-                read_compaction_hints,
-            }),
+            read,
             path: requested_path,
             storage_path: path,
             dir_sync,
             options,
             inner,
             sequence: sequence_start.clone(),
-            write_queue: Mutex::new(WriteQueueState {
-                waiting_barriers: 0,
-                queue: VecDeque::new(),
-                leader_active: false,
-            }),
-            write_cv: Condvar::new(),
+            write_queue,
+            write_cv,
             next_write_group_id: AtomicU64::new(1),
             flush_queue: flush_queue.clone(),
             flush_worker: Mutex::new(None),
@@ -2652,6 +2846,7 @@ impl DB {
             snapshot_list,
             lock_file: Mutex::new(lock_file),
             dead_keys,
+            filtered_dead_keys,
             dead_key_sweep,
             dead_key_prune_cursor: AtomicUsize::new(0),
         };
@@ -3389,10 +3584,11 @@ impl DB {
     /// later compactions reach that data, exactly as with
     /// [`compact`](Self::compact).
     ///
-    /// While a threshold-triggered sweep is still owed, each subsequent flush
-    /// that publishes an SST re-arms it, because a pass that ran before the
-    /// key was published could not inspect it. Registrations that never
-    /// reached the threshold do not arm a sweep from a flush.
+    /// While a threshold-triggered sweep is still owed, a flush or sorted
+    /// ingestion that publishes an SST covering an owed key re-arms it,
+    /// because a pass that ran before publication could not inspect that file.
+    /// Registrations that never reached the threshold and unrelated
+    /// publications do not arm a sweep.
     ///
     /// Each level's sweep claims its input files, releases the DB mutex
     /// during SST construction, then verifies the inputs before install.
@@ -3409,7 +3605,8 @@ impl DB {
     /// re-registered.
     ///
     /// A registration is pruned automatically once no visible version of
-    /// the key remains (checked after flushes, after
+    /// the key remains (checked when background compactions or sweeps remove a
+    /// filtered key, after flushes, after
     /// [`ingest_sorted`](Self::ingest_sorted), after explicit
     /// [`compact`](Self::compact), and for registrations inside `[begin, end)`
     /// after [`compact_range`](Self::compact_range)), so a fully applied lazy
@@ -3646,84 +3843,19 @@ impl DB {
                 _ => set.iter().filter(|key| in_window(key)).cloned().collect(),
             }
         };
-        // One-shot probes: don't let them evict hot blocks from the cache.
-        let read_options = ReadOptions {
-            fill_cache: false,
-            ..ReadOptions::default()
-        };
-        // Existence only: `contains_key_with_options` projects `usize` at the
-        // visible entry, so a wide value is never copied into a fresh `Vec`.
-        let settled: Vec<Vec<u8>> = candidates
-            .into_iter()
-            .filter(|key| {
-                matches!(
-                    self.contains_key_with_options(&read_options, key),
-                    Ok(false)
-                )
-            })
-            .collect();
-        if settled.is_empty() {
-            return;
-        }
+        self.prune_settled_candidates(candidates);
+    }
 
-        // Test-only: let a regression test deterministically run a
-        // concurrent write right here — after the absence probe above but
-        // before the re-verify-and-remove step below.
-        #[cfg(test)]
-        if let Some(hook) = PRUNE_SETTLED_RACE_HOOK.with(|h| h.borrow_mut().take()) {
-            hook();
+    fn prune_settled_candidates(&self, candidates: Vec<Vec<u8>>) {
+        DeadKeyPruneCtx {
+            read: &self.read,
+            write_queue: &self.write_queue,
+            write_cv: &self.write_cv,
+            dead_keys: &self.dead_keys,
+            filtered_dead_keys: &self.filtered_dead_keys,
+            dead_key_sweep: &self.dead_key_sweep,
         }
-
-        // The probe above is a lock-free, unlocked scan so a large candidate
-        // set never stalls writers — but that leaves a check-then-act gap: a
-        // concurrent put/write_batch can commit a new version of a key we
-        // just saw absent before we remove its registration below, and the
-        // removal would then permanently hide a rewrite that raced the
-        // pruning decision from any future compaction filter. Re-verify each
-        // key while holding `write_queue` after any in-flight leader
-        // finishes: no writer can even enqueue past that lock (`write()`
-        // takes the same mutex before joining or becoming leader), so nothing
-        // can commit between a key's second check and its removal — the same
-        // serialization `compact`/`compact_range`/`close` already rely on.
-        //
-        // Only each key's own re-verify-and-remove pair has to be atomic with
-        // respect to writes, so the pass is chunked and the lock is released
-        // between chunks. Holding it across the whole `settled` list would
-        // make every writer wait out that many lookups; each one is a real
-        // read (memtables + every L0 file + one file per lower level, with
-        // Bloom unable to help once a rewritten key is present), so a large
-        // registration set turns an unlocked scan into a proportional write
-        // stall.
-        for chunk in settled.chunks(DEAD_KEY_RECONFIRM_CHUNK) {
-            #[cfg(test)]
-            PRUNE_SETTLED_LOCK_COUNT.with(|c| c.set(c.get() + 1));
-            let _barrier = self.acquire_write_barrier();
-            let reconfirmed: Vec<&Vec<u8>> = chunk
-                .iter()
-                .filter(|key| {
-                    matches!(
-                        self.contains_key_with_options(&read_options, key),
-                        Ok(false)
-                    )
-                })
-                .collect();
-            if reconfirmed.is_empty() {
-                continue;
-            }
-            let mut set = self.dead_keys.write();
-            for key in &reconfirmed {
-                set.remove(*key);
-            }
-            // Pruned registrations leave the owed cohort too: a request paid
-            // for by an earlier threshold crossing must not outlive the
-            // registrations that justified it. The registry lock keeps a
-            // concurrent registration from joining the cohort between the
-            // removals and the emptiness check.
-            self.dead_key_sweep.forget_owed(reconfirmed.iter().copied());
-            if set.is_empty() {
-                self.dead_key_sweep.clear_request();
-            }
-        }
+        .prune_candidates(candidates, || false);
     }
 
     /// Returns the current number of keys registered for lazy deletion.
@@ -3743,9 +3875,12 @@ impl DB {
     /// compaction will be silently abandoned — those keys will remain
     /// in the database and will not be removed unless re-registered.
     pub fn clear_dead_keys(&self) {
-        let mut set = self.dead_keys.write();
-        set.clear();
-        self.dead_key_sweep.clear_request();
+        {
+            let mut set = self.dead_keys.write();
+            set.clear();
+            self.dead_key_sweep.clear_request();
+        }
+        self.filtered_dead_keys.lock().clear();
     }
 
     /// Close the database.
@@ -3805,6 +3940,7 @@ impl DB {
             let _registry = self.dead_keys.write();
             self.dead_key_sweep.clear_request();
         }
+        self.filtered_dead_keys.lock().clear();
         self.read.lifecycle.store(read::CLOSED, Ordering::Release);
         self.flush_queue.cleanup_standby_wal(&self.storage_path);
         let mut inner = self.inner.lock();
@@ -3838,21 +3974,7 @@ impl DB {
 
     /// Acquire `write_queue` and wait until no group-commit leader is active.
     pub(super) fn acquire_write_barrier(&self) -> WriteBarrier<'_> {
-        let mut wq = self.write_queue.lock();
-        if wq.leader_active {
-            wq.waiting_barriers += 1;
-            while wq.leader_active {
-                self.write_cv.wait(&mut wq);
-            }
-            wq.waiting_barriers -= 1;
-            if wq.waiting_barriers > 0 {
-                self.write_cv.notify_all();
-            }
-        }
-        WriteBarrier {
-            db: self,
-            wq: Some(wq),
-        }
+        acquire_write_barrier_on(&self.write_queue, &self.write_cv)
     }
 
     /// Notify `wq.queue.front()` that it may claim leadership once awake, while
@@ -5455,6 +5577,7 @@ impl Drop for DB {
             let _registry = self.dead_keys.write();
             self.dead_key_sweep.clear_request();
         }
+        self.filtered_dead_keys.lock().clear();
         if self.read.lifecycle.swap(read::CLOSED, Ordering::AcqRel) == read::OPEN
             && let Some(ref mut wal) = self.inner.lock().wal_writer
         {
@@ -6494,6 +6617,177 @@ mod tests {
                 .compaction_bytes_written
                 .load(Ordering::Acquire),
             compaction_bytes_after_sweep
+        );
+    }
+
+    /// Regression: once a background sweep removes the keys that crossed
+    /// `lazy_delete_compaction_threshold`, it must prune those settled
+    /// registrations immediately so the registry drops below the threshold and
+    /// a later single registration does not trigger an immediate full-store
+    /// rewrite.
+    #[test]
+    fn background_sweep_prunes_filtered_keys_so_below_threshold_registration_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            lazy_delete_sweep_options().with_lazy_delete_compaction_threshold(3),
+            dir.path(),
+        )
+        .unwrap();
+        db.ingest_sorted([
+            (b"a".as_slice(), b"1".as_slice()),
+            (b"b", b"2"),
+            (b"c", b"3"),
+            (b"survivor", b"keep"),
+        ])
+        .unwrap();
+
+        let baseline = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        db.lazy_delete_batch([b"a", b"b", b"c"]);
+        wait_for_sweep_idle(&db, baseline);
+
+        assert_eq!(db.get(b"a").unwrap(), None);
+        assert_eq!(db.get(b"b").unwrap(), None);
+        assert_eq!(db.get(b"c").unwrap(), None);
+        assert_eq!(
+            db.dead_key_count(),
+            0,
+            "background sweep must prune filtered keys once no visible version remains"
+        );
+        assert!(!db.dead_key_sweep.is_owed());
+
+        let starts_after_sweep = db.dead_key_sweep.started_sweeps.load(Ordering::Acquire);
+        let compactions_after_sweep = db.read.stats.compactions_completed.load(Ordering::Acquire);
+        // One registration is strictly below threshold 3 and must not arm a sweep.
+        db.lazy_delete(b"survivor");
+        thread::sleep(Duration::from_millis(50));
+
+        assert_eq!(db.dead_key_count(), 1);
+        assert!(!db.dead_key_sweep.is_owed());
+        assert_eq!(
+            db.dead_key_sweep.started_sweeps.load(Ordering::Acquire),
+            starts_after_sweep
+        );
+        assert_eq!(
+            db.read.stats.compactions_completed.load(Ordering::Acquire),
+            compactions_after_sweep
+        );
+        assert_eq!(
+            db.get(b"survivor").unwrap().as_deref(),
+            Some(b"keep".as_slice())
+        );
+    }
+
+    /// Regression: unrelated `flush()` and `ingest_sorted()` calls after a
+    /// sweep (and even with > `DEAD_KEY_PRUNE_PER_FLUSH` absent registrations)
+    /// must not re-arm full-store rewrites when the published SST contains no
+    /// owed key.
+    #[test]
+    fn flush_prunes_settled_dead_keys_and_skips_unrelated_sweep_rearm() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(lazy_delete_sweep_options(), dir.path()).unwrap();
+        db.ingest_sorted([(b"a", b"1"), (b"b", b"2")]).unwrap();
+
+        let baseline = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        db.lazy_delete(b"a");
+        wait_for_sweep_idle(&db, baseline);
+        assert_eq!(db.get(b"a").unwrap(), None);
+        assert_eq!(db.dead_key_count(), 0);
+        assert!(!db.dead_key_sweep.is_owed());
+
+        let starts_after_sweep = db.dead_key_sweep.started_sweeps.load(Ordering::Acquire);
+        let compactions_after_sweep = db.read.stats.compactions_completed.load(Ordering::Acquire);
+        let compaction_bytes_after_sweep = db
+            .read
+            .stats
+            .compaction_bytes_written
+            .load(Ordering::Acquire);
+        for (k, v) in [(b"c", b"3"), (b"d", b"4"), (b"e", b"5")] {
+            db.put(k, v).unwrap();
+            db.flush().unwrap();
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            db.dead_key_sweep.started_sweeps.load(Ordering::Acquire),
+            starts_after_sweep
+        );
+        assert_eq!(
+            db.read.stats.compactions_completed.load(Ordering::Acquire),
+            compactions_after_sweep
+        );
+        assert_eq!(
+            db.read
+                .stats
+                .compaction_bytes_written
+                .load(Ordering::Acquire),
+            compaction_bytes_after_sweep
+        );
+
+        // Register > DEAD_KEY_PRUNE_PER_FLUSH absent ghost keys so capped
+        // pruning leaves unpruned owed entries; unrelated flushes and ingests
+        // still must not re-arm a full-store sweep.
+        let ghosts: Vec<Vec<u8>> = (0..(DEAD_KEY_PRUNE_PER_FLUSH + 256))
+            .map(|i| format!("ghost_{i:05}").into_bytes())
+            .collect();
+        let before_ghost_sweep = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        db.lazy_delete_batch(&ghosts);
+        wait_for_sweep_idle(&db, before_ghost_sweep);
+
+        let starts_after_ghost = db.dead_key_sweep.started_sweeps.load(Ordering::Acquire);
+        let compactions_after_ghost = db.read.stats.compactions_completed.load(Ordering::Acquire);
+        db.put(b"u_flush", b"1").unwrap();
+        db.flush().unwrap();
+        db.ingest_sorted([(b"u_ingest_a", b"1"), (b"u_ingest_z", b"2")])
+            .unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            db.dead_key_sweep.started_sweeps.load(Ordering::Acquire),
+            starts_after_ghost,
+            "unrelated flush or ingest must not re-arm a sweep for out-of-table owed ghosts"
+        );
+        assert_eq!(
+            db.read.stats.compactions_completed.load(Ordering::Acquire),
+            compactions_after_ghost
+        );
+    }
+
+    /// Regression: when a memtable-resident lazy-delete key is rotated out by
+    /// a filler write and removed by the re-armed sweep, the sweep prunes that
+    /// filtered registration immediately so the next unrelated flush triggers
+    /// no extra sweep.
+    #[test]
+    fn write_rotation_sweep_prunes_filtered_keys_without_follow_up_rearm() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            lazy_delete_sweep_options()
+                .with_write_buffer_size(4096)
+                .with_max_immutable_memtables(2),
+            dir.path(),
+        )
+        .unwrap();
+        db.put(b"rotated", b"value").unwrap();
+        let baseline = db.dead_key_sweep.completed_passes.load(Ordering::Acquire);
+        db.lazy_delete(b"rotated");
+        wait_for_sweep_idle(&db, baseline);
+
+        db.put(b"filler", &[0x77u8; 8192]).unwrap();
+        wait_for_key_absent(&db, b"rotated");
+        wait_for_sweep_idle(&db, baseline + 1);
+        assert_eq!(db.dead_key_count(), 0);
+        assert!(!db.dead_key_sweep.is_owed());
+
+        let starts = db.dead_key_sweep.started_sweeps.load(Ordering::Acquire);
+        let compactions = db.read.stats.compactions_completed.load(Ordering::Acquire);
+        db.put(b"unrelated_after_rotation", b"1").unwrap();
+        db.flush().unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        assert_eq!(
+            db.dead_key_sweep.started_sweeps.load(Ordering::Acquire),
+            starts
+        );
+        assert_eq!(
+            db.read.stats.compactions_completed.load(Ordering::Acquire),
+            compactions
         );
     }
 

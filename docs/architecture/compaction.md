@@ -66,19 +66,21 @@ by a later rewrite. Pending registrations are lost at restart. A positive
 the threshold. The request belongs to the registrations live at that crossing,
 and a registration added while the registry is still at or above the threshold
 joins it. It is forgotten once every owed registration has been pruned, so a
-registration added later below the threshold never inherits it. While such a
-request is still owed, a flush or sorted ingestion that publishes an SST
-re-arms the sweep, because an earlier pass could not inspect that file.
+registration added later below the threshold never inherits it. While such a request is still owed, a flush or sorted ingestion that publishes
+an SST covering an owed key re-arms the sweep, because an earlier pass could
+not inspect that file.
 Registrations that have not joined an owed cohort do not arm a sweep from
 publication, and writes to an active memtable alone do not re-arm it, so neither
 can cause repeated rewrites. The scheduler coalesces a request that arrives
 during a running pass, revisits levels after waiting for a claim or after a
 concurrent compaction installs output during the pass, and retries
 after snapshots drop.
-Flush, `DB::ingest_sorted()`, and `DB::compact()` prune registrations across
-the store once the keys are gone; `DB::compact_range(begin, end)` prunes
-registrations inside `[begin, end)`, leaving any out-of-range keys removed from
-wider overlapping files to later flushes or a full `DB::compact()`.
+Background compactions and sweeps prune keys removed by their installed filter
+passes once no visible version remains; flush, `DB::ingest_sorted()`, and
+`DB::compact()` prune registrations across the store once the keys are gone,
+and `DB::compact_range(begin, end)` prunes registrations inside `[begin, end)`,
+leaving any out-of-range keys removed from wider overlapping files to later
+flushes or a full `DB::compact()`.
 [Filter contract](../../src/options.rs) · [Lazy-delete tests](../../tests/lazy_delete.rs)
 
 ## Install and retire files

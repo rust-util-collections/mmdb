@@ -64,6 +64,15 @@ impl SkipListMemTable {
         self.map.lower_bound(user, tag)
     }
 
+    pub(super) fn contains_user_key(&self, user: &[u8]) -> bool {
+        let tag =
+            (!pack_sequence_and_type(crate::types::MAX_SEQUENCE_NUMBER, ValueType::RangeDeletion))
+                .to_be_bytes();
+        self.map
+            .lower_bound(user, &tag)
+            .is_some_and(|(encoded, _)| InternalKeyRef::new(encoded).user_key() == user)
+    }
+
     pub fn get_ref_with_seq(
         &self,
         user: &[u8],

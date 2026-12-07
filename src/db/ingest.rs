@@ -305,8 +305,27 @@ impl DB {
         drop(claim);
         drop(_build);
         drop(_leader);
+        let first_user_key = types::user_key(
+            &outputs
+                .first()
+                .expect("nonempty ingest outputs")
+                .smallest_key,
+        );
+        let last_user_key =
+            types::user_key(&outputs.last().expect("nonempty ingest outputs").largest_key);
         self.prune_settled_dead_keys(Some(DEAD_KEY_PRUNE_PER_FLUSH), None, None);
-        if super::flush::rearm_dead_key_sweep(&self.dead_keys, &self.dead_key_sweep) {
+        let span_owed = {
+            let _dead = self.dead_keys.read();
+            self.dead_key_sweep
+                .owed_in_inclusive_range(first_user_key, last_user_key)
+        };
+        if !span_owed.is_empty() {
+            self.prune_settled_candidates(span_owed);
+        }
+        if super::flush::rearm_dead_key_sweep_if(&self.dead_keys, &self.dead_key_sweep, |owed| {
+            owed.iter()
+                .any(|k| k.as_slice() >= first_user_key && k.as_slice() <= last_user_key)
+        }) {
             self.read.signal_compaction();
         }
 

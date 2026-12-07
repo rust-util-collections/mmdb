@@ -375,7 +375,7 @@ pub(super) struct FlushContext {
     pub(super) dead_key_sweep: Arc<DeadKeySweepScheduler>,
 }
 
-/// Re-arm the owed dead-key sweep when a flush publishes its SST.
+/// Re-arm the owed dead-key sweep when a publication matches `should_rearm`.
 ///
 /// The registry contents and the owed cohort are read, and the queue request
 /// is recorded, under the registry lock. `register_dead_key` adds to the
@@ -386,9 +386,10 @@ pub(super) struct FlushContext {
 /// unowed queue request.
 ///
 /// Returns whether a sweep was re-armed.
-pub(super) fn rearm_dead_key_sweep(
+pub(super) fn rearm_dead_key_sweep_if(
     dead_keys: &RwLock<HashSet<Vec<u8>>>,
     scheduler: &DeadKeySweepScheduler,
+    should_rearm: impl FnOnce(&HashSet<Vec<u8>>) -> bool,
 ) -> bool {
     #[cfg(test)]
     {
@@ -401,11 +402,36 @@ pub(super) fn rearm_dead_key_sweep(
         }
     }
     let dead_keys = dead_keys.read();
-    let owed = scheduler.is_owed() && !dead_keys.is_empty();
+    let owed = !dead_keys.is_empty() && scheduler.is_owed_matching(should_rearm);
     if owed {
         scheduler.queue();
     }
     owed
+}
+
+/// Unconditionally re-arm any live owed dead-key sweep.
+#[cfg(test)]
+pub(super) fn rearm_dead_key_sweep(
+    dead_keys: &RwLock<HashSet<Vec<u8>>>,
+    scheduler: &DeadKeySweepScheduler,
+) -> bool {
+    rearm_dead_key_sweep_if(dead_keys, scheduler, |_| true)
+}
+
+/// Lock-free check for whether `mem` holds any point entry matching `owed`.
+fn memtable_contains_any_owed_key(mem: &MemTable, owed: &HashSet<Vec<u8>>) -> bool {
+    if owed.is_empty() {
+        return false;
+    }
+    let probe_limit = (mem.approximate_size() / 32).max(16);
+    if owed.len() <= probe_limit {
+        owed.iter().any(|key| mem.contains_user_key(key))
+    } else {
+        mem.iter_ref().any(|(ikey, _)| {
+            let ikey = crate::types::InternalKeyRef::new(ikey);
+            ikey.value_type() != ValueType::RangeDeletion && owed.contains(ikey.user_key())
+        })
+    }
 }
 
 pub(super) fn file_metadata((number, result): (u64, TableBuildResult)) -> FileMetaData {
@@ -591,7 +617,12 @@ impl FlushContext {
         // `clear_dead_keys`/pruning remove entries there, so a prune that is
         // followed by a fresh below-threshold registration cannot pair the
         // stale request with the new registration.
-        rearm_dead_key_sweep(&self.dead_keys, &self.dead_key_sweep);
+        // Only re-arm when the flushed memtable actually published a point
+        // entry for an owed registration: an unrelated flush must not wake a
+        // full-store rewrite for registrations already absent from this table.
+        rearm_dead_key_sweep_if(&self.dead_keys, &self.dead_key_sweep, |owed| {
+            memtable_contains_any_owed_key(&frozen.old_mem, owed)
+        });
         let old_wal = self
             .storage_path
             .join(format!("{:06}.wal", frozen.old_wal_number));

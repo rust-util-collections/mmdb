@@ -223,7 +223,7 @@ registrations live at that crossing, and a registration added while the registry
 is still at or above the threshold joins it. The request is forgotten once every
 owed registration has been pruned, so a registration added later below the
 threshold does not inherit it. While the request is still owed, a flush or
-sorted ingestion that publishes an SST re-arms the sweep. Closing the handle
+sorted ingestion that publishes an SST covering an owed key re-arms the sweep. Closing the handle
 does not wait for an owed sweep, so a pending registration is not guaranteed
 to be applied before `close` returns.
 [Compaction and snapshots](architecture/compaction.md)

@@ -525,6 +525,15 @@ impl MemTable {
         self.inner.same_key_metadata(key)
     }
 
+    /// Whether this memtable contains any point entry (`Value` or `Deletion`)
+    /// for `key`. Lock-free and allocation-free.
+    pub(crate) fn contains_user_key(&self, key: &[u8]) -> bool {
+        if !self.has_point_entries.load(Ordering::Acquire) || self.metadata_charge_bound(key) == 0 {
+            return false;
+        }
+        self.inner.contains_user_key(key)
+    }
+
     pub(crate) fn borrow_point_value<'a>(
         &'a self,
         key: &[u8],

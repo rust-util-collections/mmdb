@@ -138,8 +138,9 @@ pub struct DbOptions {
     /// scheduled: every populated level is force-rewritten through the
     /// compaction filter so the registered keys are physically removed
     /// even when no organic compaction is pending. While that sweep is still
-    /// owed, a flush or sorted ingestion that publishes an SST re-arms it,
-    /// because a pass that ran before publication could not inspect it. The
+    /// owed, a flush or sorted ingestion that publishes an SST covering an
+    /// owed key re-arms it, because a pass that ran before publication could
+    /// not inspect it. The
     /// request belongs to the registrations live when the threshold was
     /// crossed, and a registration added while the registry is still at or
     /// above the threshold joins it. It is forgotten once every owed

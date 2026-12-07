@@ -13,8 +13,13 @@ Derive edges from live code (`src/db.rs`, `src/db/flush.rs`, `src/db/read.rs`, `
 
 `dead_keys` nests `dead_key_sweep.owed`: registration, pruning and
 `clear_dead_keys` mutate the owed threshold cohort only while holding the
-registry write lock, and the flush re-arm reads the registry and the cohort
-together under the registry read lock.
+registry write lock, and the flush/ingest re-arm reads the registry and the
+cohort together under the registry read lock.
+
+`filtered_dead_keys` is a standalone leaf lock: `LazyDeleteFilter::filter`
+releases `dead_keys` before recording a matched key, and `clear_dead_keys`,
+`close`, `Drop`, and post-compaction/sweep pruning acquire it only when no
+other lock is held.
 
 `flush_queue.crash_discard` is a leaf lock in production: crash-mode publication
 and discarding a locally prepared standby WAL hold it across the mode check and
