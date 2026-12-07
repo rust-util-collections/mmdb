@@ -78,7 +78,7 @@ commands explicitly. Each skill's `agents/openai.yaml` preserves explicit-only
 selection with `allow_implicit_invocation: false`.
 
 - [`$x-tidy-docs`](.agents/skills/x-tidy-docs/SKILL.md) — tidy all project documentation or the specified paths in the working tree
-- [`$x-review`](.agents/skills/x-review/SKILL.md) — review a scope (default: latest commit) and report findings in the response
+- [`$x-review`](.agents/skills/x-review/SKILL.md) — review a scope (default: latest commit), report findings in the response, and reconcile `docs/audit.md`, reporting its decisions
 - [`$x-fix`](.agents/skills/x-fix/SKILL.md) — resolve Open findings, one validated commit each
 - [`$x-commit`](.agents/skills/x-commit/SKILL.md) — review and commit the selected changes
 - [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — review, repair and locally commit one scope (default: latest commit).
