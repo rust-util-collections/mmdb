@@ -33,7 +33,7 @@ the implementation and its invariants. [Storage architecture](architecture.md) Â
 ## Evaluate or maintain MMDB
 
 - For performance results, select the workload and host. Each report links its
-  measurements, controls, and reproduction instructions. [Benchmark index](benchmarks/README.md)
+  measurements, controls, and reproduction instructions. [Benchmark index](archived/benchmarks/README.md)
 - For development commands, conventions, and explicitly invoked project
   workflows, start with the [contributor guide](../AGENTS.md).
 - For a change under review, match the affected source area to its invariants

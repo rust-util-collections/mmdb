@@ -4,7 +4,7 @@ The optimized `engine_profile` benchmark measures foreground puts, bulk
 writes, pinned reads, fresh and held snapshots, memory usage, and recovery
 of a known residual WAL. Each arm runs in a fresh process and owns its DB
 directories under `TMPDIR`. The ordinary binary measures latency, while
-`bench-metrics` provides separate per-thread phase timings. [Driver](../../../benches/engine_profile/main.rs)
+`bench-metrics` provides separate per-thread phase timings. [Driver](../../../../benches/engine_profile/main.rs)
 
 Jump to the [workload settings](#workloads) or [build and run commands](#build-and-run) to reproduce the trials.
 
@@ -139,7 +139,7 @@ open and verified every recovered row. All 70 processes passed.
 At 100,000 rows and immutable depth four, the 6 MiB writable buffer
 peaked at 14.0 MiB on open versus 23.2 MiB for the 16 MiB buffer.
 Read-only open keeps replayed entries in memory and peaked at 23.2 MiB
-on that fixture. [All reopen geometries](reopen-summary.csv) · [Raw reopen data](final-reopen.jsonl.gz) · [Reopen implementation](../../../benches/engine_profile/reopen.rs)
+on that fixture. [All reopen geometries](reopen-summary.csv) · [Raw reopen data](final-reopen.jsonl.gz) · [Reopen implementation](../../../../benches/engine_profile/reopen.rs)
 
 ## Workloads
 
@@ -193,7 +193,7 @@ resident bytes from `getrusage(RUSAGE_SELF)`, and user plus system CPU
 ticks from `times`. The RSS fields use KiB on both Linux and macOS.
 
 ```sh
-runner=docs/benchmarks/engine-profile/run.py
+runner=docs/archived/benchmarks/engine-profile/run.py
 python3 "$runner" mixed ./control mixed.jsonl.gz \
   --metrics ./instrumented --cpus 4-7 --tmpdir "$scratch"
 python3 "$runner" memory ./control memory.jsonl.gz \
@@ -207,16 +207,16 @@ The extended trials use a fixed request count for memory and a fixed
 offered rate for handoff.
 
 ```sh
-python3 docs/benchmarks/engine-profile/run.py memory-tail ./control tail.jsonl.gz \
+python3 docs/archived/benchmarks/engine-profile/run.py memory-tail ./control tail.jsonl.gz \
   --cpus 4-7 --tmpdir "$scratch" --ops 20000 --seed 20461125
-python3 docs/benchmarks/engine-profile/extend_handoff.py ./control ./candidate extended.jsonl.gz \
+python3 docs/archived/benchmarks/engine-profile/extend_handoff.py ./control ./candidate extended.jsonl.gz \
   --cpus 4-7 --tmpdir "$scratch" --rate 18911
 ```
 
 The published memory packet can also be checked directly from the repository root.
 
 ```sh
-profiles=docs/benchmarks/engine-profile
+profiles=docs/archived/benchmarks/engine-profile
 python3 -B "$profiles/summarize.py" "$profiles/final-memory.jsonl.gz"
 python3 -B -m unittest discover -s "$profiles" -p 'test_*.py'
 ```

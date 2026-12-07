@@ -44,7 +44,7 @@ counters use file lengths and exclude trivial moves. Cold logical bytes
 come from the diagnostic row collector. Counters ending `after_workers`
 cover foreground completion, the final counters include the close/drain.
 
-Build [the driver](../../../benches/l0_profile.rs) in a serial worktree and
+Build [the driver](../../../../benches/l0_profile.rs) in a serial worktree and
 one with the [two-range patch](two-range.patch) applied. The patch applies
 at `5528950`. At the measured revision `c8b4d40`, use the version of the
 patch from `538678e`. Build each revision into a separate target directory
@@ -92,7 +92,7 @@ to the same whole-L0 claim. Its aggregate key span includes the cold gap,
 and the extra files reach the existing L0 thresholds sooner. The candidate
 test covers a range deletion across the cut and the visibility of boundary
 versions through flush, compaction and writable reopen.
-[Picker implementation](../../../src/compaction/leveled.rs)
+[Picker implementation](../../../../src/compaction/leveled.rs)
 
 ### Replay the prefix-cut trial
 

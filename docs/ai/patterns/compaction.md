@@ -26,7 +26,7 @@ deeper-level parallel test exercises a different path. With `bench-metrics`,
 the number of jobs with multiple target files, ranges started, peak
 simultaneous ranges on one DB, and jobs that joined multiple ranges measure
 different events. A trivial move adds zero rewritten SST bytes. The
-[two-range experiment](../../benchmarks/l0-profile/) records the tested
+[two-range experiment](../../archived/benchmarks/l0-profile/) records the tested
 prototype and the outstanding foreground read-latency guardrail.
 
 ## Checklist

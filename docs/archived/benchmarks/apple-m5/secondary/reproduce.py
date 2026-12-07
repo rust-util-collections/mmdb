@@ -13,7 +13,7 @@ import sys
 import tarfile
 
 REPO = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
-DOCS = REPO / "docs/benchmarks"
+DOCS = REPO / "docs/archived/benchmarks"
 CUT = DOCS / "l0-profile/prefix-cuts"
 TRACE = DOCS / "engine-profile/writer-trace"
 REVS = {"control": "552895056040d660d32f0e447cb3b6cb8d91a4cf",

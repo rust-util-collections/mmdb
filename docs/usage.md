@@ -70,7 +70,7 @@ with `with_*` setters. The values below are for `DbOptions::default()`.
 To share a block cache across databases, pass the same pool using
 `with_block_cache(Some(pool))`. The pool sets both stores' capacities.
 The four-host study measured the effects of cache size, compression, and
-write-buffer settings under specific workloads. [Tuning measurements](benchmarks/four-host/README.md)
+write-buffer settings under specific workloads. [Tuning measurements](archived/benchmarks/four-host/README.md)
 
 ## Write and choose durability
 

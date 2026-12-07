@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-mmdb = { path = "../../.." }
+mmdb = { path = "../../../.." }
 
 [profile.release]
 opt-level = 3

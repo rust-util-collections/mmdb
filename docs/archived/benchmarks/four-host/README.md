@@ -190,7 +190,7 @@ existing setters to select a geometry with a measured local tradeoff.
 Run `cargo run --example shard_buffers` to try both layouts in
 temporary databases. Each uses the same 256 MiB-per-store cache pool and
 eight-byte prefix. The example prints the nominal write-buffer allowance
-for each layout, including its active memtable. [Rust configuration example](../../../examples/shard_buffers.rs)
+for each layout, including its active memtable. [Rust configuration example](../../../../examples/shard_buffers.rs)
 
 ### Sixteen write-active shards
 

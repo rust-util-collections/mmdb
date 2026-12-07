@@ -192,10 +192,10 @@ a time on an idle machine. For example, set `L0_CONTROL` to the production
 test. Run this command from the repository root.
 
 ```sh
-python3 -B docs/benchmarks/apple-m5/replay_engine.py \
-  docs/benchmarks/apple-m5/engine/l0-fence-1-5.jsonl.gz fence-repeat.jsonl.gz \
+python3 -B docs/archived/benchmarks/apple-m5/replay_engine.py \
+  docs/archived/benchmarks/apple-m5/engine/l0-fence-1-5.jsonl.gz fence-repeat.jsonl.gz \
   --tmpdir "$SCRATCH" --binary l0 "$L0_CONTROL"
-python3 -B docs/benchmarks/apple-m5/summarize_engine.py fence-repeat.jsonl.gz
+python3 -B docs/archived/benchmarks/apple-m5/summarize_engine.py fence-repeat.jsonl.gz
 ```
 
 Engine profiles report Darwin task resident bytes and `getrusage`
@@ -215,14 +215,14 @@ prefix candidate runs both boundary tests before timing. [Build and host record]
 
 ```sh
 area=target/native-m5-secondary
-driver=docs/benchmarks/apple-m5/secondary/reproduce.py
+driver=docs/archived/benchmarks/apple-m5/secondary/reproduce.py
 python3 -B "$driver" prepare "$area"
 python3 -B "$driver" build "$area"
 python3 -B "$driver" run "$area"
-python3 -B docs/benchmarks/apple-m5/secondary/analyze.py "$area/results"
+python3 -B docs/archived/benchmarks/apple-m5/secondary/analyze.py "$area/results"
 ```
 
 To verify the archived measurements directly, run
-`python3 -B docs/benchmarks/apple-m5/secondary/analyze.py docs/benchmarks/apple-m5/secondary`
+`python3 -B docs/archived/benchmarks/apple-m5/secondary/analyze.py docs/archived/benchmarks/apple-m5/secondary`
 from the repository root. This checks workload sizes, trace hashes,
 scheduled arrivals, and reconstructed acknowledgements. [Analysis script](secondary/analyze.py)

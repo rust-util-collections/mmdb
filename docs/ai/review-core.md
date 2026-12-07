@@ -28,7 +28,7 @@ to unsupported architectures under `Won't Fix`.
 | Public operations, errors, defaults | [Usage guide](../usage.md), public rustdoc on the items re-exported by [the crate root](../../src/lib.rs), and the corresponding API tests |
 | Read, write, compaction, or resource behavior | The relevant chapter in the [architecture subsystem map](../architecture.md#subsystem-map), its implementation, and its tests |
 | Persistence and version compatibility | [Database files and recovery](../architecture/recovery.md), [upgrade guide](../migration.md), and the [native v5 fixture](../../tests/fixtures/v5.0.1/) |
-| Engine performance, diagnostics, or historical comparisons | [Benchmark reports](../benchmarks/README.md) and [performance priorities](#performance-priorities). Match the revision, feature flags, workload and counter scope to the claim. |
+| Engine performance, diagnostics, or historical comparisons | [Benchmark reports](../archived/benchmarks/README.md) and [performance priorities](#performance-priorities). Match the revision, feature flags, workload and counter scope to the claim. |
 | Skill scope, outputs, and validation | [Project guide](../../AGENTS.md#skills), each project skill's entry point and its `agents/openai.yaml`, [workflow policy](workflow-policy.md) and [commit protocol](commit-protocol.md) |
 
 The [documentation index](../README.md) connects the user guides, architecture
@@ -67,7 +67,7 @@ Guides live under `docs/ai/patterns/`. Map `tests/**` (`crash_recovery`,
 `shared_cache`, `grouped_reads`, `read_only`, `cold_read_and_options`,
 `arena_miri`), `benches/**`, `examples/**`,
 CI/Makefile/`.gitignore`, public docs, `.agents/**`, and `docs/ai/**` to the
-subsystems they exercise or document. Under `docs/benchmarks/**`, distinguish
+subsystems they exercise or document. Under `docs/archived/benchmarks/**`, distinguish
 executable drivers and result validators from archived patches and raw data.
 Use the recorded revisions to identify measured code.
 
@@ -153,7 +153,7 @@ operation class, offered load, CPU and memory budgets, and actual worker or
 shard scope. Compare paired changes against control-to-control variation.
 A candidate remains provisional while a protected latency, throughput, or
 resource budget is unresolved. Keep raw runs and deferred prototypes with
-their [benchmark report](../benchmarks/README.md).
+their [benchmark report](../archived/benchmarks/README.md).
 
 - **Writers.** Measure arrival-to-ack and service latency separately. Use
   ordinary builds for the latency comparison and separate `bench-metrics`
@@ -166,7 +166,7 @@ their [benchmark report](../benchmarks/README.md).
   device traffic separately. Claims about a caller require measuring the
   complete operation on the same graph or collection. The 32-key engine
   workload and the VSDB VecDex query gave different results.
-  [Grouped reads](../benchmarks/grouped-reads/README.md) · [VSDB application results](../benchmarks/README.md#vsdb-application-results)
+  [Grouped reads](../archived/benchmarks/grouped-reads/README.md) · [VSDB application results](../archived/benchmarks/README.md#vsdb-application-results)
 - **Maintenance.** Occasional cleanup can take longer for correctness or
   simplicity. Keep tool-specific optimizations in the tool. Before adding state, locking or branches to
   the engine, establish a measurable benefit to normal operations. For

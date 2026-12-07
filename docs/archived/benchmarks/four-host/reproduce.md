@@ -15,7 +15,7 @@ external measurement tools for the `828e47a` campaign.
 git clone "$source" "$work/clone"
 git -C "$work/clone" checkout --detach 828e47a1d019e3fd0854a3d9a0d98b72e873350c
 cd "$work/clone"
-gzip -dc docs/benchmarks/apple-m5/bench.Cargo.lock.gz > Cargo.lock
+gzip -dc docs/archived/benchmarks/apple-m5/bench.Cargo.lock.gz > Cargo.lock
 cargo test --locked --test grouped_reads --test crash_recovery
 cargo bench --locked --no-run --bench engine_profile
 cargo bench --locked --no-run --bench grouped_reads --features test-utils
@@ -41,14 +41,14 @@ MMDB with its default features. [Storage lock](storage.lock.gz) ·
 ## Execute one experiment at a time per machine
 
 - For grouped reads, prepare fixtures of 262,144 and 1,048,576 rows on
-  each relevant volume. Use `docs/benchmarks/grouped-reads/trials.py`
+  each relevant volume. Use `docs/archived/benchmarks/grouped-reads/trials.py`
   with the frozen revision, base seed 20261125, fanout 32 and the
   sample counts from the protocol. The warm clustered workload is in
   the `primary` matrix. Record whole-device sectors and ARC hits and
   misses on ZFS. Preserve unsuccessful qualifications alongside the
   measurements. [Grouped workload](../grouped-reads/README.md)
 - Replay the complete 80-process memory schedule per path with the
-  frozen engine's `docs/benchmarks/apple-m5/replay_engine.py`. On Linux
+  frozen engine's `docs/archived/benchmarks/apple-m5/replay_engine.py`. On Linux
   run the Python process under `taskset -c "$cpus"` so all measured
   children inherit the selected four cores. Host receipts document the
   effective affinity. On macOS use the native scheduler. The replay
@@ -76,7 +76,7 @@ MMDB with its default features. [Storage lock](storage.lock.gz) ·
   driver](../cache-capacity/README.md) with the same frozen engine.
 
 ```sh
-taskset -c "$cpus" python3 -B docs/benchmarks/apple-m5/replay_engine.py \
+taskset -c "$cpus" python3 -B docs/archived/benchmarks/apple-m5/replay_engine.py \
   "$campaign/memory-plan.jsonl.gz" memory.jsonl.gz --tmpdir "$scratch" --binary control "$engine"
 python3 -B "$campaign/storage_trials.py" "$storage" storage.jsonl.gz \
   --cpus "$cpus" --devices "$devices" --scratch "$scratch" --stack "$stack" --revision "$revision"

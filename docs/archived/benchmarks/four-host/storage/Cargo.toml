@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-mmdb = { path = "../../../.." }
+mmdb = { path = "../../../../.." }
 tempfile = "3.27.0"
 libc = "0.2.191"
 

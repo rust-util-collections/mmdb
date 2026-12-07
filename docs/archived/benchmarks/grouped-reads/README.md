@@ -7,7 +7,7 @@ five favorable pairs, largest scalar/scalar change 7.41%). Index/data block
 acquisitions fell from 64 to 3.07 per request. The public API resolves up to
 32 keys against one view and sequence, retains the validated blocks in two
 SST cursors and restores the original input order. The same snapshot and
-result lifetime apply to both benchmark arms. [Implementation](../../../src/db/read.rs) · [Regression tests](../../../tests/grouped_reads.rs)
+result lifetime apply to both benchmark arms. [Implementation](../../../../src/db/read.rs) · [Regression tests](../../../../tests/grouped_reads.rs)
 
 Separate production builds with default features confirmed a **37.55%**
 paired p99 reduction on the single-SST workload and **26.79%** on a
@@ -97,12 +97,12 @@ fixture. Set `probe` to the executable Cargo prints and `fixture` to an
 unused directory. Set `cpus` to the desired affinity on Linux or to
 `native` for macOS scheduling.
 The runner stores the executable and fixture digests beside each output CSV.
-[Rust benchmark](../../../benches/grouped_reads.rs) · [Apple M5 results and I/O accounting](../apple-m5/README.md)
+[Rust benchmark](../../../../benches/grouped_reads.rs) · [Apple M5 results and I/O accounting](../apple-m5/README.md)
 
 ```sh
 cargo bench --features test-utils --bench grouped_reads --no-run
 "$probe" prepare "$fixture" 262144
-python3 -B docs/benchmarks/grouped-reads/trials.py "$probe" "$fixture" primary.csv \
+python3 -B docs/archived/benchmarks/grouped-reads/trials.py "$probe" "$fixture" primary.csv \
     --matrix primary --samples 300000 --cpus "$cpus" --revision HEAD
 ```
 
@@ -110,7 +110,7 @@ The published runs and analysis tests can be checked directly from the
 repository root.
 
 ```sh
-bench=docs/benchmarks/grouped-reads
+bench=docs/archived/benchmarks/grouped-reads
 results="$bench/results/final"
 python3 -B "$bench/summarize.py" \
     "$results/primary.csv" "$results/warm.csv" "$results/page.csv" \

@@ -97,6 +97,6 @@ already-created iterators can outlive the DB. [Shutdown paths and tests](../src/
 
 | Feature and API | What the measurement covers |
 |---|---|
-| `bench-metrics` · `take_thread_write_profile()` | Drains the calling thread's counters. A group leader records WAL, apply, and freeze stages for the group. Follower wait times can overlap those stages. [Write-stage workloads](benchmarks/engine-profile/README.md) |
-| `bench-metrics` · `L0CompactionProfile` | Tracks L0 file counts, logical input bytes, bytes rewritten, and subcompaction concurrency. A trivial move rewrites zero SST bytes. [L0 measurements](benchmarks/l0-profile/README.md) |
-| `test-utils` · `DB::simulate_crash()`, `point_table_probes()`, `PinnedSlice::sst_backing_charge()` | Test helpers discard buffered tails for recovery tests or attribute SST probes and retained blocks. Under Miri, `concurrent_arena_pins()` exercises memtable pin lifetimes. [Public exports](../src/lib.rs) · [Grouped-read trials](benchmarks/grouped-reads/README.md) |
+| `bench-metrics` · `take_thread_write_profile()` | Drains the calling thread's counters. A group leader records WAL, apply, and freeze stages for the group. Follower wait times can overlap those stages. [Write-stage workloads](archived/benchmarks/engine-profile/README.md) |
+| `bench-metrics` · `L0CompactionProfile` | Tracks L0 file counts, logical input bytes, bytes rewritten, and subcompaction concurrency. A trivial move rewrites zero SST bytes. [L0 measurements](archived/benchmarks/l0-profile/README.md) |
+| `test-utils` · `DB::simulate_crash()`, `point_table_probes()`, `PinnedSlice::sst_backing_charge()` | Test helpers discard buffered tails for recovery tests or attribute SST probes and retained blocks. Under Miri, `concurrent_arena_pins()` exercises memtable pin lifetimes. [Public exports](../src/lib.rs) · [Grouped-read trials](archived/benchmarks/grouped-reads/README.md) |

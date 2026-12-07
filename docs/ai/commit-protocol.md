@@ -41,7 +41,7 @@ by this invocation.
 3. Smallest proving tests (never `tests/scale_profile.rs`, never `--release`,
    never the full suite per unit):
    - prose-only changes → no Rust tests; apply the documentation checks above.
-     Under `docs/benchmarks/`, executable drivers and validators use the
+     Under `docs/archived/benchmarks/`, executable drivers and validators use the
      corresponding benchmark README. Run the affected checker against its
      recorded inputs or focused tests, checking operation counts and controls.
    - single subsystem → targeted `--lib <filter>` plus the integration binary
@@ -171,7 +171,7 @@ For a root `Cargo.toml` hit, inspect the diff and confirm the changed lines are
 shipped dependency or feature entries; pure `package.version` or manifest
 metadata edits do not owe a bump. Work outside the whitelist — documentation and
 other non-source content, the audit registry, tests, benches, examples,
-standalone benchmark crates under `docs/benchmarks/`, CI configuration, and repository meta files — never
+standalone benchmark crates under `docs/archived/benchmarks/`, CI configuration, and repository meta files — never
 triggers a version change, including when those paths contain `.rs` files.
 
 Scope eligibility:

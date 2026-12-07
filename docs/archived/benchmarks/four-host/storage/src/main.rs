@@ -49,7 +49,7 @@ fn disk_reads() -> u64 {
 }
 
 // Match the Python driver's device-name grammar in
-// docs/benchmarks/four-host/retest_storage.py:
+// docs/archived/benchmarks/four-host/retest_storage.py:
 // re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", name)
 fn valid_device_name(name: &str) -> bool {
     let mut bytes = name.bytes();
@@ -263,7 +263,7 @@ mod tests {
     fn device_name_matches_driver_grammar() {
         // Expected values are the Python driver's own verdicts for
         // re.fullmatch(DEVICE_NAME, name) in
-        // docs/benchmarks/four-host/retest_storage.py. The four-host
+        // docs/archived/benchmarks/four-host/retest_storage.py. The four-host
         // test_analysis.py suite re-evaluates this same table against that
         // expression, so a drift in either grammar is caught.
         let cases = [

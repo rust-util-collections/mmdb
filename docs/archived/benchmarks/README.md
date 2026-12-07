@@ -5,7 +5,7 @@ were collected on MMDB v5 revisions. Each report identifies its fixture,
 binary or source revision, controls, and raw observations. To measure the
 code in this checkout, use the commands
 under [Run a benchmark](#run-a-benchmark). For the current API guarantees,
-see the [usage guide](../usage.md).
+see the [usage guide](../../usage.md).
 
 ## Four-host tuning study
 
@@ -88,5 +88,5 @@ profile defaults to two immutable memtables and accepts
 `MMDB_PROFILE_IMMUTABLES` to change the limit. The engine profile records
 stage timings in a separate `bench-metrics` build. Use the report's pinned
 revision and settings to reproduce a historical result.
-[Criterion driver](../../benches/benchmarks.rs) · [Concurrent reader/writer profile](../../benches/read_write_profile.rs) ·
+[Criterion driver](../../../benches/benchmarks.rs) · [Concurrent reader/writer profile](../../../benches/read_write_profile.rs) ·
 [Engine profile settings](engine-profile/README.md#workloads)

@@ -41,8 +41,8 @@ The WAL creation failure fixture had a separate scheduling dependency. Its
 first write could trigger standby WAL preparation and let the worker use the
 file number reserved by the test. The test now keeps the write below that
 threshold and verifies the foreground creation failure, retained writer and
-data after reopen. [Regression test](../../../src/db/flush.rs) ·
-[Test launcher](../../../tools/with-test-fds.sh)
+data after reopen. [Regression test](../../../../src/db/flush.rs) ·
+[Test launcher](../../../../tools/with-test-fds.sh)
 
 A second low-limit control ran the full suite with one test thread. The
 old `test_multi_thread_compaction` alone could exhaust 256 descriptors:
@@ -55,7 +55,7 @@ every value afterwards. With soft limit 128 and hard limit 256, both debug
 and release passed five consecutive focused runs. The final full
 `make test` also passed at hard limit 256 with one test thread, with
 identical per-binary counts to the run that raised the soft limit to
-4,096. [Integration fixture](../../../tests/integration.rs) · [Both complete runs](validation.json)
+4,096. [Integration fixture](../../../../tests/integration.rs) · [Both complete runs](validation.json)
 
 ## Grouped point reads
 
@@ -106,8 +106,8 @@ SST before timing. Device runs request file-scoped page invalidation every
 128 requests. For this host the evidence is Darwin's per-process
 `ri_diskio_bytesread`. Each warm or page-cache run requires zero measured
 bytes. Each device run requires at least 4 KiB for 95% of the requests in
-**each** arm, including the A/A controls. [Harness](../../../benches/grouped_reads.rs) ·
-[Darwin counters and eviction](../../../benches/grouped_reads/macos.rs)
+**each** arm, including the A/A controls. [Harness](../../../../benches/grouped_reads.rs) ·
+[Darwin counters and eviction](../../../../benches/grouped_reads/macos.rs)
 
 For a repeat, prepare two fresh stores with the repository's
 `grouped_reads prepare DIR ROWS` release executable. Use 262,144 rows for
@@ -115,7 +115,7 @@ the small store and 1,048,576 for the large store. The examples below use
 the executable printed by Cargo, Python 3 and an unused output name.
 
 ```sh
-d=docs/benchmarks/grouped-reads
+d=docs/archived/benchmarks/grouped-reads
 python3 -B "$d/trials.py" "$probe" "$small" warm32.csv \
   --cpus native --revision HEAD --matrix primary --fanout 32 --samples 300000
 python3 -B "$d/trials.py" "$probe" "$large" scattered32.csv \

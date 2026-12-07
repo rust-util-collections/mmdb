@@ -9,7 +9,7 @@ import sys
 import subprocess
 
 root = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
-sys.path.insert(0, str(root / "docs/benchmarks/engine-profile/writer-trace"))
+sys.path.insert(0, str(root / "docs/archived/benchmarks/engine-profile/writer-trace"))
 from replay import load, replay
 
 # Counters aggregated by the prefix summary. Zero is legitimate for stall and

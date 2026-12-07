@@ -100,5 +100,5 @@ root to check the 24 ordinary runs and recompute the per-seed p99s, paired
 bounds and per-worker seal counts from the archived measurements.
 
 ```sh
-python3 -B docs/benchmarks/engine-profile/durable-write/summarize.py
+python3 -B docs/archived/benchmarks/engine-profile/durable-write/summarize.py
 ```

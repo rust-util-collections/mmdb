@@ -45,7 +45,7 @@ def derive(original, version):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('output', type=Path, help='directory for root.lock, storage.lock and capacity.lock')
-    cli.add_argument('--manifest', type=Path, default=HERE.parents[2] / 'Cargo.toml',
+    cli.add_argument('--manifest', type=Path, default=HERE.parents[3] / 'Cargo.toml',
                      help='MMDB Cargo.toml supplying the target package version')
     cli.add_argument('--check', action='store_true', help='verify the three existing output files')
     args = cli.parse_args()
