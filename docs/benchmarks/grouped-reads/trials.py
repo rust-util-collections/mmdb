@@ -6,7 +6,7 @@ import random
 import subprocess
 from pathlib import Path
 
-from read_evidence import metadata, require_cache_evidence, trial_command
+from read_evidence import OutputReservation, metadata, require_cache_evidence, trial_command
 
 parser = argparse.ArgumentParser()
 parser.add_argument("probe", type=Path)
@@ -43,10 +43,17 @@ if not cells:
 fields = ["round", "pair", "order", "arm", "seed", "regime", "method", "locality",
           "fanout", "samples", "p50_ns", "p99_ns", "blocks", "tables",
           "storage_bytes", "device_requests", "device_p99_ns", "peak_pin_bytes", "pin_budget"]
-metadata(args)
+reservation = OutputReservation(args.output)
+output = reservation.open_csv()
+try:
+    reservation.publish_metadata(metadata(args))
+except BaseException:
+    output.close()
+    reservation.discard()
+    raise
 rng = random.Random(args.seed)
-with args.output.open("x") as f:
-    writer = csv.DictWriter(f, fieldnames=fields, lineterminator="\n")
+with output:
+    writer = csv.DictWriter(output, fieldnames=fields, lineterminator="\n")
     writer.writeheader()
     for iteration in range(5):
         trials = list(itertools.product(cells, ["AA", "AB"]))
@@ -64,7 +71,7 @@ with args.output.open("x") as f:
                 measurements = dict(s.split("=", 1) for s in result.stdout.strip().split())
                 writer.writerow(dict(round=iteration + 1, pair=pair, order=order, arm=arm,
                                      seed=trace_seed, **measurements))
-                f.flush()
+                output.flush()
         print(f"Finished {args.matrix} round {iteration + 1}", flush=True)
 
 require_cache_evidence(args.output)

@@ -2,10 +2,78 @@
 import csv
 from functools import cache
 import hashlib
+import itertools
 import json
 import platform
 import plistlib
 import subprocess
+
+LOCALITIES = ("clustered", "scattered")
+FANOUTS = (1, 8, 32)
+PRIMARY_CELLS = (("warm", "clustered", 32), ("warm", "clustered", 1))
+MATRICES = ("primary", "warm", "page", "device")
+
+
+def driver_cells(matrix):
+    """Cells the driver schedules for a matrix, before selection filters."""
+    if matrix == "primary":
+        return list(PRIMARY_CELLS)
+    if matrix in MATRICES:
+        return [cell for cell in itertools.product((matrix,), LOCALITIES, FANOUTS)
+                if cell not in PRIMARY_CELLS]
+    raise ValueError(f"metadata matrix {matrix!r} is not a driver matrix")
+
+
+def expected_cells(meta):
+    """Complete (regime, locality, fanout) set implied by the recorded schedule."""
+    def fanout(value):
+        if type(value) is not int or value not in FANOUTS:
+            raise ValueError("invalid sidecar fanout")
+        return value
+
+    cells = set(driver_cells(meta.get("matrix")))
+    if meta.get("selected_locality") is not None:
+        cells = {cell for cell in cells if cell[1] == meta["selected_locality"]}
+    if meta.get("selected_fanout") is not None:
+        cells = {cell for cell in cells if cell[2] == fanout(meta["selected_fanout"])}
+    retained = None
+    if meta.get("retained_cells") is not None:
+        retained = {(c["locality"], fanout(c["fanout"])) for c in meta["retained_cells"]}
+    qualified = None
+    if meta.get("selection") is not None:
+        qualified = set()
+        seen = set()
+        for c in meta["selection"]["cells"]:
+            cell = (c["locality"], fanout(c["fanout"]))
+            if cell in seen or type(c.get("qualified")) is not bool:
+                raise ValueError("invalid or duplicate selection cell")
+            seen.add(cell)
+            if c["qualified"]:
+                qualified.add(cell)
+    # Both declarations describe the same retained comparison set. Intersecting
+    # disagreeing declarations would silently drop the cells only one of them
+    # names, so require them to agree instead.
+    if retained is not None and qualified is not None and retained != qualified:
+        raise ValueError(
+            f"retained cells {sorted(retained)} disagree with qualified selection cells "
+            f"{sorted(qualified)}")
+    declared = qualified if qualified is not None else retained
+    if declared is not None:
+        outside = declared - {(cell[1], cell[2]) for cell in cells}
+        if outside:
+            kind = "qualified" if qualified is not None else "retained"
+            raise ValueError(
+                f"{kind} cells {sorted(outside)} are outside the driver matrix/selection cells")
+        cells = {cell for cell in cells if (cell[1], cell[2]) in declared}
+    return cells
+
+
+def expected_order(round_num, pair):
+    """Arm positions the driver records for one pair of one round."""
+    arms = ["baseline", "comparison"]
+    if ((round_num - 1) + (pair == "AB")) % 2:
+        arms.reverse()
+    return {arm: order for order, arm in enumerate(arms, 1)}
 
 
 def file_sha256(path):
@@ -37,7 +105,10 @@ def has_cache_evidence(row):
 def all_request_p99(row):
     if int(row["samples"]) < 10000:
         raise ValueError("a decision trial needs at least 10,000 completed requests")
-    return int(row["p99_ns"])
+    p99 = int(row["p99_ns"])
+    if p99 <= 0:
+        raise ValueError("a decision trial needs a positive all-request p99_ns")
+    return p99
 
 
 @cache
@@ -67,11 +138,26 @@ def expected_table_probes(row, meta):
     return samples * fanout
 
 
+def require_measured_evidence(row):
+    """Reject rows that cannot support a gain calculation on the SST fixture."""
+    all_request_p99(row)
+    if int(row["blocks"]) <= 0:
+        # `blocks` counts block-cache probes (hits plus misses), not physical
+        # storage reads; warm/page arms require zero storage bytes.
+        raise ValueError("a measured run needs positive block probes")
+    peak, budget = int(row["peak_pin_bytes"]), int(row["pin_budget"])
+    if not 0 <= peak <= budget:
+        raise ValueError(f"peak_pin_bytes {peak} is outside 0..pin_budget {budget}")
+
+
 def require_cache_evidence(results):
     with results.open() as f:
         invalid = []
         for i, row in enumerate(csv.DictReader(f), 2):
-            all_request_p99(row)
+            try:
+                require_measured_evidence(row)
+            except ValueError as error:
+                raise ValueError(f"{results}: line {i}: {error}") from error
             if not has_cache_evidence(row):
                 invalid.append(i)
     if invalid:
@@ -81,7 +167,37 @@ def require_cache_evidence(results):
 def verify_block_reuse(control, candidate):
     if (candidate["locality"] == "clustered" and int(candidate["fanout"]) > 1
             and int(candidate["blocks"]) >= int(control["blocks"])):
-        raise ValueError("clustered candidate did not reduce physical block acquisitions")
+        raise ValueError("clustered candidate did not reduce block probes")
+
+
+class OutputReservation:
+    """Reserve this invocation's CSV before publishing its metadata sidecar.
+
+    The CSV is created exclusively first so a refused invocation cannot leave
+    provenance for bytes it does not own. Only files created here are removed
+    on setup failure; a pre-existing output or sidecar is never touched.
+    """
+
+    def __init__(self, output):
+        self.output = output
+        self.metadata_path = output.with_suffix(".metadata.json")
+        self.created = []
+
+    def open_csv(self):
+        handle = self.output.open("x")
+        self.created.append(self.output)
+        return handle
+
+    def publish_metadata(self, meta):
+        with self.metadata_path.open("x") as f:
+            self.created.append(self.metadata_path)
+            json.dump(meta, f, indent=2)
+            f.write("\n")
+
+    def discard(self):
+        for path in reversed(self.created):
+            path.unlink(missing_ok=True)
+        self.created.clear()
 
 
 def metadata(args):
@@ -136,6 +252,4 @@ def metadata(args):
         "trace": "splitmix over power-of-two keys; clustered permutes within consecutive fanout keys, scattered independent",
     }
     meta.update({"selected_fanout": args.fanout, "selected_locality": args.locality})
-    with args.output.with_suffix(".metadata.json").open("x") as f:
-        json.dump(meta, f, indent=2)
-        f.write("\n")
+    return meta

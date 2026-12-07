@@ -6,7 +6,8 @@ from collections import defaultdict
 from pathlib import Path
 from statistics import median
 
-from read_evidence import all_request_p99, expected_table_probes, require_cache_evidence, verify_block_reuse
+from read_evidence import (all_request_p99, expected_cells, expected_order, expected_table_probes,
+                           require_cache_evidence, verify_block_reuse)
 
 
 def summarize_file(path):
@@ -38,11 +39,10 @@ def summarize_file(path):
 
     if not cells:
         raise ValueError(f"{path}: no cells in benchmark CSV")
-    if meta.get("retained_cells") is not None:
-        expected_retained = {(c["locality"], int(c["fanout"])) for c in meta["retained_cells"]}
-        observed_retained = {(loc, fan) for _, loc, fan in cells}
-        if observed_retained != expected_retained:
-            raise ValueError(f"{path}: cells {observed_retained} != retained_cells {expected_retained}")
+    wanted = expected_cells(meta)
+    observed = set(cells)
+    if observed != wanted:
+        raise ValueError(f"{path}: cells {sorted(observed)} != driver matrix/selection cells {sorted(wanted)}")
 
     expected_pairs = {(kind, repeat) for kind in ("AA", "AB") for repeat in range(1, 6)}
     for cell, pairs in sorted(cells.items()):
@@ -57,6 +57,8 @@ def summarize_file(path):
                 if set(arms) != {"baseline", "comparison"}:
                     raise ValueError(f"{path}: incomplete arms in {cell} {(kind, repeat)}")
                 a, b = arms["baseline"], arms["comparison"]
+                if {arm: int(row["order"]) for arm, row in arms.items()} != expected_order(repeat, kind):
+                    raise ValueError(f"{path}: baseline/comparison positions disagree with the alternating schedule order in {cell} {(kind, repeat)}")
                 if a["seed"] != b["seed"] or a["samples"] != b["samples"]:
                     raise ValueError(f"{path}: mismatched seed or samples in {cell} {(kind, repeat)}")
                 expected_b = "grouped" if kind == "AB" else "scalar"
