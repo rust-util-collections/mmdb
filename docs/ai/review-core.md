@@ -28,7 +28,7 @@ to unsupported architectures under `Won't Fix`.
 | Public operations, errors, defaults | [Usage guide](../usage.md), public rustdoc on the items re-exported by [the crate root](../../src/lib.rs), and the corresponding API tests |
 | Read, write, compaction, or resource behavior | The relevant chapter in the [architecture subsystem map](../architecture.md#subsystem-map), its implementation, and its tests |
 | Persistence and version compatibility | [Database files and recovery](../architecture/recovery.md), [upgrade guide](../migration.md), and the [native v5 fixture](../../tests/fixtures/v5.0.1/) |
-| Engine performance or diagnostics | [Benchmark harnesses](../../benches/), [profiling counters](../architecture.md#profiling-foreground-and-background-work), and [performance priorities](#performance-priorities). Match the revision, feature flags, workload and counter scope to the claim. |
+| Engine performance or diagnostics | [Criterion benchmarks](../../benches/benchmarks.rs), [profiling counters](../architecture.md#profiling-foreground-and-background-work), and [performance priorities](#performance-priorities). Match the revision, feature flags, workload and counter scope to the claim. |
 | Skill scope, outputs, and validation | [Project guide](../../AGENTS.md#skills), each project skill's entry point and its `agents/openai.yaml`, [workflow policy](workflow-policy.md) and [commit protocol](commit-protocol.md) |
 
 The [documentation index](../README.md) connects the user guides, architecture
@@ -63,7 +63,7 @@ sections in the coordinator's ledger so each section has one read-only reviewer.
 | test allocator | `src/test_alloc.rs` (test-only thread-local allocation counters) | [unsafe code](patterns/unsafe-audit.md) |
 
 Guides live under `docs/ai/patterns/`. Map `tests/**` (`crash_recovery`,
-`integration`, `e2e_scenarios`, `proptest_db`, `bidi_debug`, `lazy_delete`,
+`integration`, `e2e_scenarios`, `proptest_db`, `lazy_delete`,
 `shared_cache`, `grouped_reads`, `read_only`, `cold_read_and_options`,
 `arena_miri`), `benches/**`, `examples/**`,
 CI/Makefile/`.gitignore`, public docs, `.agents/**`, and `docs/ai/**` to the
@@ -163,7 +163,7 @@ resource budget is unresolved.
   device traffic separately. Claims about a caller require measuring the
   complete operation on the same graph or collection. The 32-key engine
   workload and the VSDB VecDex query gave different results.
-  [Grouped-read harness](../../benches/grouped_reads.rs)
+  [Grouped-read tests](../../tests/grouped_reads.rs)
 - **Maintenance.** Occasional cleanup can take longer for correctness or
   simplicity. Keep tool-specific optimizations in the tool. Before adding state, locking or branches to
   the engine, establish a measurable benefit to normal operations. For

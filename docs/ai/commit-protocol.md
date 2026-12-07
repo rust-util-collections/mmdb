@@ -38,12 +38,12 @@ by this invocation.
      children and can touch unowned files). If an unowned file fails fmt check,
      report it without formatting it. Do not run `make fmt` or bare `cargo fmt`
      unless the user asked for it.
-3. Smallest proving tests (never `tests/scale_profile.rs`, never `--release`,
+3. Smallest proving tests (never `--release`,
    never the full suite per unit):
    - prose-only changes → no Rust tests; apply the documentation checks above;
    - single subsystem → targeted `--lib <filter>` plus the integration binary
      covering any public behavior change (`integration`, `read_only`,
-     `shared_cache`, `grouped_reads`, `lazy_delete`, `bidi_debug`,
+     `shared_cache`, `grouped_reads`, `lazy_delete`,
      `e2e_scenarios`, `proptest_db`, or `cold_read_and_options`). Confirm a
      named filter ran the intended test;
    - WAL / MANIFEST / flush / interrupted-write recovery →
@@ -99,7 +99,6 @@ run the union and report the drift.
 ```bash
 cargo fmt --all -- --check
 cargo check --all-targets
-cargo check --benches --features bench-metrics
 cargo clippy --lib -- -D warnings
 cargo clippy --lib --features bench-metrics -- -D warnings
 cargo clippy --all-targets -- -D warnings
@@ -113,7 +112,6 @@ cargo test --test crash_recovery
 cargo test --test e2e_scenarios
 cargo test --test integration
 cargo test --test proptest_db
-cargo test --test bidi_debug
 cargo test --test lazy_delete
 cargo test --test shared_cache
 cargo test --test grouped_reads
@@ -129,7 +127,7 @@ Notes on gate execution:
   benchmark targets and their counters. Timed trials belong to performance investigations.
 - CI runs correctness tests on x86_64 and AArch64 Linux. Distinguish a native
   execution, an emulated execution, and a cross-compile in the validation report.
-- Exclude `tests/scale_profile.rs` and `--release`.
+- Exclude `--release`.
 - `tests/read_only.rs` always exercises OS permission-enforced (`0444`/`0555`)
   read-only stores; on Linux it also runs an external `strace` check when
   `strace` is installed (enforced in CI via `CI=1`). If `strace` is absent on

@@ -121,7 +121,7 @@ A dirty worktree is permitted when ownership boundaries remain disjoint.
   stop and report before editing.
 - For the `$x-overhaul` revert probe, temporarily reverse only behavior-changing
   hunks on paths with no baseline or owned edits. Preserve regression tests in
-  those files, including benchmark evidence checks. Reapply
+  those files. Reapply
   the patch and confirm `git diff --quiet -- <paths>` before any other step.
 - Delegated review agents are strictly read-only. Investigation and read-only
   checks may run in parallel; edits and commits on one checkout are sequential.
@@ -147,7 +147,7 @@ One independent issue, root cause, or behavior change → one commit:
 ## 4. Validation and failure
 
 - Run the smallest proving checks per unit (`commit-protocol.md`); exclude
-  `tests/scale_profile.rs` and `--release`.
+  `--release`.
 - Worktree `cargo` commands compile and test all files currently on disk. If
   unrelated dirty baseline files alter compilation or test results and cannot be
   isolated, stop and report.

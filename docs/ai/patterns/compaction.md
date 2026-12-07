@@ -26,7 +26,7 @@ deeper-level parallel test exercises a different path. With `bench-metrics`,
 the number of jobs with multiple target files, ranges started, peak
 simultaneous ranges on one DB, and jobs that joined multiple ranges measure
 different events. A trivial move adds zero rewritten SST bytes.
-[L0 profile harness](../../../benches/l0_profile.rs)
+[L0 profile counters](../../../src/compaction/profile.rs)
 
 ## Checklist
 
