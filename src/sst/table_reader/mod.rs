@@ -1769,10 +1769,30 @@ impl TableReader {
                 ));
             }
         };
-        if smallest_key != expect_small || largest_key != expect_large {
+        if smallest_key != expect_small {
             return Err(Error::corruption(
                 "MANIFEST file bounds disagree with SST directories",
             ));
+        }
+        if largest_key != expect_large {
+            let legacy_ok = self.recorded_max_sequence.is_none()
+                && self
+                    .range_key_bounds
+                    .as_ref()
+                    .map(|(range_min, _)| {
+                        self.legacy_range_largest_key_matches(
+                            point.as_ref().map(|(_, last)| last.as_slice()),
+                            range_min,
+                            largest_key,
+                        )
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
+            if !legacy_ok {
+                return Err(Error::corruption(
+                    "MANIFEST file bounds disagree with SST directories",
+                ));
+            }
         }
         if let Some(maximum) = self.recorded_max_sequence {
             let (_, first, _) = decode_internal_key(smallest_key)?;
@@ -1784,6 +1804,54 @@ impl TableReader {
             }
         }
         Ok(())
+    }
+
+    /// MMDB v5 tables lack `table.max_sequence` and computed range-deletion
+    /// `largest_key` from the largest input tombstone start before interval
+    /// fragmentation and stripe pruning. Verify that `largest_key` is
+    /// consistent with the emitted range leaves without allowing a narrowed
+    /// bound to hide a disjoint trailing range interval or point key.
+    fn legacy_range_largest_key_matches(
+        &self,
+        last_point: Option<&[u8]>,
+        range_min: &[u8],
+        largest_key: &[u8],
+    ) -> Result<bool> {
+        let mut intervals: Vec<(Vec<u8>, Vec<u8>, SequenceNumber)> = Vec::new();
+        self.visit_ranges(None, None, false, |begin, end, seqs| {
+            let max_seq = u64::from_le_bytes(*seqs.last().unwrap());
+            intervals.push((begin.to_vec(), end.to_vec(), max_seq));
+        })?;
+        if intervals.is_empty() {
+            return Ok(false);
+        }
+        let mut suffix_start = intervals.len() - 1;
+        while suffix_start > 0 && intervals[suffix_start - 1].1 == intervals[suffix_start].0 {
+            suffix_start -= 1;
+        }
+        if last_point == Some(largest_key) {
+            if compare_internal_key(largest_key, range_min).is_lt() {
+                return Ok(false);
+            }
+            let earliest_suffix_key = InternalKey::new(
+                &intervals[suffix_start].0,
+                intervals[suffix_start].2,
+                ValueType::RangeDeletion,
+            );
+            return Ok(compare_internal_key(earliest_suffix_key.as_bytes(), largest_key).is_le());
+        }
+        if last_point.is_some_and(|lp| !compare_internal_key(largest_key, lp).is_gt())
+            || compare_internal_key(largest_key, range_min).is_lt()
+        {
+            return Ok(false);
+        }
+        let (uk, seq, vt) = decode_internal_key(largest_key)?;
+        if vt != ValueType::RangeDeletion || seq == 0 {
+            return Ok(false);
+        }
+        Ok(intervals[suffix_start..]
+            .iter()
+            .any(|(begin, _, max_seq)| begin.as_slice() == uk && seq <= *max_seq))
     }
 
     #[cfg(test)]
@@ -3655,6 +3723,79 @@ mod tests {
         assert_eq!(
             (stats.block_cache_hits(), stats.block_cache_misses()),
             (5, 4)
+        );
+    }
+
+    #[test]
+    fn legacy_range_bounds_allow_v5_overlapping_starts_but_reject_disjoint_narrowing() {
+        use crate::ErrorKind;
+        use crate::sst::table_builder::{TableBuildOptions, TableBuilder};
+        use crate::types::{InternalKey, ValueType};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Overlapping [a, c)@1 and [b, d)@2: v5 recorded largest_key at b@2
+        // while the final emitted elementary interval starts at c@2.
+        let overlap_path = dir.path().join("overlap.sst");
+        let mut builder = TableBuilder::new(&overlap_path, TableBuildOptions::default()).unwrap();
+        builder
+            .add(
+                InternalKey::new(b"a", 1, ValueType::RangeDeletion).as_bytes(),
+                b"c",
+            )
+            .unwrap();
+        builder
+            .add(
+                InternalKey::new(b"b", 2, ValueType::RangeDeletion).as_bytes(),
+                b"d",
+            )
+            .unwrap();
+        let overlap_res = builder.finish().unwrap();
+        let smallest = overlap_res.smallest_key.unwrap();
+        let v5_largest = InternalKey::new(b"b", 2, ValueType::RangeDeletion).into_bytes();
+
+        let mut reader = TableReader::open(&overlap_path).unwrap();
+        assert_eq!(
+            reader
+                .validate_manifest_bounds(&smallest, &v5_largest)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption,
+            "current tables with table.max_sequence must keep strict exact bounds"
+        );
+        reader.recorded_max_sequence = None;
+        reader
+            .validate_manifest_bounds(&smallest, &v5_largest)
+            .expect("legacy v5 overlapping range bounds must be accepted");
+
+        // Disjoint [a, b)@1 and [d, e)@2: narrowing largest_key to a@1 hides [d, e).
+        let disjoint_path = dir.path().join("disjoint.sst");
+        let mut builder = TableBuilder::new(&disjoint_path, TableBuildOptions::default()).unwrap();
+        builder
+            .add(
+                InternalKey::new(b"a", 1, ValueType::RangeDeletion).as_bytes(),
+                b"b",
+            )
+            .unwrap();
+        builder
+            .add(
+                InternalKey::new(b"d", 2, ValueType::RangeDeletion).as_bytes(),
+                b"e",
+            )
+            .unwrap();
+        let disjoint_res = builder.finish().unwrap();
+        let disjoint_smallest = disjoint_res.smallest_key.unwrap();
+        let narrowed = InternalKey::new(b"a", 1, ValueType::RangeDeletion).into_bytes();
+
+        let mut disjoint_reader = TableReader::open(&disjoint_path).unwrap();
+        disjoint_reader.recorded_max_sequence = None;
+        assert_eq!(
+            disjoint_reader
+                .validate_manifest_bounds(&disjoint_smallest, &narrowed)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption,
+            "legacy validation must still reject narrowed bounds hiding disjoint intervals"
         );
     }
 }

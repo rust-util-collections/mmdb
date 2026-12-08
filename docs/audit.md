@@ -12,13 +12,6 @@
 
 ## Open
 
-### [HIGH] Recovery: v6 rejects intact v5 SSTs with overlapping range deletions
-
-- **Where**: `src/sst/table_reader/mod.rs:1684–1719,1740–1776`, `src/manifest/version_set.rs:395–398,885–904`; v5.0.1 `e0e490d:src/sst/table_builder.rs:549–583,820–861`.
-- **What**: A native v5.0.1 store containing flushed deletions `[a,c)` and `[b,d)` reopened successfully in v5.0.1. On the same files, both v6.0.10 open modes returned `Corruption: MANIFEST file bounds disagree with SST directories`, contrary to the in-place upgrade contract.
-- **Why**: v5 recorded the largest input tombstone start (`b`) before fragmenting; the last stored interval starts at `c`. v6 compares the emitted fragment's internal key to the MANIFEST bound before its legacy sequence scan. The existing v5 fixture has its deletion in the WAL, so it does not exercise this difference.
-- **Fix**: Validate legacy range-bearing SSTs using bounds compatible with the v5 writer while preserving point bounds, range-leaf integrity checks and strict validation for current tables. Add a native v5 fixture with the deletions in an SST and check both open modes and a subsequent writable reopen.
-
 ### [HIGH] Windows: writable open uses ordinary file handles for directory durability
 
 - **Where**: `src/db/directory.rs:54–72`, `src/wal/writer.rs:73–84,237–242`, `src/manifest/version_set.rs:589–593,980–985`.
