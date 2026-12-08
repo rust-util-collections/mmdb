@@ -409,50 +409,48 @@ impl DBIterator {
                         return false;
                     }
                     Ok((_, seq, vt)) => {
-                        if !(seq <= snapshot || (has_batch_overlay && source == 0)) {
+                        let uk_len = ikey_ref.len() - 8;
+
+                        // Upper bound check before sequence filtering: key order
+                        // guarantees every remaining entry across all sources is
+                        // at or above the exclusive upper bound.
+                        if let Some(ref ub) = self.config.upper
+                            && ikey_ref[..uk_len] >= **ub
+                        {
+                            return false;
+                        } else if !(seq <= snapshot || (has_batch_overlay && source == 0)) {
+                            Action::Skip
+                        } else if let Some(ref lb) = self.config.lower
+                            && ikey_ref[..uk_len] < **lb
+                        {
+                            Action::Skip
+                        } else if vt == ValueType::RangeDeletion {
+                            // Skip RangeDeletion entries — tombstones are pre-loaded.
+                            // Do NOT update dedup_user_key: RangeDeletion is not a point
+                            // mutation for this user key. Updating it would suppress a
+                            // same-key Value via-dedup instead of the proper range
+                            // tombstone coverage check (which uses strict >).
+                            Action::Skip
+                        } else if self.has_dedup_key
+                            && self.dedup_user_key.as_slice() == &ikey_ref[..uk_len]
+                        {
+                            // Duplicate user key — already saw newest version
                             Action::Skip
                         } else {
-                            let uk_len = ikey_ref.len() - 8;
+                            // New user key — update dedup state
+                            self.dedup_user_key.clear();
+                            self.dedup_user_key.extend_from_slice(&ikey_ref[..uk_len]);
+                            self.has_dedup_key = true;
 
-                            // Lower bound check
-                            if let Some(ref lb) = self.config.lower
-                                && ikey_ref[..uk_len] < **lb
-                            {
+                            if vt == ValueType::Deletion {
                                 Action::Skip
-                            }
-                            // Upper bound check
-                            else if let Some(ref ub) = self.config.upper
-                                && ikey_ref[..uk_len] >= **ub
-                            {
-                                return false;
-                            } else if vt == ValueType::RangeDeletion {
-                                // Skip RangeDeletion entries — tombstones are pre-loaded.
-                                // Do NOT update dedup_user_key: RangeDeletion is not a point
-                                // mutation for this user key. Updating it would suppress a
-                                // same-key Value via-dedup instead of the proper range
-                                // tombstone coverage check (which uses strict >).
-                                Action::Skip
-                            } else if self.has_dedup_key
-                                && self.dedup_user_key.as_slice() == &ikey_ref[..uk_len]
-                            {
-                                // Duplicate user key — already saw newest version
-                                Action::Skip
+                            } else if self.range_tombstones.is_empty() {
+                                Action::Take { uk_len }
                             } else {
-                                // New user key — update dedup state
-                                self.dedup_user_key.clear();
-                                self.dedup_user_key.extend_from_slice(&ikey_ref[..uk_len]);
-                                self.has_dedup_key = true;
-
-                                if vt == ValueType::Deletion {
-                                    Action::Skip
-                                } else if self.range_tombstones.is_empty() {
-                                    Action::Take { uk_len }
-                                } else {
-                                    Action::TakeCheckTombstone {
-                                        uk_len,
-                                        seq,
-                                        source,
-                                    }
+                                Action::TakeCheckTombstone {
+                                    uk_len,
+                                    seq,
+                                    source,
                                 }
                             }
                         }
@@ -567,6 +565,14 @@ impl DBIterator {
             };
             let uk_len = ikey_ref.len() - 8;
 
+            // Upper bound check before sequence filtering: key order proves
+            // exhaustion for every remaining source entry.
+            if let Some(ref ub) = self.config.upper
+                && ikey_ref[..uk_len] >= **ub
+            {
+                return false;
+            }
+
             if !(seq <= snapshot || (has_batch_overlay && source == 0)) {
                 self.merger.advance_entry();
                 continue;
@@ -578,13 +584,6 @@ impl DBIterator {
             {
                 self.merger.advance_entry();
                 continue;
-            }
-
-            // Upper bound
-            if let Some(ref ub) = self.config.upper
-                && ikey_ref[..uk_len] >= **ub
-            {
-                return false;
             }
 
             // Dedup + deletion check
@@ -3097,5 +3096,60 @@ mod tests {
         c_iter.seek(b"d");
         assert!(c_iter.error().is_some());
         assert!(c_iter.step_next().is_err());
+    }
+
+    #[test]
+    fn bounded_snapshot_scan_stops_at_upper_bound_without_traversing_newer_suffix() {
+        use crate::memtable::{
+            MemTable,
+            skiplist::{MEMTABLE_CURSOR_VISITS, MemTableCursorIter},
+        };
+
+        let mem = Arc::new(MemTable::new());
+        mem.put(b"a", b"va", 1, ValueType::Value);
+        let snapshot_seq = 1u64;
+
+        let scan_visits = |with_predicate: bool| -> usize {
+            let mut iter = DBIterator::from_sources(
+                vec![IterSource::from_memtable(MemTableCursorIter::new(
+                    Arc::clone(&mem),
+                ))],
+                snapshot_seq,
+            );
+            iter.set_config(Arc::new(IterConfig {
+                lower: Some(b"a".to_vec()),
+                upper: Some(b"b".to_vec()),
+                ..Default::default()
+            }));
+            if with_predicate {
+                iter.set_skip_point(Arc::new(|_| false));
+            }
+            MEMTABLE_CURSOR_VISITS.with(|n| n.set(0));
+            let mut rows = Vec::new();
+            while let Some((k, v)) = iter.step_next().unwrap() {
+                rows.push((k.to_vec(), v.to_vec()));
+            }
+            assert_eq!(rows, vec![(b"a".to_vec(), b"va".to_vec())]);
+            MEMTABLE_CURSOR_VISITS.with(|n| n.get())
+        };
+
+        for i in 0..64u32 {
+            let key = format!("z{i:04}");
+            mem.put(key.as_bytes(), b"v", 2 + u64::from(i), ValueType::Value);
+        }
+        let clean_64 = scan_visits(false);
+        let filtered_64 = scan_visits(true);
+
+        for i in 64..4_096u32 {
+            let key = format!("z{i:04}");
+            mem.put(key.as_bytes(), b"v", 2 + u64::from(i), ValueType::Value);
+        }
+        let clean_4096 = scan_visits(false);
+        let filtered_4096 = scan_visits(true);
+
+        assert_eq!(clean_64, 2);
+        assert_eq!(filtered_64, 2);
+        assert_eq!(clean_4096, clean_64);
+        assert_eq!(filtered_4096, filtered_64);
     }
 }

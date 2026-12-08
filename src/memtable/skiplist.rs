@@ -6,6 +6,11 @@ use super::{MemTable, MemTablePin, skiplist_impl::ConcurrentSkipList};
 use crate::iterator::merge::SeekableIterator;
 use crate::types::{InternalKeyRef, LazyValue, SequenceNumber, ValueType, pack_sequence_and_type};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MEMTABLE_CURSOR_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub struct SkipListMemTable {
     map: ConcurrentSkipList,
 }
@@ -215,6 +220,8 @@ impl Iterator for MemTableCursorIter {
             }
         }
         self.exhausted_backward = false;
+        #[cfg(test)]
+        MEMTABLE_CURSOR_VISITS.with(|n| n.set(n.get() + 1));
         // SAFETY: cursor is non-null here (the null case returned above) and
         // is a node pointer returned by this skiplist (either the
         // pre-existing cursor or `head_ptr()`).
@@ -267,6 +274,8 @@ impl SeekableIterator for MemTableCursorIter {
             }
         }
         self.exhausted_backward = false;
+        #[cfg(test)]
+        MEMTABLE_CURSOR_VISITS.with(|n| n.set(n.get() + 1));
         // SAFETY: cursor is non-null here (the null case returned above) and
         // is a node pointer returned by this skiplist (either the
         // pre-existing cursor or `head_ptr()`).
@@ -294,6 +303,8 @@ impl SeekableIterator for MemTableCursorIter {
             }
         }
         self.exhausted_backward = false;
+        #[cfg(test)]
+        MEMTABLE_CURSOR_VISITS.with(|n| n.set(n.get() + 1));
         // SAFETY: cursor is non-null and comes from this skiplist.
         let (k, v) = unsafe { self.sl().node_kv(self.cursor) };
         key_buf.clear();

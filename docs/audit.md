@@ -26,13 +26,6 @@
 - **Why**: The leader recognizes the fence target but validates the *total* operation count before syncing. One member that does not fit causes an early group-wide error, even for a zero-operation fence or an earlier batch that would fit. The existing mixed-fence test runs below the sequence limit.
 - **Fix**: Admit sequence-consuming requests individually in FIFO order, leaving zero-operation fences eligible. At the last sequence verify the put's refusal, the fence's success and watermark, and unchanged WAL length and sequence.
 
-### [MEDIUM] Iterator: bounded snapshot scans traverse the entire newer memtable suffix
-
-- **Where**: `src/iterator/db_iter.rs:390–406,547–567`, `src/memtable/skiplist.rs:280–300`.
-- **What**: Put `a`, take a snapshot, then insert 4,096 distinct 1,024-byte keys starting with `z` in the same memtable. A snapshot scan of `[a,b)` returned only `a`, but the cursor copied 4,227,081 internal-key bytes. The same count was measured with and without a scan predicate in separate default-feature scans.
-- **Why**: Both forward paths skip entries newer than the snapshot before checking their user keys against the exclusive upper bound. The memtable is a required source because it contains `a`, but key order proves exhaustion as soon as the first `z` is seen.
-- **Fix**: Check the upper bound on the decoded user key before skipping by sequence in both forward paths. Verify that enlarging the invisible suffix does not increase cursor visits for the same bounded scan.
-
 ### [LOW] SST test: the range-leaf probe limit counts misses but ignores hits
 
 - **Where**: `src/sst/table_reader/mod.rs:516–529,2653–2699`.
