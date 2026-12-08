@@ -1542,6 +1542,58 @@ thread_local! {
     /// Runs once right after a writable open acquires the directory flock.
     static AFTER_DIRECTORY_LOCK: std::cell::RefCell<Option<DirectoryLockHook>> =
         const { std::cell::RefCell::new(None) };
+    /// Makes the next Unix `flock` call on this thread fail with this errno.
+    #[cfg(unix)]
+    static FAIL_NEXT_FLOCK_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(unix)]
+fn acquire_dir_flock(
+    file: &fs::File,
+    lock_path: &Path,
+    db_path: &Path,
+    read_only: bool,
+) -> Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let op = if read_only {
+        libc::LOCK_SH
+    } else {
+        libc::LOCK_EX
+    };
+    let err = loop {
+        #[cfg(test)]
+        if let Some(errno) = FAIL_NEXT_FLOCK_ERRNO.with(|cell| cell.take()) {
+            break io::Error::from_raw_os_error(errno);
+        }
+        // SAFETY: flock only observes the valid fd borrowed from `file`.
+        let ret = unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) };
+        if ret == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break err;
+    };
+    if err.kind() == io::ErrorKind::WouldBlock {
+        let msg = if read_only {
+            format!(
+                "failed to lock DB directory {} for reading: {} (is a writer using it?)",
+                db_path.display(),
+                err
+            )
+        } else {
+            format!(
+                "failed to lock DB directory {}: {} (is another process using it?)",
+                db_path.display(),
+                err
+            )
+        };
+        return Err(Error::invalid_argument(msg));
+    }
+    Err(err).with_ctx(|| format!("locking LOCK {}", lock_path.display()))
 }
 
 #[cfg(test)]
@@ -1716,21 +1768,7 @@ impl DB {
                         .open(&lock_path)
                         .with_ctx(|| format!("opening LOCK {}", lock_path.display()))?;
                     #[cfg(unix)]
-                    {
-                        use std::os::fd::AsRawFd;
-                        // SAFETY: flock only observes the valid fd borrowed from `file`.
-                        let ret =
-                            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
-                        if ret != 0 {
-                            let err = io::Error::last_os_error();
-                            return Err(Error::invalid_argument(format!(
-                                "failed to lock DB directory {} for reading: {} \
-                                 (is a writer using it?)",
-                                path.display(),
-                                err
-                            )));
-                        }
-                    }
+                    acquire_dir_flock(&file, &lock_path, &path, true)?;
                     Some(DirLock(file))
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -1755,19 +1793,7 @@ impl DB {
                 .open(&lock_path)
                 .ctx()?;
             #[cfg(unix)]
-            {
-                use std::os::fd::AsRawFd;
-                // SAFETY: flock only observes the valid fd borrowed from `file`.
-                let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                if ret != 0 {
-                    let err = io::Error::last_os_error();
-                    return Err(Error::invalid_argument(format!(
-                        "failed to lock DB directory {}: {} (is another process using it?)",
-                        path.display(),
-                        err
-                    )));
-                }
-            }
+            acquire_dir_flock(&file, &lock_path, &path, false)?;
             #[cfg(test)]
             if let Some(hook) = AFTER_DIRECTORY_LOCK.with(|hook| hook.borrow_mut().take()) {
                 hook(&file);
@@ -13255,5 +13281,49 @@ mod tests {
         let db = DB::open(DbOptions::default(), path).unwrap();
         assert_eq!(db.get(b"orig").unwrap().as_deref(), Some(b"row".as_slice()));
         db.close().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_flock_distinguishes_contention_from_os_lock_failures() {
+        use std::error::Error as StdError;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fs::canonicalize(dir.path()).unwrap();
+        let lock_path = path.join("LOCK");
+        let writer = DB::open(DbOptions::default(), &path).unwrap();
+
+        // Real WouldBlock contention reports InvalidArgument in both open modes.
+        let err_rw = DB::open(DbOptions::default(), &path)
+            .err()
+            .expect("competing writable open must fail");
+        assert_eq!(err_rw.kind(), ErrorKind::InvalidArgument);
+        let err_ro = DB::open_read_only(&path)
+            .err()
+            .expect("competing read-only open must fail");
+        assert_eq!(err_ro.kind(), ErrorKind::InvalidArgument);
+        writer.close().unwrap();
+
+        // Non-WouldBlock OS lock failures (e.g. ENOLCK) report ErrorKind::Io
+        // with the original io::Error source and the LOCK pathname.
+        for read_only in [false, true] {
+            FAIL_NEXT_FLOCK_ERRNO.with(|cell| cell.set(Some(libc::ENOLCK)));
+            let err = if read_only {
+                DB::open_read_only(&path)
+            } else {
+                DB::open(DbOptions::default(), &path)
+            }
+            .err()
+            .expect("ENOLCK must fail open");
+            assert_eq!(err.kind(), ErrorKind::Io);
+            let io_src = StdError::source(&err)
+                .and_then(|source| source.downcast_ref::<io::Error>())
+                .expect("flock I/O failure must preserve io::Error source");
+            assert_eq!(io_src.raw_os_error(), Some(libc::ENOLCK));
+            assert!(
+                err.to_string().contains(&lock_path.display().to_string()),
+                "flock I/O failure must name LOCK path: {err}"
+            );
+        }
     }
 }

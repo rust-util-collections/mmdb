@@ -26,13 +26,6 @@
 - **Why**: The leader recognizes the fence target but validates the *total* operation count before syncing. One member that does not fit causes an early group-wide error, even for a zero-operation fence or an earlier batch that would fit. The existing mixed-fence test runs below the sequence limit.
 - **Fix**: Admit sequence-consuming requests individually in FIFO order, leaving zero-operation fences eligible. At the last sequence verify the put's refusal, the fence's success and watermark, and unchanged WAL length and sequence.
 
-### [MEDIUM] Locking: Unix lock-system failures are reported as a competing opener
-
-- **Where**: `src/db.rs:1576–1581,1718–1732,1757–1769`.
-- **What**: If `flock` cannot allocate a lock record (`ENOLCK`), either open mode returns `InvalidArgument` without an `io::Error` source, even with no competing handle. The API distinguishes contention from filesystem failures.
-- **Why**: Both branches convert every unsuccessful nonblocking `flock` to the conflict error and format the OS error into its message. The shared/exclusive lock test checks only that contention is an error.
-- **Fix**: Preserve the conflict result for `WouldBlock`; propagate other failures as `Io` with the original source and `LOCK` path. Check both acquisition modes.
-
 ### [MEDIUM] Cache: a second invalidation can return before the first removes the block
 
 - **Where**: `src/cache/block_cache.rs:407–420,708–720,888–932`.
