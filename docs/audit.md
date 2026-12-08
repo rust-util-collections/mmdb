@@ -26,13 +26,6 @@
 - **Why**: The leader recognizes the fence target but validates the *total* operation count before syncing. One member that does not fit causes an early group-wide error, even for a zero-operation fence or an earlier batch that would fit. The existing mixed-fence test runs below the sequence limit.
 - **Fix**: Admit sequence-consuming requests individually in FIFO order, leaving zero-operation fences eligible. At the last sequence verify the put's refusal, the fence's success and watermark, and unchanged WAL length and sequence.
 
-### [MEDIUM] Recovery: failing the fresh WAL's parent sync leaves an empty file per writable-open retry
-
-- **Where**: `src/wal/writer.rs:73–84,237–242`, `src/db.rs:1914–1921,2043–2077`.
-- **What**: If fresh WAL creation succeeds but opening or syncing its parent fails, writable reopen returns `Io` and leaves the new empty WAL in the directory. Retrying the same failure grows the file count without advancing the MANIFEST floor.
-- **Why**: The descriptor is dropped on error, but the new directory entry has no cleanup owner. The next opener reserves a higher number, and orphan removal runs only after successful MANIFEST installation and sync.
-- **Fix**: Track ownership of a newly created WAL through pre-install errors and unlink it when no MANIFEST can reference it. Check the WAL set after two failed attempts and recovery of the original row after a healthy retry.
-
 ### [MEDIUM] Locking: Unix lock-system failures are reported as a competing opener
 
 - **Where**: `src/db.rs:1576–1581,1718–1732,1757–1769`.

@@ -2055,8 +2055,29 @@ impl DB {
             // SAME MANIFEST edit that installs the recovered SST. Otherwise a crash
             // between installing the SST and advancing `log_number` would replay the
             // same WALs again and create a duplicate L0 file with identical keys.
+            struct PendingWal {
+                path: PathBuf,
+                writer: Option<WalWriter>,
+            }
+            impl PendingWal {
+                fn keep(mut self) -> WalWriter {
+                    self.writer.take().expect("active pending WAL")
+                }
+            }
+            impl Drop for PendingWal {
+                fn drop(&mut self) {
+                    if let Some(writer) = self.writer.take() {
+                        drop(writer);
+                        let _ = fs::remove_file(&self.path);
+                    }
+                }
+            }
             let (wal_number, wal_writer) =
                 WalWriter::create_numbered(&path, &versions.file_numbers).ctx()?;
+            let pending_wal = PendingWal {
+                path: path.join(format!("{wal_number:06}.wal")),
+                writer: Some(wal_writer),
+            };
 
             let mut edit = VersionEdit::new();
             edit.set_log_number(wal_number);
@@ -2073,6 +2094,7 @@ impl DB {
                 versions.log_and_apply_synced(edit, synced).ctx()?;
                 staged.keep();
             }
+            let wal_writer = pending_wal.keep();
             versions.sync_manifest().ctx()?;
 
             // Safe to clean up obsolete files now — the new log_number is durable
@@ -13172,6 +13194,66 @@ mod tests {
             db.get(b"stalled_writer").unwrap().as_deref(),
             Some(b"4".as_slice())
         );
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn failed_fresh_wal_parent_sync_and_pre_install_dir_sync_leave_no_empty_wals() {
+        use crate::manifest::version_set::FAIL_NEXT_SST_DIR_SYNC;
+        use crate::wal::writer::FAIL_NEXT_PARENT_SYNC;
+
+        fn list_wals(dir: &Path) -> Vec<String> {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".wal"))
+                .collect();
+            names.sort();
+            names
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        {
+            let db = DB::open(DbOptions::default(), path).unwrap();
+            db.put_with_options(
+                &WriteOptions::default().with_durability(DurabilityMode::WalSync),
+                b"orig",
+                b"row",
+            )
+            .unwrap();
+            db.simulate_crash();
+        }
+        let wals_before = list_wals(path);
+        assert_eq!(wals_before.len(), 1);
+
+        // Attempt 1: fail syncing the parent directory of the freshly created WAL.
+        FAIL_NEXT_PARENT_SYNC.with(|flag| flag.set(true));
+        let err1 = DB::open(DbOptions::default(), path)
+            .err()
+            .expect("injected WAL parent sync error must fail open");
+        assert_eq!(err1.kind(), ErrorKind::Io);
+        assert_eq!(
+            list_wals(path),
+            wals_before,
+            "failed WAL parent sync must not leak an empty WAL file"
+        );
+
+        // Attempt 2: fresh WAL creation succeeds, then pre-install SST dir sync fails.
+        FAIL_NEXT_SST_DIR_SYNC.with(|flag| flag.set(true));
+        let err2 = DB::open(DbOptions::default(), path)
+            .err()
+            .expect("injected pre-install SST dir sync error must fail open");
+        assert_eq!(err2.kind(), ErrorKind::Io);
+        assert_eq!(
+            list_wals(path),
+            wals_before,
+            "pre-install open failure must unlink the uncommitted fresh WAL"
+        );
+
+        // Attempt 3: healthy retry recovers the original synced row cleanly.
+        let db = DB::open(DbOptions::default(), path).unwrap();
+        assert_eq!(db.get(b"orig").unwrap().as_deref(), Some(b"row".as_slice()));
         db.close().unwrap();
     }
 }

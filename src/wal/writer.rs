@@ -19,6 +19,7 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     pub(crate) static FAIL_NEXT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAIL_NEXT_PARENT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Makes the next `add_record` on this thread fail with this I/O kind.
     pub(crate) static FAIL_NEXT_APPEND: std::cell::Cell<Option<std::io::ErrorKind>> =
         const { std::cell::Cell::new(None) };
@@ -97,7 +98,9 @@ impl WalWriter {
         dir: &Path,
         file_numbers: &crate::manifest::file_numbers::FileNumbers,
     ) -> Result<(u64, Self)> {
-        Self::create_numbered_with_cleanup(dir, file_numbers, |_| {})
+        Self::create_numbered_with_cleanup(dir, file_numbers, |path| {
+            let _ = std::fs::remove_file(path);
+        })
     }
 
     pub(crate) fn create_numbered_with_cleanup(
@@ -278,6 +281,13 @@ impl WalWriter {
     }
 
     fn sync_parent_dir(path: &Path) -> Result<()> {
+        #[cfg(test)]
+        if FAIL_NEXT_PARENT_SYNC.with(|fail| fail.replace(false)) {
+            return Err(io::Error::other(
+                "injected WAL parent directory sync failure",
+            ))
+            .ctx();
+        }
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
