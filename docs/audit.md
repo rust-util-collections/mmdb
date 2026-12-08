@@ -26,13 +26,6 @@
 - **Why**: The leader recognizes the fence target but validates the *total* operation count before syncing. One member that does not fit causes an early group-wide error, even for a zero-operation fence or an earlier batch that would fit. The existing mixed-fence test runs below the sequence limit.
 - **Fix**: Admit sequence-consuming requests individually in FIFO order, leaving zero-operation fences eligible. At the last sequence verify the put's refusal, the fence's success and watermark, and unchanged WAL length and sequence.
 
-### [LOW] Iterator property test: matching rows can hide a terminal read error
-
-- **Where**: `tests/proptest_db.rs:117–144`, `src/iterator/db_iter.rs:602–608,636–644`.
-- **What**: `test_iterator_consistency` accepts a scan that yields every expected row but also latches an error on final lookahead.
-- **Why**: The owned iterator may yield its last resolved row before exposing an error. `collect()` consumes the cursor, and the test compares only row count and contents, losing the terminal status.
-- **Fix**: Collect through `by_ref()` and assert `error().is_none()`, or collect with the fallible lending API.
-
 ### [LOW] Benchmarks: the small-cache point-read case is mostly cache hits
 
 - **Where**: `benches/benchmarks.rs:9–14,258–280`.

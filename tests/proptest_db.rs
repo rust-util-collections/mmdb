@@ -128,7 +128,13 @@ proptest! {
         }
 
         // Compare iterator output with model
-        let db_entries: Vec<(Vec<u8>, Vec<u8>)> = db.iter().unwrap().collect();
+        let mut iter = db.iter().unwrap();
+        let db_entries: Vec<(Vec<u8>, Vec<u8>)> = iter.by_ref().collect();
+        prop_assert!(
+            iter.error().is_none(),
+            "iterator reported terminal error: {:?}",
+            iter.error()
+        );
         let model_entries: Vec<(Vec<u8>, Vec<u8>)> = model.into_iter().collect();
 
         prop_assert_eq!(
