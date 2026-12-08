@@ -14,6 +14,7 @@ use std::{
 
 use crate::cache::block_cache::FastBuildHasher;
 use crate::cache::table_cache::TableCache;
+use crate::db::directory::{dir_has_exact_entry_name, verify_openable_store_path};
 use crate::error::{Error, Result, ResultExt};
 use crate::manifest::file_numbers::FileNumbers;
 use crate::manifest::version::{TableFile, Version};
@@ -758,7 +759,7 @@ impl VersionSet {
         // as if it were an existing store marker; directories still reach
         // `fs::read` and report their own EISDIR.
         let current_path = db_path.join("CURRENT");
-        crate::db::directory::verify_openable_store_path(&current_path)
+        verify_openable_store_path(&current_path)
             .with_ctx(|| format!("checking CURRENT {}", current_path.display()))?;
         let contents = fs::read(&current_path)
             .with_ctx(|| format!("reading CURRENT {}", current_path.display()))?;
@@ -988,7 +989,7 @@ impl VersionSet {
                             // Directories pass validation and remain governed
                             // by the non-empty check below.
                             let wal_path = entry.path();
-                            crate::db::directory::verify_openable_store_path(&wal_path)
+                            verify_openable_store_path(&wal_path)
                                 .with_ctx(|| format!("checking WAL {}", wal_path.display()))?;
                             let meta = fs::metadata(&wal_path)
                                 .with_ctx(|| format!("stat WAL {}", wal_path.display()))?;
@@ -1024,15 +1025,9 @@ impl VersionSet {
                     "MANIFEST references missing WAL {expected_floor}"
                 )));
             }
-            let mut has_canonical_floor = false;
-            for entry in fs::read_dir(db_path).with_ctx(|| "reading DB directory")? {
-                let entry = entry.with_ctx(|| "reading DB directory entry")?;
-                if entry.file_name().to_str() == Some(expected_floor.as_str()) {
-                    has_canonical_floor = true;
-                    break;
-                }
-            }
-            if !has_canonical_floor {
+            if !dir_has_exact_entry_name(db_path, &expected_floor)
+                .with_ctx(|| "reading DB directory")?
+            {
                 return Err(Error::corruption(format!(
                     "MANIFEST references missing WAL {expected_floor}"
                 )));
@@ -1442,22 +1437,39 @@ impl VersionSet {
         }
 
         // Exclusively allocate and create both the new MANIFEST and its
-        // per-attempt CURRENT temp file before encoding the snapshot, skipping
-        // any number occupied on disk (including case-insensitive aliases)
-        // without truncating or unlinking foreign entries.
+        // per-attempt CURRENT temp file before encoding the snapshot. Skip
+        // non-canonical case-insensitive aliases (and occupied `CURRENT.tmp.*`
+        // slots), while deferring without truncating or unlinking if an exact
+        // canonical `MANIFEST-*` entry already occupies the allocated number.
         let (new_manifest_number, new_manifest_path, current_tmp_path, manifest_file, tmp_file) = loop {
             let Ok(candidate) = self.file_numbers.allocate() else {
                 tracing::warn!("MANIFEST rotation deferred: database file numbers exhausted");
                 return;
             };
-            let manifest_path = self.db_path.join(format!("MANIFEST-{:06}", candidate));
+            let manifest_name = format!("MANIFEST-{candidate:06}");
+            let manifest_path = self.db_path.join(&manifest_name);
             let manifest_file = match OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&manifest_path)
             {
                 Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    match dir_has_exact_entry_name(&self.db_path, &manifest_name) {
+                        Ok(false) => continue,
+                        Ok(true) => {
+                            tracing::warn!("MANIFEST compaction deferred creating snapshot: {}", e);
+                            return;
+                        }
+                        Err(dir_err) => {
+                            tracing::warn!(
+                                "MANIFEST compaction deferred checking snapshot collision: {}",
+                                dir_err
+                            );
+                            return;
+                        }
+                    }
+                }
                 Err(e) => {
                     tracing::warn!("MANIFEST compaction deferred creating snapshot: {}", e);
                     return;

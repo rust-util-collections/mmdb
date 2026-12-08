@@ -30,6 +30,23 @@ pub(crate) fn verify_openable_store_path(path: &Path) -> io::Result<()> {
     ))
 }
 
+/// Return whether `dir` currently lists an entry whose exact directory-entry
+/// spelling equals `expected_name`.
+///
+/// On case-insensitive filesystems, `OpenOptions::create_new` or `try_exists`
+/// can collide with a differently-cased foreign entry such as `000003.WAL`.
+/// Checking the exact directory spelling distinguishes those non-canonical
+/// aliases from a true canonical store-file collision (`000003.wal`).
+pub(crate) fn dir_has_exact_entry_name(dir: &Path, expected_name: &str) -> io::Result<bool> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_str() == Some(expected_name) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Called with an absolute path, before opening LOCK or publishing CURRENT.
 /// Establish each link before creating children, including when creators race.
 pub(super) fn create_durable(

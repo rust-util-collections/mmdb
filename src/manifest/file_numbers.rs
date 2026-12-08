@@ -60,13 +60,21 @@ impl<'a> PendingSsts<'a> {
     pub fn create_file(&self) -> Result<(u64, File)> {
         loop {
             let number = self.numbers.allocate()?;
-            let path = self.directory.join(format!("{number:06}.sst"));
+            let file_name = format!("{number:06}.sst");
+            let path = self.directory.join(&file_name);
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => {
                     self.allocated.lock().push(number);
                     return Ok((number, file));
                 }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if !crate::db::directory::dir_has_exact_entry_name(self.directory, &file_name)
+                        .ctx()?
+                    {
+                        continue;
+                    }
+                    return Err(e).ctx();
+                }
                 Err(e) => return Err(e).ctx(),
             }
         }

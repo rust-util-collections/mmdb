@@ -110,12 +110,18 @@ impl WalWriter {
     ) -> Result<(u64, Self)> {
         loop {
             let number = file_numbers.allocate()?;
-            let path = dir.join(format!("{number:06}.wal"));
+            let file_name = format!("{number:06}.wal");
+            let path = dir.join(&file_name);
             #[cfg(test)]
             WAL_NEW_CALLS.with(|n| n.set(n.get() + 1));
             let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if !crate::db::directory::dir_has_exact_entry_name(dir, &file_name).ctx()? {
+                        continue;
+                    }
+                    return Err(e).ctx();
+                }
                 Err(e) => return Err(e).ctx(),
             };
             if let Err(e) = Self::sync_parent_dir(&path) {
