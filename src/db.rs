@@ -1910,6 +1910,11 @@ impl DB {
         }
         wal_numbers.sort();
         wal_numbers.dedup();
+        if log_number != 0 && wal_numbers.first().copied() != Some(log_number) {
+            return Err(Error::corruption(format!(
+                "MANIFEST references missing WAL {log_number:06}.wal"
+            )));
+        }
 
         // Never hand out a file number that already exists on disk. A crash
         // during flush can create a WAL whose number was not yet persisted in
@@ -2050,9 +2055,8 @@ impl DB {
             // SAME MANIFEST edit that installs the recovered SST. Otherwise a crash
             // between installing the SST and advancing `log_number` would replay the
             // same WALs again and create a duplicate L0 file with identical keys.
-            let wal_number = versions.file_numbers.allocate().ctx()?;
-            let wal_path = path.join(format!("{:06}.wal", wal_number));
-            let wal_writer = WalWriter::new(&wal_path).ctx()?;
+            let (wal_number, wal_writer) =
+                WalWriter::create_numbered(&path, &versions.file_numbers).ctx()?;
 
             let mut edit = VersionEdit::new();
             edit.set_log_number(wal_number);
@@ -4919,7 +4923,7 @@ impl DB {
     fn freeze_memtable(&self) -> Result<FrozenMemtable> {
         crate::profile::time_scope!(freeze_ns, freezes);
         let mut standby = self.flush_queue.take_standby_wal();
-        let (new_wal_number, mut old_wal) = {
+        let (file_numbers, mut old_wal) = {
             let mut inner = self.inner.lock();
             if let Some((num, _)) = &standby
                 && *num <= inner.wal_number
@@ -4928,19 +4932,15 @@ impl DB {
                 drop(stale_writer);
                 let _ = fs::remove_file(self.storage_path.join(format!("{stale_num:06}.wal")));
             }
-            let num = match &standby {
-                Some((num, _)) => *num,
-                None => inner.versions.file_numbers.allocate()?,
-            };
-            (num, inner.wal_writer.take().expect("writable WAL"))
+            (
+                inner.versions.file_numbers.clone(),
+                inner.wal_writer.take().expect("writable WAL"),
+            )
         };
         let new_wal = match old_wal.sync_data() {
             Ok(()) => match standby.take() {
-                Some((_, ready)) => Ok(ready),
-                None => {
-                    let path = self.storage_path.join(format!("{new_wal_number:06}.wal"));
-                    WalWriter::new(&path)
-                }
+                Some((num, ready)) => Ok((num, ready)),
+                None => WalWriter::create_numbered(&self.storage_path, &file_numbers),
             },
             Err(e) => {
                 if let Some((num, ready)) = standby.take() {
@@ -4950,7 +4950,7 @@ impl DB {
             }
         };
         let mut inner = self.inner.lock();
-        let new_wal = match new_wal {
+        let (new_wal_number, new_wal) = match new_wal {
             Ok(w) => w,
             Err(e) => {
                 inner.wal_writer = Some(old_wal);
@@ -5536,9 +5536,8 @@ impl DB {
                 pending_cut = false;
             }
             if builder.is_none() {
-                let num = pending.allocate().ctx()?;
-                let sst_path = db_path.join(format!("{:06}.sst", num));
-                let mut output = TableBuilder::new(&sst_path, make_opts()).ctx()?;
+                let (num, file) = pending.create_file().ctx()?;
+                let mut output = TableBuilder::from_file(file, make_opts());
                 output.start_output(snapshots, mem::take(&mut carry));
                 builder = Some((num, output));
             }

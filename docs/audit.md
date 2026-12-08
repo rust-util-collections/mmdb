@@ -12,13 +12,6 @@
 
 ## Open
 
-### [CRITICAL] WAL: a filename alias on a case-insensitive volume can make recovery skip a synced write
-
-- **Where**: `src/manifest/version_set.rs:60–79`, `src/wal/writer.rs:73–84`, `src/db.rs:1859–1869,1875–1921,1972–1976,2049–2077`.
-- **What**: On a case-insensitive, case-preserving filesystem, a new store can open its first WAL through an existing `000002.WAL` directory entry. The fresh writer truncates the unrelated file and can acknowledge a `WalSync` put. After interruption before flush, read-only or writable reopen can succeed with that row missing.
-- **Why**: Allocation and replay enumerate only exact canonical spellings, but `open("000002.wal")` and the MANIFEST floor's `try_exists()` use filesystem name resolution. The floor check can pass while the replay list omits that same file. Writable open then installs a new floor. The filesystem aliasing was verified on the review host; the data-loss path was traced.
-- **Fix**: Create freshly numbered files exclusively and handle occupied names without truncating or unlinking their contents. Require a nonzero WAL floor to be in the actual replay set before any repair or floor advance. Cover creation and reopen on a case-insensitive volume.
-
 ### [HIGH] Recovery: v6 rejects intact v5 SSTs with overlapping range deletions
 
 - **Where**: `src/sst/table_reader/mod.rs:1684–1719,1740–1776`, `src/manifest/version_set.rs:395–398,885–904`; v5.0.1 `e0e490d:src/sst/table_builder.rs:549–583,820–861`.

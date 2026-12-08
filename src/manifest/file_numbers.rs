@@ -1,14 +1,15 @@
 //! A single allocation sequence for WAL, MANIFEST and SST files.
 
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
+    io,
     path::Path,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use parking_lot::Mutex;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, ResultExt};
 
 pub(crate) struct FileNumbers(AtomicU64);
 
@@ -49,10 +50,26 @@ impl<'a> PendingSsts<'a> {
         }
     }
 
+    #[cfg(test)]
     pub fn allocate(&self) -> Result<u64> {
         let number = self.numbers.allocate()?;
         self.allocated.lock().push(number);
         Ok(number)
+    }
+
+    pub fn create_file(&self) -> Result<(u64, File)> {
+        loop {
+            let number = self.numbers.allocate()?;
+            let path = self.directory.join(format!("{number:06}.sst"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    self.allocated.lock().push(number);
+                    return Ok((number, file));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).ctx(),
+            }
+        }
     }
 
     pub fn track(&self, numbers: impl Iterator<Item = u64>) {

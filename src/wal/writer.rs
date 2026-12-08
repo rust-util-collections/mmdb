@@ -80,6 +80,10 @@ impl WalWriter {
             .write(true)
             .open(path)
             .ctx()?;
+        Self::from_created_file(path, file)
+    }
+
+    pub(crate) fn from_created_file(path: &Path, file: File) -> Result<Self> {
         Self::sync_parent_dir(path).ctx()?;
         Ok(Self {
             writer: BufWriter::with_capacity(WAL_BUF_CAPACITY, file),
@@ -87,6 +91,45 @@ impl WalWriter {
             end_offset: 0,
             last_writeback: 0,
         })
+    }
+
+    pub(crate) fn create_numbered(
+        dir: &Path,
+        file_numbers: &crate::manifest::file_numbers::FileNumbers,
+    ) -> Result<(u64, Self)> {
+        Self::create_numbered_with_cleanup(dir, file_numbers, |_| {})
+    }
+
+    pub(crate) fn create_numbered_with_cleanup(
+        dir: &Path,
+        file_numbers: &crate::manifest::file_numbers::FileNumbers,
+        on_sync_err: impl FnOnce(&Path),
+    ) -> Result<(u64, Self)> {
+        loop {
+            let number = file_numbers.allocate()?;
+            let path = dir.join(format!("{number:06}.wal"));
+            #[cfg(test)]
+            WAL_NEW_CALLS.with(|n| n.set(n.get() + 1));
+            let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e).ctx(),
+            };
+            if let Err(e) = Self::sync_parent_dir(&path) {
+                drop(file);
+                on_sync_err(&path);
+                return Err(e).ctx();
+            }
+            return Ok((
+                number,
+                Self {
+                    writer: BufWriter::with_capacity(WAL_BUF_CAPACITY, file),
+                    block_offset: 0,
+                    end_offset: 0,
+                    last_writeback: 0,
+                },
+            ));
+        }
     }
 
     /// Reopen a WAL file for appending, truncating it to `valid_len` first.

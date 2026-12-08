@@ -196,9 +196,8 @@ impl DB {
             }
 
             if current_builder.is_none() {
-                let num = pending.allocate().ctx()?;
-                let sst_path = self.storage_path.join(format!("{num:06}.sst"));
-                let b = TableBuilder::new(&sst_path, self.ingest_build_opts(target_level)).ctx()?;
+                let (num, file) = pending.create_file().ctx()?;
+                let b = TableBuilder::from_file(file, self.ingest_build_opts(target_level));
                 current_builder = Some((num, b, 0));
             }
 

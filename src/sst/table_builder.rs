@@ -4,7 +4,6 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{BufWriter, Write},
-    path::Path,
     sync::Arc,
 };
 
@@ -319,10 +318,15 @@ const SST_WRITE_BUF_CAPACITY: usize = 256 * 1024;
 
 impl TableBuilder {
     /// Create a new table builder writing to the given path.
-    pub fn new(path: &Path, mut options: TableBuildOptions) -> Result<Self> {
+    #[cfg(test)]
+    pub fn new(path: &std::path::Path, options: TableBuildOptions) -> Result<Self> {
         let file = File::create(path).ctx()?;
+        Ok(Self::from_file(file, options))
+    }
+
+    pub(crate) fn from_file(file: File, mut options: TableBuildOptions) -> Self {
         let collectors = std::mem::take(&mut options.block_property_collectors);
-        Ok(Self {
+        Self {
             writer: BufWriter::with_capacity(SST_WRITE_BUF_CAPACITY, file),
             data_block: BlockBuilder::new(options.block_restart_interval),
             options,
@@ -349,7 +353,7 @@ impl TableBuilder {
             compress_buf: Vec::new(),
             zstd_compressor: None,
             finished: false,
-        })
+        }
     }
 
     /// Projected encoded size of the index block, including the entry the

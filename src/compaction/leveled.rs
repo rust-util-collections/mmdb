@@ -852,8 +852,8 @@ fn execute_sub_compaction_io(
 
         // Create new output file if needed
         if builder.is_none() {
-            current_file_number = params.pending.allocate().ctx()?;
-            let sst_path = ctx.db_path.join(format!("{:06}.sst", current_file_number));
+            let (num, file) = params.pending.create_file().ctx()?;
+            current_file_number = num;
             let mut opts = params.build_opts.clone();
             opts.block_property_collectors = ctx
                 .options
@@ -861,7 +861,7 @@ fn execute_sub_compaction_io(
                 .iter()
                 .map(|f| f())
                 .collect();
-            let mut output = TableBuilder::new(&sst_path, opts).ctx()?;
+            let mut output = TableBuilder::from_file(file, opts);
             output.start_output(ctx.active_snapshots, std::mem::take(&mut carry));
             builder = Some(output);
             current_size = 0;

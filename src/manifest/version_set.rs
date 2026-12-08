@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     error::Error as StdError,
-    fs,
+    fs::{self, File, OpenOptions},
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
@@ -489,7 +489,9 @@ impl VersionSet {
         }
     }
 
-    fn ensure_creatable_store_dir(db_path: &Path) -> Result<()> {
+    fn ensure_creatable_store_dir(db_path: &Path) -> Result<(bool, bool)> {
+        let mut has_canonical_manifest_1 = false;
+        let mut has_canonical_current_tmp_1 = false;
         for entry in fs::read_dir(db_path).with_ctx(|| "reading DB directory")? {
             let entry = entry.with_ctx(|| "reading DB directory entry")?;
             let name = entry.file_name();
@@ -512,6 +514,7 @@ impl VersionSet {
                     let manifest_path = entry.path();
                     Self::verify_replaceable_store_file(&manifest_path)?;
                     Self::validate_uncommitted_initial_manifest(&manifest_path).ctx()?;
+                    has_canonical_manifest_1 = true;
                 }
                 Some((StoreFileKind::Manifest, _)) => {
                     return Err(Error::corruption(format!(
@@ -529,6 +532,7 @@ impl VersionSet {
                 // explainable by a create retry.
                 Some((StoreFileKind::CurrentTmp, 1)) => {
                     Self::verify_replaceable_store_file(&entry.path())?;
+                    has_canonical_current_tmp_1 = true;
                 }
                 Some((StoreFileKind::CurrentTmp, _)) => {
                     return Err(Error::corruption(format!(
@@ -538,7 +542,7 @@ impl VersionSet {
                 None => {}
             }
         }
-        Ok(())
+        Ok((has_canonical_manifest_1, has_canonical_current_tmp_1))
     }
 
     /// Reject a pre-existing store file that `File::create` cannot replace
@@ -573,24 +577,71 @@ impl VersionSet {
         table_cache: Option<Arc<TableCache>>,
     ) -> Result<Self> {
         DBHeader::new(num_levels, prefix_len)?;
-        Self::ensure_creatable_store_dir(db_path)?;
-        Self::create_with_cache(db_path, num_levels, prefix_len, table_cache)
+        let (has_canonical_manifest_1, has_canonical_current_tmp_1) =
+            Self::ensure_creatable_store_dir(db_path)?;
+        Self::create_with_cache_initial(
+            db_path,
+            num_levels,
+            prefix_len,
+            table_cache,
+            has_canonical_manifest_1,
+            has_canonical_current_tmp_1,
+        )
     }
 
     /// Create a new VersionSet with an optional table cache (internal / unit-test helper).
+    #[cfg(test)]
     pub(crate) fn create_with_cache(
         db_path: &Path,
         num_levels: usize,
         prefix_len: usize,
         table_cache: Option<Arc<TableCache>>,
     ) -> Result<Self> {
+        let mut has_canonical_manifest_1 = false;
+        let mut has_canonical_current_tmp_1 = false;
+        for entry in fs::read_dir(db_path).with_ctx(|| "reading DB directory")? {
+            let entry = entry.with_ctx(|| "reading DB directory entry")?;
+            let name = entry.file_name();
+            match parse_store_file_name(&name.to_string_lossy()) {
+                Some((StoreFileKind::Manifest, 1)) => has_canonical_manifest_1 = true,
+                Some((StoreFileKind::CurrentTmp, 1)) => has_canonical_current_tmp_1 = true,
+                _ => {}
+            }
+        }
+        Self::create_with_cache_initial(
+            db_path,
+            num_levels,
+            prefix_len,
+            table_cache,
+            has_canonical_manifest_1,
+            has_canonical_current_tmp_1,
+        )
+    }
+
+    fn create_with_cache_initial(
+        db_path: &Path,
+        num_levels: usize,
+        prefix_len: usize,
+        table_cache: Option<Arc<TableCache>>,
+        replace_manifest_1: bool,
+        replace_current_tmp_1: bool,
+    ) -> Result<Self> {
         let header = DBHeader::new(num_levels, prefix_len)?;
         let current = Arc::new(Version::new(num_levels));
         let manifest_number = 1;
         let manifest_path = db_path.join(format!("MANIFEST-{:06}", manifest_number));
-        let mut manifest_writer = WalWriter::new(&manifest_path).ctx()?;
+        let mut manifest_writer = if replace_manifest_1 {
+            WalWriter::new(&manifest_path).ctx()?
+        } else {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&manifest_path)
+                .ctx()?;
+            WalWriter::from_created_file(&manifest_path, file).ctx()?
+        };
         manifest_writer.add_record(&header.encode()).ctx()?;
-        let parent_dir = fs::File::open(db_path).ctx()?;
+        let parent_dir = File::open(db_path).ctx()?;
 
         let mut vs = Self {
             header,
@@ -617,7 +668,7 @@ impl VersionSet {
         edit.set_last_sequence(vs.last_sequence);
         vs.apply_metadata(edit).ctx()?;
         vs.sync_manifest().ctx()?;
-        Self::write_current_file_tmp(db_path, manifest_number).ctx()?;
+        Self::write_current_file_tmp(db_path, manifest_number, replace_current_tmp_1).ctx()?;
         Self::rename_current_file(db_path, manifest_number).ctx()?;
         vs.parent_dir
             .lock()
@@ -963,13 +1014,27 @@ impl VersionSet {
         // whose floor WAL is missing would mutate the MANIFEST and then fail
         // the open, breaking fail-closed non-mutation.
         if enforce_db_wal_floor && log_number != 0 {
-            let floor_path = db_path.join(format!("{log_number:06}.wal"));
+            let expected_floor = format!("{log_number:06}.wal");
+            let floor_path = db_path.join(&expected_floor);
             if !floor_path
                 .try_exists()
                 .with_ctx(|| format!("checking WAL floor {}", floor_path.display()))?
             {
                 return Err(Error::corruption(format!(
-                    "MANIFEST references missing WAL {log_number:06}.wal"
+                    "MANIFEST references missing WAL {expected_floor}"
+                )));
+            }
+            let mut has_canonical_floor = false;
+            for entry in fs::read_dir(db_path).with_ctx(|| "reading DB directory")? {
+                let entry = entry.with_ctx(|| "reading DB directory entry")?;
+                if entry.file_name().to_str() == Some(expected_floor.as_str()) {
+                    has_canonical_floor = true;
+                    break;
+                }
+            }
+            if !has_canonical_floor {
+                return Err(Error::corruption(format!(
+                    "MANIFEST references missing WAL {expected_floor}"
                 )));
             }
         }
@@ -1376,12 +1441,61 @@ impl VersionSet {
             return;
         }
 
-        // Allocate new manifest number BEFORE taking the snapshot,
-        // so the snapshot's next_file_number accounts for the manifest file.
-        let Ok(new_manifest_number) = self.file_numbers.allocate() else {
-            tracing::warn!("MANIFEST rotation deferred: database file numbers exhausted");
-            return;
+        // Exclusively allocate and create both the new MANIFEST and its
+        // per-attempt CURRENT temp file before encoding the snapshot, skipping
+        // any number occupied on disk (including case-insensitive aliases)
+        // without truncating or unlinking foreign entries.
+        let (new_manifest_number, new_manifest_path, current_tmp_path, manifest_file, tmp_file) = loop {
+            let Ok(candidate) = self.file_numbers.allocate() else {
+                tracing::warn!("MANIFEST rotation deferred: database file numbers exhausted");
+                return;
+            };
+            let manifest_path = self.db_path.join(format!("MANIFEST-{:06}", candidate));
+            let manifest_file = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&manifest_path)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    tracing::warn!("MANIFEST compaction deferred creating snapshot: {}", e);
+                    return;
+                }
+            };
+            let tmp_path = self.db_path.join(format!("CURRENT.tmp.{}", candidate));
+            let tmp_file = match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    drop(manifest_file);
+                    let _ = fs::remove_file(&manifest_path);
+                    continue;
+                }
+                Err(e) => {
+                    drop(manifest_file);
+                    let _ = fs::remove_file(&manifest_path);
+                    tracing::warn!("MANIFEST compaction deferred creating CURRENT temp: {}", e);
+                    return;
+                }
+            };
+            break (candidate, manifest_path, tmp_path, manifest_file, tmp_file);
         };
+
+        let mut new_writer =
+            match WalWriter::from_created_file(&new_manifest_path, manifest_file).ctx() {
+                Ok(writer) => writer,
+                Err(e) => {
+                    drop(tmp_file);
+                    let _ = fs::remove_file(&new_manifest_path);
+                    let _ = fs::remove_file(&current_tmp_path);
+                    tracing::warn!("MANIFEST compaction deferred creating snapshot: {}", e);
+                    return;
+                }
+            };
 
         let snapshot_edit = VersionEdit::from_version_snapshot(
             &self.current,
@@ -1389,22 +1503,6 @@ impl VersionSet {
             self.next_file_number(),
             self.last_sequence,
         );
-
-        let new_manifest_path = self
-            .db_path
-            .join(format!("MANIFEST-{:06}", new_manifest_number));
-        let mut new_writer = match WalWriter::new(&new_manifest_path).ctx() {
-            Ok(writer) => writer,
-            Err(e) => {
-                // WalWriter::new creates (and truncates) the file before its
-                // own parent-directory fsync, so a failure here (e.g. that
-                // fsync failing) can still leave an empty file on disk —
-                // clean it up like every other failure branch below.
-                let _ = fs::remove_file(&new_manifest_path);
-                tracing::warn!("MANIFEST compaction deferred creating snapshot: {}", e);
-                return;
-            }
-        };
 
         // Write the snapshot edit
         let encoded = snapshot_edit.encode();
@@ -1414,13 +1512,17 @@ impl VersionSet {
             .ctx()
         {
             drop(new_writer);
+            drop(tmp_file);
             let _ = fs::remove_file(&new_manifest_path);
+            let _ = fs::remove_file(&current_tmp_path);
             tracing::warn!("MANIFEST compaction deferred writing snapshot: {}", e);
             return;
         }
         if let Err(e) = new_writer.sync().ctx() {
             drop(new_writer);
+            drop(tmp_file);
             let _ = fs::remove_file(&new_manifest_path);
+            let _ = fs::remove_file(&current_tmp_path);
             tracing::warn!("MANIFEST compaction deferred syncing snapshot: {}", e);
             return;
         }
@@ -1432,7 +1534,9 @@ impl VersionSet {
         // contain everything `log_and_apply` reported as applied.
         if let Err(e) = self.sync_manifest() {
             drop(new_writer);
+            drop(tmp_file);
             let _ = fs::remove_file(&new_manifest_path);
+            let _ = fs::remove_file(&current_tmp_path);
             tracing::error!(
                 "MANIFEST compaction could not sync the old manifest; \
                  reopen the database to recover: {}",
@@ -1443,13 +1547,7 @@ impl VersionSet {
 
         // Publish CURRENT in two phases so a post-rename fsync failure cannot
         // leave the live process appending to a different MANIFEST than CURRENT.
-        // The temp file is named per-attempt (suffixed with new_manifest_number,
-        // which is freshly allocated above) so a retry after a deferred failure
-        // never truncates-in-place a prior attempt's inode.
-        let current_tmp_path = self
-            .db_path
-            .join(format!("CURRENT.tmp.{}", new_manifest_number));
-        if let Err(e) = Self::write_current_file_tmp(&self.db_path, new_manifest_number).ctx() {
+        if let Err(e) = Self::write_current_tmp_contents(tmp_file, new_manifest_number).ctx() {
             drop(new_writer);
             let _ = fs::remove_file(&new_manifest_path);
             let _ = fs::remove_file(&current_tmp_path);
@@ -1518,28 +1616,38 @@ impl VersionSet {
         }
     }
 
-    fn write_current_file_tmp(db_path: &Path, manifest_number: u64) -> Result<()> {
-        let contents = format!("MANIFEST-{:06}\n", manifest_number);
-        // Unique per-attempt name (suffixed with the manifest number being
-        // published) so a retry after a failed attempt never reuses the same
-        // inode: `fs::File::create` on a fixed name would truncate whatever
-        // partially-written file a prior failed attempt left behind.
+    fn write_current_file_tmp(
+        db_path: &Path,
+        manifest_number: u64,
+        replace_existing: bool,
+    ) -> Result<()> {
         let tmp_path = db_path.join(format!("CURRENT.tmp.{}", manifest_number));
 
         // Never hand a non-regular pre-existing entry to `File::create`: a
         // FIFO would block until a reader appears, a directory would fail
         // only after truncation was attempted, and a symlink would redirect
         // the write to its target. A stale regular temp file is retryable
-        // and a missing one is created normally.
-        Self::verify_replaceable_store_file(&tmp_path)?;
+        // when its exact canonical name was validated; otherwise create it
+        // exclusively so a foreign case-aliased file is never truncated.
+        let file = if replace_existing {
+            Self::verify_replaceable_store_file(&tmp_path)?;
+            File::create(&tmp_path).ctx()?
+        } else {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .ctx()?
+        };
+        Self::write_current_tmp_contents(file, manifest_number)
+    }
 
-        // Write and fsync the temp file before rename to ensure durability
-        let file = fs::File::create(&tmp_path).ctx()?;
+    fn write_current_tmp_contents(file: File, manifest_number: u64) -> Result<()> {
+        let contents = format!("MANIFEST-{:06}\n", manifest_number);
         let mut writer = BufWriter::new(file);
         writer.write_all(contents.as_bytes()).ctx()?;
         writer.flush().ctx()?;
         writer.get_ref().sync_all().ctx()?;
-
         Ok(())
     }
 

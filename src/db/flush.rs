@@ -449,24 +449,25 @@ impl FlushContext {
         if queue.standby_wal.lock().is_some() {
             return;
         }
-        let Ok(standby_num) = self.inner.lock().versions.file_numbers.allocate() else {
-            queue.standby_armed.store(false, Ordering::Release);
-            return;
-        };
-        let path = self.storage_path.join(format!("{standby_num:06}.wal"));
-        let writer = match WalWriter::new(&path) {
-            Ok(w) => w,
+        let file_numbers = self.inner.lock().versions.file_numbers.clone();
+        let (standby_num, writer) = match WalWriter::create_numbered_with_cleanup(
+            &self.storage_path,
+            &file_numbers,
+            |path| queue.discard_local_standby(path),
+        ) {
+            Ok(created) => created,
             Err(e) => {
-                queue.discard_local_standby(&path);
                 queue.standby_armed.store(false, Ordering::Release);
-                tracing::warn!(
-                    "standby WAL {:06} pre-creation failed, deferring to rotation: {}",
-                    standby_num,
-                    e
-                );
+                if e.kind() != crate::ErrorKind::Background {
+                    tracing::warn!(
+                        "standby WAL pre-creation failed, deferring to rotation: {}",
+                        e
+                    );
+                }
                 return;
             }
         };
+        let path = self.storage_path.join(format!("{standby_num:06}.wal"));
         let stopped = {
             let p = queue.progress.lock();
             p.shutdown || p.error.is_some()

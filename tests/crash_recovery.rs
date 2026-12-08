@@ -3132,3 +3132,120 @@ fn nonregular_lock_is_rejected_before_open() {
     );
     reopened.close().unwrap();
 }
+
+fn dir_is_case_insensitive(dir: &Path) -> bool {
+    let upper = dir.join(".CASE_PROBE_MMDB");
+    fs::write(&upper, b"x").unwrap();
+    let insensitive = dir.join(".case_probe_mmdb").exists();
+    let _ = fs::remove_file(&upper);
+    insensitive
+}
+
+/// On a case-insensitive, case-preserving filesystem, foreign upper-case
+/// aliases such as `000002.WAL` or `000003.SST` must never be truncated or
+/// unlinked by exclusive numbered-file creation, and a synced write must
+/// survive interruption and reopen in both modes.
+#[test]
+fn case_insensitive_store_file_aliases_are_skipped_without_data_loss() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let foreign_wal = path.join("000002.WAL");
+    let foreign_sst = path.join("000003.SST");
+    fs::write(&foreign_wal, b"foreign-wal").unwrap();
+    fs::write(&foreign_sst, b"foreign-sst").unwrap();
+
+    {
+        let db = DB::open(make_opts(), &path).unwrap();
+        db.put_with_options(
+            &WriteOptions::default().with_durability(mmdb::DurabilityMode::WalSync),
+            b"synced",
+            b"row",
+        )
+        .unwrap();
+        db.simulate_crash();
+    }
+
+    assert_eq!(
+        fs::read(&foreign_wal).unwrap(),
+        b"foreign-wal",
+        "creating the first WAL must not truncate a case-aliased foreign file"
+    );
+
+    {
+        let ro = DB::open_read_only(&path).unwrap();
+        assert_eq!(ro.get(b"synced").unwrap().as_deref(), Some(&b"row"[..]));
+        ro.close().unwrap();
+    }
+
+    {
+        let db = DB::open(make_opts(), &path).unwrap();
+        assert_eq!(db.get(b"synced").unwrap().as_deref(), Some(&b"row"[..]));
+        db.flush().unwrap();
+        db.compact().unwrap();
+        db.close().unwrap();
+    }
+
+    assert_eq!(fs::read(&foreign_wal).unwrap(), b"foreign-wal");
+    assert_eq!(
+        fs::read(&foreign_sst).unwrap(),
+        b"foreign-sst",
+        "creating an SST must not truncate or unlink a case-aliased foreign file"
+    );
+
+    let reopened = DB::open(make_opts(), &path).unwrap();
+    assert_eq!(
+        reopened.get(b"synced").unwrap().as_deref(),
+        Some(&b"row"[..])
+    );
+    reopened.close().unwrap();
+}
+
+/// If a store's MANIFEST floor WAL exists only under a non-canonical case
+/// spelling (for example `000002.WAL`), recovery must fail closed with
+/// `Corruption` instead of silently skipping replay, repairing a torn
+/// MANIFEST tail, or advancing `log_number`.
+#[test]
+fn noncanonical_case_floor_wal_fails_closed_before_manifest_repair() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let (wal_num, _) = crashed_store_with_durable_wal(&path);
+    let canonical = path.join(format!("{wal_num:06}.wal"));
+    let uppercase = path.join(format!("{wal_num:06}.WAL"));
+    let tmp = path.join("rename-wal.tmp");
+    fs::rename(&canonical, &tmp).unwrap();
+    fs::rename(&tmp, &uppercase).unwrap();
+
+    // Append a zero-padded torn byte to MANIFEST-000001 so a mistaken repair
+    // would observably truncate it.
+    let manifest = path.join("MANIFEST-000001");
+    let mut manifest_bytes = fs::read(&manifest).unwrap();
+    manifest_bytes.push(0);
+    fs::write(&manifest, &manifest_bytes).unwrap();
+
+    for read_only in [true, false] {
+        let err = if read_only {
+            DB::open_read_only(&path)
+        } else {
+            DB::open(make_opts(), &path)
+        }
+        .err()
+        .expect("missing canonical floor WAL must fail closed");
+        assert_eq!(err.kind(), mmdb::ErrorKind::Corruption);
+        assert!(
+            err.to_string()
+                .contains(&format!("MANIFEST references missing WAL {wal_num:06}.wal")),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            fs::read(&manifest).unwrap(),
+            manifest_bytes,
+            "failing on a non-canonical floor WAL must not repair MANIFEST"
+        );
+    }
+
+    // Confirm on case-insensitive volumes that `canonical.try_exists()` was
+    // true via the alias yet recovery still rejected it.
+    if dir_is_case_insensitive(&path) {
+        assert!(canonical.try_exists().unwrap());
+    }
+}
