@@ -26,13 +26,6 @@
 - **Why**: The leader recognizes the fence target but validates the *total* operation count before syncing. One member that does not fit causes an early group-wide error, even for a zero-operation fence or an earlier batch that would fit. The existing mixed-fence test runs below the sequence limit.
 - **Fix**: Admit sequence-consuming requests individually in FIFO order, leaving zero-operation fences eligible. At the last sequence verify the put's refusal, the fence's success and watermark, and unchanged WAL length and sequence.
 
-### [LOW] SST test: the raw index-leaf test fails before checking the separator
-
-- **Where**: `src/sst/table_reader/mod.rs:624–675,3596–3617`, `src/sst/format.rs:188–201`.
-- **What**: The cache-upgrade test still gets `Corruption` if the partition-separator check is removed.
-- **Why**: Its fabricated index value writes a varint where the decoder expects a four-byte little-endian key length, omits the property count, and uses the leaf's handle as the data handle. The first framing failure satisfies the assertion before the separator is compared.
-- **Fix**: Reuse an otherwise valid index value and change only the separator. Assert the partition-bounds error and that the cache entry was not upgraded.
-
 ### [LOW] Grouped-read test: file changes mask missing partition changes
 
 - **Where**: `tests/grouped_reads.rs:165–178`, `src/sst/table_reader/mod.rs:1429–1449`.

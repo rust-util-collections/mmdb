@@ -3667,19 +3667,20 @@ mod tests {
         );
 
         // Raw cached bytes disagreeing with partition separator must report
-        // corruption and never upgrade to ValidatedKind::Index.
+        // partition-bounds corruption and never upgrade to ValidatedKind::Index.
+        let valid_raw = TableReader::read_block_data(&reader.file, &leaf_handle).unwrap();
+        let valid_leaf = crate::sst::block::Block::from_vec(valid_raw.clone()).unwrap();
+        let (_, valid_idx_val, _) = valid_leaf.decode_restart_entry(0).unwrap();
         let mut bad = BlockBuilder::new(1);
         let wrong_sep = InternalKey::new(b"zzz", 10, ValueType::Value);
-        let mut fake_idx_val = Vec::new();
-        fake_idx_val.extend_from_slice(&leaf_handle.encode());
-        crate::sst::block::encode_varint_vec(&mut fake_idx_val, wrong_sep.as_bytes().len() as u32);
-        fake_idx_val.extend_from_slice(wrong_sep.as_bytes());
-        bad.add(wrong_sep.as_bytes(), &fake_idx_val);
+        bad.add(wrong_sep.as_bytes(), valid_idx_val);
         cache.insert(77, leaf_handle.offset, bad.finish());
 
+        let err = reader.index_leaf_block(0, true).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::Corruption);
         assert_eq!(
-            reader.index_leaf_block(0, true).err().unwrap().kind(),
-            ErrorKind::Corruption
+            err.message(),
+            "SST index leaf disagrees with partition bounds"
         );
         assert!(
             cache
@@ -3695,7 +3696,6 @@ mod tests {
 
         // Replace with valid raw bytes: point read upgrades to ValidatedKind::Index
         // on one hit, and subsequent index_leaf_block / point reads hit in place.
-        let valid_raw = TableReader::read_block_data(&reader.file, &leaf_handle).unwrap();
         cache.insert(77, leaf_handle.offset, valid_raw);
         let mut probe2 = PointProbe::new(b"row_1", 10);
         assert!(
