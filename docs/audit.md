@@ -26,13 +26,6 @@
 - **Why**: The leader recognizes the fence target but validates the *total* operation count before syncing. One member that does not fit causes an early group-wide error, even for a zero-operation fence or an earlier batch that would fit. The existing mixed-fence test runs below the sequence limit.
 - **Fix**: Admit sequence-consuming requests individually in FIFO order, leaving zero-operation fences eligible. At the last sequence verify the put's refusal, the fence's success and watermark, and unchanged WAL length and sequence.
 
-### [LOW] Benchmarks: the small-cache point-read case is mostly cache hits
-
-- **Where**: `benches/benchmarks.rs:9–14,258–280`.
-- **What**: The benchmark describes `readrandom/small_cache/sst_2k` as measuring block-cache misses and decoding. Running its setup and 500 scalar lookups produced 943 hits and 57 misses across the DB's data- and index-block probes.
-- **Why**: The default-feature workload reads 2,000 rows with 100-byte values using a 256 KiB cache and a stride of seven. Neighboring probes reuse blocks. The counts describe MMDB's cache, not device reads.
-- **Fix**: Label this as a mixed-hit workload, or change the trace and verify the miss ratio before using it to measure miss cost.
-
 ---
 
 ## Won't Fix

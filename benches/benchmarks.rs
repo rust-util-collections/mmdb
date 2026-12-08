@@ -8,7 +8,10 @@
 //!
 //! Two configurations are tested for cache-sensitive operations:
 //! - **warm**: Large cache (256MB), data fits in memory — measures CPU/algorithm cost
-//! - **small_cache**: Tiny cache (256KB) — measures block-cache-miss + decode cost
+//! - **small_cache**: Constrained cache (256KB) — exercises initial cold block
+//!   admission followed by mixed / mostly-warm MMDB block-cache hits depending on
+//!   dataset size (not pure cache misses; e.g., 2K × 100B entries fit within 256KB
+//!   after cold loads)
 //!
 //! Small-cache reads still use the same-process OS page cache, so they do not
 //! measure storage latency. These cases use smaller datasets to keep runtime reasonable.
@@ -46,7 +49,7 @@ fn open_warm(path: &Path) -> mmdb::DB {
     .unwrap()
 }
 
-/// Open DB with a small block cache (256KB).
+/// Open DB with a constrained block cache (256KB).
 fn open_small_cache(path: &Path) -> mmdb::DB {
     mmdb::DB::open(
         mmdb::DbOptions::default()
@@ -54,7 +57,7 @@ fn open_small_cache(path: &Path) -> mmdb::DB {
             .with_write_buffer_size(4 * 1024 * 1024)
             // 4MB — frequent flushes
             .with_block_cache_capacity(256 * 1024)
-            // 256KB — almost nothing cached
+            // 256KB — constrained cache (cold admission + mixed hits/misses)
             .with_l0_compaction_trigger(4),
         path,
     )
@@ -255,8 +258,9 @@ fn bench_readrandom(c: &mut Criterion) {
         );
     });
 
-    // Small cache: SST blocks miss the MMDB cache but remain in the OS page cache.
-    // Smaller dataset (2K entries) to keep bench time reasonable
+    // Constrained cache (256KB): 2K × 100B entries (~56 data blocks + 1 index leaf)
+    // fit after initial cold misses, so 500 strided lookups measure cold admission
+    // followed by mixed/mostly-warm MMDB block-cache hits backed by the OS page cache.
     group.throughput(Throughput::Elements(500));
     group.bench_function("small_cache/sst_2k", |b| {
         b.iter_with_setup(
