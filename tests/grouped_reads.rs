@@ -163,18 +163,60 @@ fn grouped_reads_respect_fill_cache_and_release_ephemeral_blocks() {
 
 #[test]
 fn grouped_data_slots_are_scoped_to_their_file_and_partition() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = DB::open(DbOptions::default().with_block_size(256), dir.path()).unwrap();
-    for start in [0u8, 64] {
-        // Every file has many data slots in one leaf, with distinct values.
-        db.ingest_sorted((start..start + 64).map(|i| ([i], [i; 96])))
-            .unwrap();
+    fn make_key(file_tag: u8, index: u8) -> Vec<u8> {
+        let mut key = vec![file_tag; 2040];
+        key.extend_from_slice(format!("{index:08}").as_bytes());
+        key
     }
-    let rows = db
-        .get_many_pinned(&[&[68], &[2], &[66], &[3], &[67]])
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = DB::open(
+        DbOptions::default()
+            .with_block_size(1)
+            .with_target_file_size_base(64 << 20),
+        dir.path(),
+    )
+    .unwrap();
+    // 40 keys sharing a 2,040-byte prefix produce ~4.1 KiB index entries each,
+    // splitting this single SST across multiple 64 KiB index leaves (~16 blocks
+    // per leaf). A second SST keeps cross-file cursor switches covered too.
+    db.ingest_sorted((0..40u8).map(|i| (make_key(b'a', i), [i; 96])))
         .unwrap();
-    for (row, key) in rows.into_iter().zip([68, 2, 66, 3, 67]) {
-        assert_eq!(row.unwrap().as_ref(), &[key; 96]);
+    db.ingest_sorted((0..8u8).map(|i| (make_key(b'b', i), [100 + i; 96])))
+        .unwrap();
+
+    // Alternate SST-1 leaf-0 slots 0 and 1 against keys spanning leaf-1 slots
+    // 0 and 1 within the same file, plus cross-file switches into SST 2.
+    let probes: [(Vec<u8>, u8); 24] = [
+        (make_key(b'a', 0), 0),
+        (make_key(b'a', 14), 14),
+        (make_key(b'a', 0), 0),
+        (make_key(b'a', 15), 15),
+        (make_key(b'a', 0), 0),
+        (make_key(b'a', 16), 16),
+        (make_key(b'a', 0), 0),
+        (make_key(b'a', 17), 17),
+        (make_key(b'a', 0), 0),
+        (make_key(b'a', 18), 18),
+        (make_key(b'a', 1), 1),
+        (make_key(b'a', 15), 15),
+        (make_key(b'a', 1), 1),
+        (make_key(b'a', 16), 16),
+        (make_key(b'a', 1), 1),
+        (make_key(b'a', 17), 17),
+        (make_key(b'a', 1), 1),
+        (make_key(b'a', 18), 18),
+        (make_key(b'a', 1), 1),
+        (make_key(b'a', 19), 19),
+        (make_key(b'b', 0), 100),
+        (make_key(b'a', 0), 0),
+        (make_key(b'b', 1), 101),
+        (make_key(b'a', 1), 1),
+    ];
+    let key_refs: Vec<&[u8]> = probes.iter().map(|(k, _)| k.as_slice()).collect();
+    let rows = db.get_many_pinned(&key_refs).unwrap();
+    for (row, (_, expected_byte)) in rows.into_iter().zip(&probes) {
+        assert_eq!(row.unwrap().as_ref(), &[*expected_byte; 96]);
     }
 }
 

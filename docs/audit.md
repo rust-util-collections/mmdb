@@ -26,13 +26,6 @@
 - **Why**: The leader recognizes the fence target but validates the *total* operation count before syncing. One member that does not fit causes an early group-wide error, even for a zero-operation fence or an earlier batch that would fit. The existing mixed-fence test runs below the sequence limit.
 - **Fix**: Admit sequence-consuming requests individually in FIFO order, leaving zero-operation fences eligible. At the last sequence verify the put's refusal, the fence's success and watermark, and unchanged WAL length and sequence.
 
-### [LOW] Grouped-read test: file changes mask missing partition changes
-
-- **Where**: `tests/grouped_reads.rs:165–178`, `src/sst/table_reader/mod.rs:1429–1449`.
-- **What**: `grouped_data_slots_are_scoped_to_their_file_and_partition` checks a file switch but would still pass if a switch between two index leaves of the same SST failed to reset the cached data slot.
-- **Why**: Each generated SST has only one leaf. A data-slot index can repeat in the next leaf without the file number changing; the test never reaches that case.
-- **Fix**: Include two different leaves in one SST with distinct values at the same leaf-local data-slot index and query both in one group.
-
 ### [LOW] Iterator property test: matching rows can hide a terminal read error
 
 - **Where**: `tests/proptest_db.rs:117–144`, `src/iterator/db_iter.rs:602–608,636–644`.
