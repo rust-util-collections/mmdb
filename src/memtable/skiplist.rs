@@ -64,13 +64,17 @@ impl SkipListMemTable {
         self.map.lower_bound(user, tag)
     }
 
+    pub(super) fn entries_from<'a>(
+        &'a self,
+        lower: &'a [u8],
+    ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+        self.map.entries_from(lower)
+    }
+
     pub(super) fn contains_user_key(&self, user: &[u8]) -> bool {
-        let tag =
-            (!pack_sequence_and_type(crate::types::MAX_SEQUENCE_NUMBER, ValueType::RangeDeletion))
-                .to_be_bytes();
-        self.map
-            .lower_bound(user, &tag)
-            .is_some_and(|(encoded, _)| InternalKeyRef::new(encoded).user_key() == user)
+        self.map.versions_of(user).any(|(encoded, _)| {
+            InternalKeyRef::new(encoded).value_type() != ValueType::RangeDeletion
+        })
     }
 
     pub fn get_ref_with_seq(

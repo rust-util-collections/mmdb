@@ -26,13 +26,6 @@
 - **Why**: The leader recognizes the fence target but validates the *total* operation count before syncing. One member that does not fit causes an early group-wide error, even for a zero-operation fence or an earlier batch that would fit. The existing mixed-fence test runs below the sequence limit.
 - **Fix**: Admit sequence-consuming requests individually in FIFO order, leaving zero-operation fences eligible. At the last sequence verify the put's refusal, the fence's success and watermark, and unchanged WAL length and sequence.
 
-### [MEDIUM] Memtable: point-presence checks mistake a range-deletion start for a point
-
-- **Where**: `src/memtable/mod.rs:528–535,698–717`, `src/memtable/skiplist.rs:67–74`, `src/db/read.rs:325–341`, `src/db/flush.rs:421–434,620–625`.
-- **What**: With an 8 MiB value at `z` and only a range deletion in `[b,c)`, an empty `[b,c)` iterator kept the 8,393,066-byte memtable alive through flush and close; dropping the iterator released it. The flush predicate also returned true for an owed lazy deletion of `b`, making an unrelated full-store sweep eligible.
-- **Why**: Both lower-bound probes test the user key but omit the entry type. The table-wide `has_points` guard passes because of `z`. The scan already copied the needed tombstone, and the alternate flush path for large owed sets explicitly excludes `RangeDeletion`. Both false positives were observed on one mixed table with default features and a 32 MiB write buffer.
-- **Fix**: Require an in-range `Value` or point `Deletion` in both probes. Continue past range starts, including when an older point version of the same key follows. Check pin release and sweep eligibility separately.
-
 ### [MEDIUM] Iterator: seeking to the exclusive upper bound can read an unrelated data block
 
 - **Where**: `src/iterator/db_iter.rs:305–325,752–775`, `src/iterator/merge.rs:419–459,478–505`, `src/sst/table_reader/iterator.rs:414–426`.

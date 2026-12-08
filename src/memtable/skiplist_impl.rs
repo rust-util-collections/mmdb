@@ -264,20 +264,25 @@ impl ConcurrentSkipList {
         reserved
     }
 
-    pub fn versions_of<'a>(&'a self, user: &'a [u8]) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
-        let (_, mut node) = self.search(|bytes| bytes[..bytes.len() - 8] < *user, |_, _| {});
+    pub fn entries_from<'a>(
+        &'a self,
+        lower: &'a [u8],
+    ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+        let (_, mut node) = self.search(|bytes| bytes[..bytes.len() - 8] < *lower, |_, _| {});
         std::iter::from_fn(move || {
             if node.is_null() {
                 return None;
             }
             // SAFETY: node came from the acquired predecessor/successor link.
-            let (key, value) = unsafe { self.node_kv(node.cast()) };
-            if &key[..key.len() - 8] != user {
-                return None;
-            }
+            let entry = unsafe { self.node_kv(node.cast()) };
             node = self.link(node, 0).load(Ordering::Acquire);
-            Some((key, value))
+            Some(entry)
         })
+    }
+
+    pub fn versions_of<'a>(&'a self, user: &'a [u8]) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+        self.entries_from(user)
+            .take_while(move |(key, _)| &key[..key.len() - 8] == user)
     }
 
     pub fn lower_bound(&self, key: &[u8], trailer: &[u8; 8]) -> Option<(&[u8], &[u8])> {

@@ -705,14 +705,18 @@ impl MemTable {
         if !self.has_points() {
             return false;
         }
-        let tag = (!crate::types::pack_sequence_and_type(
-            crate::types::MAX_SEQUENCE_NUMBER,
-            ValueType::RangeDeletion,
-        ))
-        .to_be_bytes();
+        if lower.is_none() && upper.is_none() {
+            return true;
+        }
         let min_key = lower.unwrap_or(&[]);
-        if let Some((encoded, _)) = self.inner.lower_bound(min_key, &tag) {
-            return upper.is_none_or(|hi| crate::types::user_key(encoded) < hi);
+        for (encoded, _) in self.inner.entries_from(min_key) {
+            let ikey = crate::types::InternalKeyRef::new(encoded);
+            if upper.is_some_and(|hi| ikey.user_key() >= hi) {
+                return false;
+            }
+            if ikey.value_type() != ValueType::RangeDeletion {
+                return true;
+            }
         }
         false
     }
@@ -1188,5 +1192,30 @@ mod tests {
         );
         assert!(mem.tombstone_index_bytes.load(Ordering::Relaxed) > 0);
         assert_eq!(mem.get_range_tombstones().len(), 8);
+    }
+
+    #[test]
+    fn point_presence_probes_ignore_range_deletion_starts_until_a_point_exists() {
+        let mem = MemTable::new();
+        mem.put(b"z", b"anchor", 1, ValueType::Value);
+        mem.put(b"b", b"c", 2, ValueType::RangeDeletion);
+
+        assert!(!mem.contains_user_key(b"b"));
+        assert!(!mem.has_points_in_half_open_range(Some(b"b"), Some(b"c")));
+        assert!(mem.has_points_in_half_open_range(Some(b"b"), None));
+
+        // An older point entry at the same key (`b`) must still be detected
+        // past the newer RangeDeletion at `b`.
+        mem.put(b"b", b"older", 1, ValueType::Value);
+        assert!(mem.contains_user_key(b"b"));
+        assert!(mem.has_points_in_half_open_range(Some(b"b"), Some(b"c")));
+
+        // Point Deletion also counts as a point entry past a RangeDeletion start.
+        let mem_del = MemTable::new();
+        mem_del.put(b"z", b"anchor", 1, ValueType::Value);
+        mem_del.put(b"b", b"c", 3, ValueType::RangeDeletion);
+        mem_del.put(b"b", b"", 2, ValueType::Deletion);
+        assert!(mem_del.contains_user_key(b"b"));
+        assert!(mem_del.has_points_in_half_open_range(Some(b"b"), Some(b"c")));
     }
 }

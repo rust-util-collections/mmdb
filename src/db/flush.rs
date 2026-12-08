@@ -2068,4 +2068,23 @@ mod tests {
             ErrorKind::Background
         );
     }
+
+    #[test]
+    fn owed_key_memtable_probe_ignores_range_deletion_only_start() {
+        let mem = MemTable::new();
+        mem.put(b"z", b"anchor", 1, crate::types::ValueType::Value);
+        mem.put(b"b", b"c", 5, crate::types::ValueType::RangeDeletion);
+        let owed: HashSet<Vec<u8>> = [b"b".to_vec()].into_iter().collect();
+
+        assert!(
+            !memtable_contains_any_owed_key(&mem, &owed),
+            "RangeDeletion start at owed key b must not mark unrelated flush eligible"
+        );
+
+        mem.put(b"b", b"older", 2, crate::types::ValueType::Value);
+        assert!(
+            memtable_contains_any_owed_key(&mem, &owed),
+            "older point entry at owed key b past RangeDeletion start must remain eligible"
+        );
+    }
 }

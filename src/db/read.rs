@@ -1316,4 +1316,33 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn range_only_scan_does_not_pin_flushed_memtable_with_only_range_deletion_start() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(
+            DbOptions::default().with_write_buffer_size(32 << 20),
+            dir.path(),
+        )
+        .unwrap();
+        db.put(b"z", &vec![0x55; 1 << 20]).unwrap();
+        db.delete_range(b"b", b"c").unwrap();
+
+        let mem_weak = Arc::downgrade(&db.read.super_version.load().active_memtable);
+        let mut iter = db
+            .iter_with_range(&ReadOptions::default(), Some(b"b"), Some(b"c"))
+            .unwrap();
+        assert!(iter.step_next().unwrap().is_none());
+
+        db.flush().unwrap();
+        assert_eq!(
+            mem_weak.strong_count(),
+            0,
+            "empty [b, c) iterator must not pin flushed memtable whose only [b, c) entry is a RangeDeletion"
+        );
+        drop(iter);
+        db.close().unwrap();
+    }
 }
