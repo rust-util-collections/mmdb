@@ -189,6 +189,18 @@ impl DBIterator {
         }
     }
 
+    fn exhaust_forward_at_upper_bound(&mut self) {
+        self.prefix_exhausted = true;
+        self.last_seek_key = None;
+        self.has_dedup_key = false;
+        self.has_last_key = false;
+        self.needs_advance = false;
+        self.pending_position = false;
+        self.recycle_current();
+        self.clear_prev_overshoot();
+        self.backward_positioned = false;
+    }
+
     fn effective_forward_target(&self, target: &[u8]) -> Vec<u8> {
         let mut effective = target;
         if let Some(lb) = self.config.lower.as_deref()
@@ -311,6 +323,15 @@ impl DBIterator {
                 succ[i] += 1;
                 succ.truncate(i + 1);
                 let target = self.effective_forward_target(&succ);
+                if self
+                    .config
+                    .upper
+                    .as_deref()
+                    .is_some_and(|ub| target.as_slice() >= ub)
+                {
+                    self.exhaust_forward_at_upper_bound();
+                    return;
+                }
                 // Use seek_opt with try_next=true since target > current.
                 use crate::types::InternalKey;
                 let seek_key =
@@ -759,6 +780,15 @@ impl DBIterator {
         }
         self.prefix_exhausted = false;
         let target = self.effective_forward_target(target);
+        if self
+            .config
+            .upper
+            .as_deref()
+            .is_some_and(|ub| target.as_slice() >= ub)
+        {
+            self.exhaust_forward_at_upper_bound();
+            return;
+        }
         // Seek the merger to a synthetic internal key with max sequence
         let seek_key = InternalKey::new(&target, MAX_SEQUENCE_NUMBER, ValueType::RangeDeletion);
         // TrySeekUsingNext: if the new target is strictly after the last seek target, use
@@ -2925,5 +2955,147 @@ mod tests {
         assert!(iter.error().is_some_and(|e| e.to_string().contains("CRC")));
         assert_eq!(iter.last_user_key(), None);
         assert!(!iter.valid());
+    }
+
+    #[test]
+    fn forward_seek_and_next_prefix_at_upper_bound_avoid_intervening_block_io() {
+        use crate::cache::block_cache::BlockCache;
+        use crate::sst::{
+            table_builder::{TableBuildOptions, TableBuilder},
+            table_reader::{TableIterator, TableReader},
+        };
+        use crate::stats::DbStats;
+
+        let dir = tempfile::tempdir().unwrap();
+        let intact_path = dir.path().join("intact.sst");
+        let mut builder = TableBuilder::new(
+            &intact_path,
+            TableBuildOptions {
+                block_size: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for (k, v) in [(b"a", b"va"), (b"b", b"vb"), (b"c", b"vc"), (b"e", b"ve")] {
+            builder
+                .add(InternalKey::new(k, 1, ValueType::Value).as_bytes(), v)
+                .unwrap();
+        }
+        builder.finish().unwrap();
+
+        let stats = Arc::new(DbStats::new());
+        let reader = Arc::new(
+            TableReader::open_with_all(
+                &intact_path,
+                1,
+                Some(Arc::new(BlockCache::new(64 * 1024))),
+                Some(Arc::clone(&stats)),
+            )
+            .unwrap(),
+        );
+        let config = Arc::new(IterConfig {
+            upper: Some(b"d".to_vec()),
+            ..Default::default()
+        });
+        let mut iter = DBIterator::from_sources(
+            vec![IterSource::from_table_iter(
+                TableIterator::new(Arc::clone(&reader))
+                    .with_fill_cache(false)
+                    .with_fill_index_cache(false),
+            )],
+            10,
+        );
+        iter.set_config(Arc::clone(&config));
+
+        iter.seek(b"a");
+        assert_eq!(
+            iter.step_next().unwrap(),
+            Some((b"a".as_slice(), b"va".as_slice()))
+        );
+        let misses_before = stats.block_cache_misses();
+        iter.seek(b"d");
+        assert_eq!(iter.step_next().unwrap(), None);
+        assert_eq!(
+            stats.block_cache_misses() - misses_before,
+            0,
+            "seek(upper) after in-range read must not advance into intervening blocks"
+        );
+
+        // Seeking back into the range must still work cleanly.
+        iter.seek(b"b");
+        assert_eq!(
+            iter.step_next().unwrap(),
+            Some((b"b".as_slice(), b"vb".as_slice()))
+        );
+        iter.seek(b"d");
+        assert_eq!(iter.step_next().unwrap(), None);
+        iter.seek_for_prev(b"b");
+        assert_eq!(
+            iter.step_prev().unwrap(),
+            Some((b"b".as_slice(), b"vb".as_slice()))
+        );
+
+        // Intervening corrupt block `c` must not be read or latched by seek(d) or next_prefix.
+        let corrupt = sst_with_corrupt_block(
+            &dir.path().join("corrupt_c.sst"),
+            &[
+                make_entry(b"a", 1, ValueType::Value, b"va"),
+                make_entry(b"b", 1, ValueType::Value, b"vb"),
+                make_entry(b"c", 1, ValueType::Value, b"vc"),
+                make_entry(b"e", 1, ValueType::Value, b"ve"),
+            ],
+            2,
+        );
+        let mut c_iter = DBIterator::from_sources(
+            vec![IterSource::from_table_iter(
+                TableIterator::new(Arc::clone(&corrupt.reader))
+                    .with_fill_cache(false)
+                    .with_fill_index_cache(false),
+            )],
+            10,
+        );
+        c_iter.set_config(Arc::new(IterConfig {
+            upper: Some(b"d".to_vec()),
+            ..Default::default()
+        }));
+        c_iter.seek(b"a");
+        assert_eq!(
+            c_iter.step_next().unwrap(),
+            Some((b"a".as_slice(), b"va".as_slice()))
+        );
+        c_iter.seek(b"d");
+        assert_eq!(c_iter.step_next().unwrap(), None);
+        assert!(c_iter.error().is_none());
+
+        // Same for next_prefix jumping to `c` when upper bound is `c`.
+        let mut p_iter = DBIterator::from_sources(
+            vec![IterSource::from_table_iter(
+                TableIterator::new(Arc::clone(&corrupt.reader))
+                    .with_fill_cache(false)
+                    .with_fill_index_cache(false),
+            )],
+            10,
+        );
+        p_iter.set_config(Arc::new(IterConfig {
+            upper: Some(b"c".to_vec()),
+            ..Default::default()
+        }));
+        p_iter.seek(b"a");
+        assert_eq!(
+            p_iter.step_next().unwrap(),
+            Some((b"a".as_slice(), b"va".as_slice()))
+        );
+        p_iter.seek(b"b");
+        p_iter.next_prefix(1);
+        assert_eq!(p_iter.step_next().unwrap(), None);
+        assert!(p_iter.error().is_none());
+
+        // An already-latched error must stay latched across seek(upper).
+        c_iter.seek(b"b");
+        let _ = c_iter.step_next();
+        assert!(c_iter.error().is_some());
+        c_iter.seek(b"d");
+        assert!(c_iter.error().is_some());
+        assert!(c_iter.step_next().is_err());
     }
 }

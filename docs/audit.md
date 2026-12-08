@@ -26,13 +26,6 @@
 - **Why**: The leader recognizes the fence target but validates the *total* operation count before syncing. One member that does not fit causes an early group-wide error, even for a zero-operation fence or an earlier batch that would fit. The existing mixed-fence test runs below the sequence limit.
 - **Fix**: Admit sequence-consuming requests individually in FIFO order, leaving zero-operation fences eligible. At the last sequence verify the put's refusal, the fence's success and watermark, and unchanged WAL length and sequence.
 
-### [MEDIUM] Iterator: seeking to the exclusive upper bound can read an unrelated data block
-
-- **Where**: `src/iterator/db_iter.rs:305–325,752–775`, `src/iterator/merge.rs:419–459,478–505`, `src/sst/table_reader/iterator.rs:414–426`.
-- **What**: In an SST with `a,b,c,e` in separate blocks and upper bound `d`, a fresh `seek(d)` required zero cache misses. After `seek(a); step_next()`, the identical end seek incurred one miss with caching disabled. A read error on the intervening block is then latched instead of reporting clean exhaustion.
-- **Why**: A direct table seek checks the upper bound before I/O; the incremental forward-seek path advances from buffered `b` toward `d` first. `next_prefix` uses the same optimization. The I/O difference was measured on an intact table; error propagation was traced.
-- **Fix**: After honoring any already-latched error, handle a target at or above the effective upper bound before incremental advancement. Preserve the ability to seek back into the range.
-
 ### [MEDIUM] Iterator: bounded snapshot scans traverse the entire newer memtable suffix
 
 - **Where**: `src/iterator/db_iter.rs:390–406,547–567`, `src/memtable/skiplist.rs:280–300`.
