@@ -26,13 +26,6 @@
 - **Why**: The leader recognizes the fence target but validates the *total* operation count before syncing. One member that does not fit causes an early group-wide error, even for a zero-operation fence or an earlier batch that would fit. The existing mixed-fence test runs below the sequence limit.
 - **Fix**: Admit sequence-consuming requests individually in FIFO order, leaving zero-operation fences eligible. At the last sequence verify the put's refusal, the fence's success and watermark, and unchanged WAL length and sequence.
 
-### [MEDIUM] Cache: a second invalidation can return before the first removes the block
-
-- **Where**: `src/cache/block_cache.rs:407–420,708–720,888–932`.
-- **What**: With one evictable block and no concurrent insertion, a second `invalidate_file` returned and `get` still returned the block. The same member's second `detach` can return before its pin and pool charges have been swept.
-- **Why**: The first invalidation removes the file's offset set before deleting its shard entries. A caller arriving in between finds no offsets and returns. A disposable check at `AFTER_TAKE_FILE` observed the stale hit until the first caller resumed. Detach similarly publishes its flag before sweeping. The documented exception for racing admissions does not apply.
-- **Fix**: Serialize the member's invalidation and detach sweeps through completion without reversing the shard/index lock order. Check that a lookup after the second invalidation misses and that a sibling member keeps its bytes.
-
 ### [MEDIUM] Memtable: point-presence checks mistake a range-deletion start for a point
 
 - **Where**: `src/memtable/mod.rs:528–535,698–717`, `src/memtable/skiplist.rs:67–74`, `src/db/read.rs:325–341`, `src/db/flush.rs:421–434,620–625`.

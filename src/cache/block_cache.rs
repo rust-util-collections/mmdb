@@ -171,6 +171,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static AFTER_TAKE_FILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static AFTER_TAKE_MEMBER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[inline]
@@ -438,6 +440,10 @@ impl FileOffsetsIndex {
                 }
             }
         }
+        #[cfg(test)]
+        if let Some(hook) = AFTER_TAKE_MEMBER.with(|cell| cell.borrow_mut().take()) {
+            hook();
+        }
         out
     }
 }
@@ -600,6 +606,7 @@ impl BlockCachePool {
             pinned_mask: AtomicU64::new(0),
             pinned: ArcSwap::from_pointee(PinnedBlocks::default()),
             pin_updates: Mutex::new(()),
+            sweep_lock: Mutex::new(()),
         }
     }
 
@@ -669,6 +676,11 @@ pub struct BlockCache {
     /// Serializes snapshot updates, including detach, so concurrent writers
     /// cannot overwrite each other's pins or restore a retired snapshot.
     pin_updates: Mutex<()>,
+    /// Serializes this member's `invalidate_file` and `detach` sweeps through
+    /// completion so a second caller cannot return before the first finishes
+    /// removing blocks or clearing pool charges. Acquired strictly outside
+    /// `pin_updates`, `segment[i]`, `overflow`, and `FileOffsetsIndex`.
+    sweep_lock: Mutex<()>,
 }
 
 impl BlockCache {
@@ -861,10 +873,10 @@ impl BlockCache {
 
     /// Unpin all entries for a specific file (e.g., when L0 file is compacted away).
     pub fn unpin_file(&self, file_number: u64) {
-        if self.detached.load(Ordering::Relaxed) {
+        let _update = self.pin_updates.lock();
+        if self.detached.load(Ordering::Acquire) {
             return;
         }
-        let _update = self.pin_updates.lock();
         let current = self.pinned.load();
         if !current.entries.keys().any(|&(f, _)| f == file_number) {
             return;
@@ -889,7 +901,8 @@ impl BlockCache {
     /// Called after compaction removes an SST file. Other members'
     /// same-numbered files (unrelated DBs) are untouched.
     pub fn invalidate_file(&self, file_number: u64) {
-        if self.detached.load(Ordering::Relaxed) {
+        let _sweep = self.sweep_lock.lock();
+        if self.detached.load(Ordering::Acquire) {
             return;
         }
         self.unpin_file(file_number);
@@ -908,13 +921,14 @@ impl BlockCache {
     /// a private cache this is a fast cleanup; for a shared pool it releases
     /// the member's capacity promptly instead of waiting for eviction pressure.
     pub fn detach(&self) {
-        if self.detached.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        // Pinned sweep — under the update mutex, which excludes racing
-        // `insert_pinned` calls (they re-check the flag under the lock).
+        let _sweep = self.sweep_lock.lock();
+        // Publish `detached` and clear pinned entries under `pin_updates`,
+        // which excludes racing `insert_pinned` and `unpin_file` calls.
         {
             let _update = self.pin_updates.lock();
+            if self.detached.swap(true, Ordering::AcqRel) {
+                return;
+            }
             self.pinned.store(Arc::new(PinnedBlocks::default()));
             self.pinned_mask.store(0, Ordering::Release);
         }
@@ -1452,5 +1466,119 @@ mod tests {
                 "reverse index leaked retired offset after take_file race"
             );
         }
+    }
+
+    #[test]
+    fn concurrent_invalidate_file_waits_for_first_sweep_to_remove_block() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let pool = Arc::new(BlockCachePool::new(8 * 1024 * 1024));
+        let a = Arc::new(pool.attach());
+        let b = Arc::new(pool.attach());
+        a.insert(1, 0, vec![0xaa; 512]);
+        b.insert(1, 0, vec![0xbb; 512]);
+
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let a1 = Arc::clone(&a);
+        let first = thread::spawn(move || {
+            AFTER_TAKE_FILE.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    paused_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }));
+            });
+            a1.invalidate_file(1);
+        });
+
+        paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (second_done_tx, second_done_rx) = mpsc::channel();
+        let a2 = Arc::clone(&a);
+        let second = thread::spawn(move || {
+            a2.invalidate_file(1);
+            let hit = a2.get(1, 0);
+            second_done_tx.send(hit).unwrap();
+        });
+
+        // Second invalidation must not return before first finishes sweeping.
+        assert!(
+            second_done_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "second invalidate_file returned while first sweep was still paused"
+        );
+        release_tx.send(()).unwrap();
+
+        let hit = second_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second invalidate_file did not complete");
+        assert!(
+            hit.is_none(),
+            "lookup after second invalidate_file must miss"
+        );
+        first.join().unwrap();
+        second.join().unwrap();
+        assert_eq!(b.get(1, 0).as_deref(), Some(&vec![0xbb; 512]));
+    }
+
+    #[test]
+    fn concurrent_detach_waits_for_first_sweep_to_clear_member_charges() {
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+
+        let pool = Arc::new(BlockCachePool::new(8 * 1024 * 1024));
+        let a = Arc::new(pool.attach());
+        let b = Arc::new(pool.attach());
+        a.insert(1, 0, vec![0xaa; 512]);
+        a.insert_pinned(2, 0, vec![0xcc; 256]);
+        b.insert(1, 0, vec![0xbb; 512]);
+        let b_charge =
+            pool.usage().segmented_weighted_bytes - (a.get(1, 0).unwrap().capacity() as u64);
+
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let a1 = Arc::clone(&a);
+        let first = thread::spawn(move || {
+            AFTER_TAKE_MEMBER.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    paused_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }));
+            });
+            a1.detach();
+        });
+
+        paused_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (second_done_tx, second_done_rx) = mpsc::channel();
+        let a2 = Arc::clone(&a);
+        let pool2 = Arc::clone(&pool);
+        let second = thread::spawn(move || {
+            a2.detach();
+            second_done_tx
+                .send((a2.pinned_bytes(), pool2.usage().segmented_weighted_bytes))
+                .unwrap();
+        });
+
+        assert!(
+            second_done_rx
+                .recv_timeout(Duration::from_millis(50))
+                .is_err(),
+            "second detach returned while first detach sweep was still paused"
+        );
+        release_tx.send(()).unwrap();
+
+        let (pinned_after, seg_after) = second_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second detach did not complete");
+        assert_eq!(pinned_after, 0);
+        assert_eq!(seg_after, b_charge);
+        first.join().unwrap();
+        second.join().unwrap();
+        assert_eq!(b.get(1, 0).as_deref(), Some(&vec![0xbb; 512]));
     }
 }
