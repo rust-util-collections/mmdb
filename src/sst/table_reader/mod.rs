@@ -2743,28 +2743,33 @@ mod tests {
         }
         builder.finish().unwrap();
         let stats = Arc::new(DbStats::new());
-        let reader = TableReader::open_with_all(
-            &path,
-            1,
-            Some(Arc::new(BlockCache::new(8 << 20))),
-            Some(stats.clone()),
-        )
-        .unwrap();
+        let cache = Arc::new(BlockCache::new(8 << 20));
+        let reader =
+            TableReader::open_with_all(&path, 1, Some(Arc::clone(&cache)), Some(stats.clone()))
+                .unwrap();
         assert!(reader.range_partitions.len() > 2);
-        for (key, snapshot, expected) in [
+        let cases = [
             (b"y".as_slice(), 1000, 800),
             (b"k080", 1000, 900),
             (b"k080~", 1000, 800),
             (b"k080", 255, 255),
             (b"k080", 0, 0),
             (b"z", 1000, 0),
-        ] {
-            let before = stats.block_cache_misses();
-            assert_eq!(
-                reader.max_covering_tombstone_seq(key, snapshot).unwrap(),
-                expected
-            );
-            assert!(stats.block_cache_misses() - before <= 1);
+        ];
+        // Check both warm-cache probes (hits) and cold-cache probes (misses).
+        for cold in [false, true] {
+            if cold {
+                cache.invalidate_file(1);
+            }
+            for (key, snapshot, expected) in cases {
+                let before = stats.block_cache_hits() + stats.block_cache_misses();
+                assert_eq!(
+                    reader.max_covering_tombstone_seq(key, snapshot).unwrap(),
+                    expected
+                );
+                let probes = (stats.block_cache_hits() + stats.block_cache_misses()) - before;
+                assert_eq!(probes, u64::from(key != b"z"));
+            }
         }
         let triples = reader.get_range_tombstones().unwrap();
         let at_k080: Vec<_> = triples

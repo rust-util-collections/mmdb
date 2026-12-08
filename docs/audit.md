@@ -26,13 +26,6 @@
 - **Why**: The leader recognizes the fence target but validates the *total* operation count before syncing. One member that does not fit causes an early group-wide error, even for a zero-operation fence or an earlier batch that would fit. The existing mixed-fence test runs below the sequence limit.
 - **Fix**: Admit sequence-consuming requests individually in FIFO order, leaving zero-operation fences eligible. At the last sequence verify the put's refusal, the fence's success and watermark, and unchanged WAL length and sequence.
 
-### [LOW] SST test: the range-leaf probe limit counts misses but ignores hits
-
-- **Where**: `src/sst/table_reader/mod.rs:516–529,2653–2699`.
-- **What**: `crossing_ranges_probe_one_leaf_and_keep_only_snapshot_stripes` can pass when a point lookup visits several warm range leaves, although it is meant to enforce a one-leaf limit.
-- **Why**: Opening the test SST reads all range leaves with cache admission enabled. The assertion samples only `block_cache_misses`; extra hits cost zero in that assertion.
-- **Fix**: Count hits plus misses, or count range-leaf probes directly around each lookup, and assert the appropriate zero- or one-leaf bound.
-
 ### [LOW] SST test: the raw index-leaf test fails before checking the separator
 
 - **Where**: `src/sst/table_reader/mod.rs:624–675,3596–3617`, `src/sst/format.rs:188–201`.
