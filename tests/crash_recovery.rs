@@ -4,8 +4,10 @@
 //! and verifying data integrity on reopen.
 
 use std::{
-    fs,
+    env, fs,
+    io::Read,
     path::{Path, PathBuf},
+    process::{Command, Output},
 };
 
 use mmdb::CompressionType;
@@ -32,6 +34,86 @@ fn canonical_child(path: &Path) -> PathBuf {
     let parent = path.parent().expect("store entry must have a parent");
     let name = path.file_name().expect("store entry must have a file name");
     fs::canonicalize(parent).unwrap().join(name)
+}
+
+/// Marker the parent writes into the private directory it hands to the child
+/// through `MMDB_TEST_CHANGE_CWD`. Comparing the path alone cannot tell an
+/// inherited value that merely equals the caller's working directory from the
+/// real parent-created child directory.
+const CHANGE_CWD_CHILD_MARKER: &str = ".mmdb-change-cwd-child";
+
+/// Contents the parent writes into the marker file and the child requires.
+/// The marker name alone cannot tell an inherited caller directory that
+/// happens to contain an empty file of the same name from the real
+/// parent-created child directory.
+const CHANGE_CWD_CHILD_MARKER_CONTENTS: &[u8] = b"parent-created\n";
+
+/// `MMDB_TEST_CHANGE_CWD` selects CWD child mode only when it names the
+/// parent-created private directory this process is already running in and
+/// that directory's marker file holds the parent's contents. An unrelated
+/// inherited value (for example `0` or the caller's own `$PWD`) must not enter
+/// child mode.
+fn change_cwd_child_dir() -> Option<PathBuf> {
+    let expected = PathBuf::from(env::var_os("MMDB_TEST_CHANGE_CWD")?);
+    // The parent canonicalizes the private directory it passes. Canonicalize
+    // the child's working directory too: on Windows `fs::canonicalize` yields
+    // a `\\?\` verbatim path while `current_dir()` does not, and comparing the
+    // two forms directly would reject the real child and recurse forever.
+    let current = fs::canonicalize(env::current_dir().ok()?).ok()?;
+    if current != expected {
+        return None;
+    }
+    // A missing or unreadable marker, or one with different contents, is not
+    // the parent's handshake and must run the parent path. Reject entries that
+    // are not regular files before opening them: opening a FIFO without a
+    // writer would block this test instead of falling back to the parent path.
+    let marker = expected.join(CHANGE_CWD_CHILD_MARKER);
+    if !fs::metadata(&marker).ok()?.is_file() {
+        return None;
+    }
+    // Read one byte past the expected contents so trailing data still fails
+    // the exact-match check without buffering an arbitrarily large file.
+    let mut contents = Vec::with_capacity(CHANGE_CWD_CHILD_MARKER_CONTENTS.len() + 1);
+    fs::File::open(&marker)
+        .ok()?
+        .take(CHANGE_CWD_CHILD_MARKER_CONTENTS.len() as u64 + 1)
+        .read_to_end(&mut contents)
+        .ok()?;
+    (contents == CHANGE_CWD_CHILD_MARKER_CONTENTS).then_some(expected)
+}
+
+/// Run `relative_store_survives_working_directory_change` in a child process
+/// whose working directory is `cwd`. The child inherits `TMPDIR`, so replace a
+/// relative inherited value with `cwd`, which the caller canonicalized. A
+/// relative `TMPDIR` would otherwise resolve inside the child's new working
+/// directory and fail when the child creates its own temporary directory.
+fn run_relative_store_child(cwd: &Path, change_cwd_value: &Path) -> Output {
+    Command::new(env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "relative_store_survives_working_directory_change",
+        ])
+        .env("MMDB_TEST_CHANGE_CWD", change_cwd_value)
+        .env("TMPDIR", cwd)
+        .current_dir(cwd)
+        .output()
+        .unwrap()
+}
+
+/// Require the child libtest run to have executed exactly one test. A renamed
+/// or mistyped `--exact` filter exits 0 after running zero tests, which would
+/// otherwise turn these isolation checks into silent no-ops.
+fn assert_one_child_test(output: &Output) {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("test result: ok. 1 passed"),
+        "child must run exactly one test:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
 }
 
 /// Frame one complete single-entry Put batch as a `Full` WAL physical record.
@@ -61,11 +143,11 @@ fn encode_full_wal_record(seq: u64, key: &[u8], value: &[u8]) -> Vec<u8> {
 
 #[test]
 fn relative_store_survives_working_directory_change() {
-    use std::{env, path::Path, process::Command};
-
     // A child process can change its working directory without affecting
-    // other tests running concurrently.
-    if env::var_os("MMDB_TEST_CHANGE_CWD").is_some() {
+    // other tests running concurrently. Only the parent-created private
+    // directory counts as child mode; any other inherited value runs the
+    // parent path and never touches the caller's working directory.
+    if change_cwd_child_dir().is_some() {
         assert_eq!(
             DB::open(make_opts(), "").err().unwrap().kind(),
             mmdb::ErrorKind::InvalidArgument
@@ -84,27 +166,88 @@ fn relative_store_survives_working_directory_change() {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    fs::create_dir_all(dir.path().join("other/store")).unwrap();
-    let child = Command::new(env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "relative_store_survives_working_directory_change",
-        ])
-        .env("MMDB_TEST_CHANGE_CWD", "1")
-        .current_dir(dir.path())
-        .status()
-        .unwrap();
-    assert!(child.success());
-    assert_eq!(
-        fs::read_dir(dir.path().join("other/store"))
-            .unwrap()
-            .count(),
-        0
-    );
-    let reopened = DB::open_read_only(dir.path().join("store")).unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::create_dir_all(root.join("other/store")).unwrap();
+    fs::write(
+        root.join(CHANGE_CWD_CHILD_MARKER),
+        CHANGE_CWD_CHILD_MARKER_CONTENTS,
+    )
+    .unwrap();
+    let child = run_relative_store_child(&root, &root);
+    assert_one_child_test(&child);
+    assert_eq!(fs::read_dir(root.join("other/store")).unwrap().count(), 0);
+    let reopened = DB::open_read_only(root.join("store")).unwrap();
     assert_eq!(
         reopened.get(b"key").unwrap().as_deref(),
         Some(&b"value"[..])
+    );
+}
+
+/// An inherited `MMDB_TEST_CHANGE_CWD` that does not name this process's
+/// working directory must not select child mode, must not create store files
+/// in the caller's CWD, and must not report a false pass.
+#[test]
+fn unrelated_inherited_change_cwd_value_is_not_child_mode() {
+    let cwd = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(cwd.path()).unwrap();
+    let child = run_relative_store_child(&root, Path::new("0"));
+    assert_one_child_test(&child);
+    assert!(
+        !root.join("store").exists(),
+        "child mode must not open a relative store in the caller's CWD"
+    );
+    assert!(
+        !root.join("CURRENT").exists(),
+        "child mode must not create DB files in the caller's CWD"
+    );
+}
+
+/// An inherited `MMDB_TEST_CHANGE_CWD` that happens to equal the caller's
+/// working directory still must not select child mode: without the
+/// parent-created marker it is not the private child directory. Selecting
+/// child mode there would create store files in the caller's CWD and skip the
+/// parent's reopen assertion.
+#[test]
+fn inherited_working_directory_path_is_not_child_mode() {
+    let cwd = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(cwd.path()).unwrap();
+    // Pre-create `other` so the pre-fix child path could complete, turning the
+    // skipped parent assertion into a spurious pass that leaves store files.
+    fs::create_dir(root.join("other")).unwrap();
+    let child = run_relative_store_child(&root, &root);
+    assert_one_child_test(&child);
+    assert!(
+        !root.join("store").exists(),
+        "an inherited working-directory path must not select child mode"
+    );
+    assert!(
+        !root.join("CURRENT").exists(),
+        "child mode must not create DB files in the caller's CWD"
+    );
+}
+
+/// An empty marker file with the expected name in the caller's own directory
+/// must not select child mode: the parent's marker contents are part of the
+/// handshake. Treating an empty file as a match would run the child path in
+/// the caller's CWD, leave store files there, and skip the parent's reopen
+/// assertion.
+#[test]
+fn empty_marker_in_caller_directory_is_not_child_mode() {
+    let cwd = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(cwd.path()).unwrap();
+    // Pre-create `other` so the pre-fix child path could complete, turning the
+    // skipped parent assertion into a spurious pass that leaves store files.
+    fs::create_dir(root.join("other")).unwrap();
+    fs::write(root.join(CHANGE_CWD_CHILD_MARKER), b"").unwrap();
+    let child = run_relative_store_child(&root, &root);
+    assert_one_child_test(&child);
+    assert!(
+        !root.join("store").exists(),
+        "an empty marker file must not select child mode"
+    );
+    assert!(
+        !root.join("CURRENT").exists(),
+        "child mode must not create DB files in the caller's CWD"
     );
 }
 

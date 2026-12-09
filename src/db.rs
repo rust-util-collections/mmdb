@@ -1063,17 +1063,49 @@ impl LevelRewrite<'_> {
     }
 }
 
-/// The `LOCK` file holding the directory flock. Dropping it calls `LOCK_UN`
-/// before the fd closes: flock belongs to the open file description, and a
-/// plain close releases it only once every reference to that description is
-/// gone (a deferred final `fput`, or a descriptor shared with a child), so a
-/// same-process reopen could otherwise fail to lock. Every holder uses this —
+/// The `LOCK` file holding the directory flock. On targets where MMDB enables
+/// `flock`-based locking, dropping it calls `LOCK_UN` before the fd closes:
+/// flock belongs to the open file description, and a plain close releases it
+/// only once every reference to that description is gone (a deferred final
+/// `fput`, or a descriptor shared with a child), so a same-process reopen
+/// could otherwise fail to lock. Other targets keep the handle for the open
+/// lifetime and use the documented unlocked fallback. Every holder uses this —
 /// the open path's error returns as well as the constructed `DB`.
 struct DirLock(fs::File);
 
 impl Drop for DirLock {
     fn drop(&mut self) {
-        #[cfg(unix)]
+        // Keep the retained handle read on every target: the unlock branch
+        // below is compiled out where the fallback does not call `flock`, and
+        // the fd must not become dead private state under `-D warnings`.
+        let _ = &self.0;
+        // `libc 0.2.191` provides `flock` and every `LOCK_*` flag on exactly
+        // these Unix targets. Keep this predicate identical at every
+        // directory-lock gate: acquisition, unlock, the test hook, and tests
+        // that assert writer or reader exclusion.
+        #[cfg(all(
+            unix,
+            any(
+                target_vendor = "apple",
+                target_os = "aix",
+                target_os = "android",
+                target_os = "cygwin",
+                target_os = "dragonfly",
+                target_os = "emscripten",
+                target_os = "freebsd",
+                target_os = "fuchsia",
+                target_os = "haiku",
+                target_os = "hurd",
+                target_os = "illumos",
+                target_os = "l4re",
+                target_os = "linux",
+                target_os = "netbsd",
+                target_os = "nto",
+                target_os = "openbsd",
+                target_os = "qnx",
+                target_os = "redox",
+            )
+        ))]
         {
             use std::os::fd::AsRawFd;
             // SAFETY: `self.0` is open for the whole call and is the fd that
@@ -1381,10 +1413,14 @@ pub struct DB {
     l0_file_count: Arc<AtomicUsize>,
     /// Tracks active snapshots for compaction safety.
     snapshot_list: Arc<SnapshotList>,
-    /// Directory lock (`LOCK` file): on Unix, exclusive for writable handles,
-    /// shared for read-only handles, and absent for a read-only immutable
-    /// snapshot that does not contain `LOCK`. Other platforms retain the file
-    /// handle but have no `flock`-based exclusion.
+    /// Directory lock (`LOCK` file): shared reader locking and exclusive
+    /// writer locking require `libc` to provide `flock` and all four flags
+    /// `LOCK_SH`, `LOCK_EX`, `LOCK_NB`, and `LOCK_UN`. Where they are
+    /// available, read-only handles take `LOCK_SH`, writable handles take
+    /// `LOCK_EX`, and a read-only immutable snapshot without a `LOCK` file
+    /// takes none. Everywhere else the `LOCK` file handle is retained without
+    /// acquiring a lock, so a target whose `libc` declares `flock` but omits
+    /// one of the flags (for example NuttX) uses that unlocked fallback.
     /// Interior mutability lets explicit `close()` release it before `DB` drops.
     lock_file: Mutex<Option<DirLock>>,
     /// Keys registered for lazy deletion. Checked during compaction
@@ -1539,15 +1575,61 @@ thread_local! {
     /// every worker actually exited instead of leaking.
     static LAST_COMPACTION_SHUTDOWN_FLAG: std::cell::RefCell<Option<Arc<AtomicBool>>> =
         const { std::cell::RefCell::new(None) };
-    /// Runs once right after a writable open acquires the directory flock.
+    /// Runs once right after a writable open's directory-lock step, including
+    /// the unlocked fallback where no `flock` is taken.
     static AFTER_DIRECTORY_LOCK: std::cell::RefCell<Option<DirectoryLockHook>> =
         const { std::cell::RefCell::new(None) };
-    /// Makes the next Unix `flock` call on this thread fail with this errno.
-    #[cfg(unix)]
+    /// Makes the next supported `flock` call on this thread fail with this
+    /// errno.
+    #[cfg(all(
+        unix,
+        any(
+            target_vendor = "apple",
+            target_os = "aix",
+            target_os = "android",
+            target_os = "cygwin",
+            target_os = "dragonfly",
+            target_os = "emscripten",
+            target_os = "freebsd",
+            target_os = "fuchsia",
+            target_os = "haiku",
+            target_os = "hurd",
+            target_os = "illumos",
+            target_os = "l4re",
+            target_os = "linux",
+            target_os = "netbsd",
+            target_os = "nto",
+            target_os = "openbsd",
+            target_os = "qnx",
+            target_os = "redox",
+        )
+    ))]
     static FAIL_NEXT_FLOCK_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(unix)]
+#[cfg(all(
+    unix,
+    any(
+        target_vendor = "apple",
+        target_os = "aix",
+        target_os = "android",
+        target_os = "cygwin",
+        target_os = "dragonfly",
+        target_os = "emscripten",
+        target_os = "freebsd",
+        target_os = "fuchsia",
+        target_os = "haiku",
+        target_os = "hurd",
+        target_os = "illumos",
+        target_os = "l4re",
+        target_os = "linux",
+        target_os = "netbsd",
+        target_os = "nto",
+        target_os = "openbsd",
+        target_os = "qnx",
+        target_os = "redox",
+    )
+))]
 fn acquire_dir_flock(
     file: &fs::File,
     lock_path: &Path,
@@ -1616,14 +1698,15 @@ impl DB {
     ///
     /// # Locking and consistency
     ///
-    /// On Unix, if the store contains `LOCK`, this takes a shared,
-    /// non-blocking lock and rejects a concurrent writer. If `LOCK` is absent,
-    /// opening proceeds unlocked so immutable snapshots remain usable; in that
-    /// case the caller must keep the directory stable for this handle's entire
-    /// lifetime. Platforms without Unix `flock` must also be treated as
-    /// unlocked. Do not use an unlocked handle with a live writer: recovery
-    /// could observe inconsistent MANIFEST, SST, and WAL states and return
-    /// incomplete reads.
+    /// On Unix targets where MMDB enables `flock`-based locking (whose `libc`
+    /// provides `flock` and the `LOCK_*` flags), if the store contains
+    /// `LOCK`, this takes a shared, non-blocking lock and rejects a concurrent
+    /// writer. If `LOCK` is absent, opening proceeds unlocked so immutable
+    /// snapshots remain usable; in that case the caller must keep the
+    /// directory stable for this handle's entire lifetime. Targets where MMDB
+    /// uses the unlocked fallback must also be treated as unlocked. Do not use
+    /// an unlocked handle with a live writer: recovery could observe
+    /// inconsistent MANIFEST, SST, and WAL states and return incomplete reads.
     ///
     /// # Errors
     ///
@@ -1755,10 +1838,12 @@ impl DB {
         let path = fs::canonicalize(&path).ctx()?;
         let current_path = path.join("CURRENT");
 
-        // Lock before reading CURRENT/MANIFEST/WAL. Writable handles create
-        // the lock file and take LOCK_EX. Read-only handles open an existing
-        // lock file without write intent and take LOCK_SH; immutable snapshots
-        // that do not contain LOCK proceed unlocked by design.
+        // Lock before reading CURRENT/MANIFEST/WAL. On targets where MMDB
+        // enables `flock`-based locking, writable handles create the lock file
+        // and take LOCK_EX, while read-only handles open an existing lock file
+        // without write intent and take LOCK_SH. Immutable snapshots that do
+        // not contain LOCK proceed unlocked by design, as does every target
+        // using the documented unlocked fallback.
         let lock_file = if read_only {
             let lock_path = path.join("LOCK");
             match directory::verify_openable_store_path(&lock_path) {
@@ -1767,7 +1852,29 @@ impl DB {
                         .read(true)
                         .open(&lock_path)
                         .with_ctx(|| format!("opening LOCK {}", lock_path.display()))?;
-                    #[cfg(unix)]
+                    #[cfg(all(
+                        unix,
+                        any(
+                            target_vendor = "apple",
+                            target_os = "aix",
+                            target_os = "android",
+                            target_os = "cygwin",
+                            target_os = "dragonfly",
+                            target_os = "emscripten",
+                            target_os = "freebsd",
+                            target_os = "fuchsia",
+                            target_os = "haiku",
+                            target_os = "hurd",
+                            target_os = "illumos",
+                            target_os = "l4re",
+                            target_os = "linux",
+                            target_os = "netbsd",
+                            target_os = "nto",
+                            target_os = "openbsd",
+                            target_os = "qnx",
+                            target_os = "redox",
+                        )
+                    ))]
                     acquire_dir_flock(&file, &lock_path, &path, true)?;
                     Some(DirLock(file))
                 }
@@ -1792,7 +1899,29 @@ impl DB {
                 .write(true)
                 .open(&lock_path)
                 .ctx()?;
-            #[cfg(unix)]
+            #[cfg(all(
+                unix,
+                any(
+                    target_vendor = "apple",
+                    target_os = "aix",
+                    target_os = "android",
+                    target_os = "cygwin",
+                    target_os = "dragonfly",
+                    target_os = "emscripten",
+                    target_os = "freebsd",
+                    target_os = "fuchsia",
+                    target_os = "haiku",
+                    target_os = "hurd",
+                    target_os = "illumos",
+                    target_os = "l4re",
+                    target_os = "linux",
+                    target_os = "netbsd",
+                    target_os = "nto",
+                    target_os = "openbsd",
+                    target_os = "qnx",
+                    target_os = "redox",
+                )
+            ))]
             acquire_dir_flock(&file, &lock_path, &path, false)?;
             #[cfg(test)]
             if let Some(hook) = AFTER_DIRECTORY_LOCK.with(|hook| hook.borrow_mut().take()) {
@@ -4547,6 +4676,25 @@ impl DB {
             // SAFETY: the leader has exclusive access to `result`, and `batch`
             // and `wants_snapshot` are immutable on the owner's stack until completion.
             let (batch, wants_snapshot) = unsafe { (&(*ptr).batch, (*ptr).wants_snapshot) };
+            let batch_len = batch.len() as u64;
+            // Refuse a request that cannot fit the remaining sequence space
+            // before it charges same-key budget or registers a simulated
+            // intra-group snapshot. Charging a refused request would let it
+            // reject a later request that fits both limits.
+            if batch_len != 0
+                && !sim_next_seq
+                    .checked_add(batch_len - 1)
+                    .is_some_and(|last| last <= MAX_SEQUENCE_NUMBER)
+            {
+                let remaining = (MAX_SEQUENCE_NUMBER + 1).saturating_sub(sim_next_seq);
+                // SAFETY: only the active leader writes `result` before `STATE_DONE`.
+                unsafe {
+                    (*ptr).result = Some(Err(Error::invalid_argument(format!(
+                        "sequence number space exhausted: request needs {batch_len} sequence(s), {remaining} remaining"
+                    ))));
+                }
+                return false;
+            }
             if need_range_check
                 && batch
                     .entries()
@@ -4590,13 +4738,11 @@ impl DB {
                 }
             }
             if need_range_check {
-                let batch_len = batch.len() as u64;
                 let req_seq = if batch_len == 0 {
                     current_seq
                 } else {
-                    sim_next_seq.saturating_add(batch_len) - 1
+                    sim_next_seq + batch_len - 1
                 };
-                sim_next_seq = sim_next_seq.saturating_add(batch_len);
                 if wants_snapshot {
                     let snaps = distinct.get_or_insert_with(|| self.snapshot_list.as_sorted_vec());
                     if let Err(pos) = snaps.binary_search(&req_seq) {
@@ -4604,6 +4750,9 @@ impl DB {
                     }
                 }
             }
+            // Advance only for retained requests, so a refused request leaves
+            // the simulated sequence unchanged for the rest of the FIFO pass.
+            sim_next_seq += batch_len;
             true
         });
     }
@@ -4669,15 +4818,41 @@ impl DB {
         }
         self.admit_group_budgets(&inner.active_memtable, &mut group);
         let batch_group = group.as_slice();
-        let total_ops: u64 = batch_group
-            .iter()
-            .map(|&req_ptr| {
-                // SAFETY: request pointers remain valid until the leader marks
-                // them done; callers wait on the write queue for that signal.
-                unsafe { (*req_ptr).batch.len() as u64 }
-            })
-            .sum();
-        if total_ops == 0 {
+
+        // Reserve sequences per admitted request in FIFO order. A
+        // zero-operation fence needs no sequence and stays eligible even when
+        // the space is exhausted; only a request whose own entries exceed the
+        // remaining capacity is refused.
+        let first_group_seq = self.sequence.load(Ordering::Acquire);
+        let mut reserved =
+            smallvec::SmallVec::<[(*mut WriteRequest, u64); 16]>::with_capacity(batch_group.len());
+        let mut next_seq = first_group_seq;
+        for &req_ptr in batch_group {
+            // SAFETY: request pointers remain valid until the leader marks them
+            // done; callers wait on the write queue for that signal.
+            let batch_len = unsafe { (*req_ptr).batch.len() as u64 };
+            if batch_len != 0
+                && !next_seq
+                    .checked_add(batch_len - 1)
+                    .is_some_and(|last| last <= MAX_SEQUENCE_NUMBER)
+            {
+                let remaining = (MAX_SEQUENCE_NUMBER + 1).saturating_sub(next_seq);
+                // SAFETY: only the active leader writes `result` before
+                // `STATE_DONE`.
+                unsafe {
+                    (*req_ptr).result = Some(Err(Error::invalid_argument(format!(
+                        "sequence number space exhausted: request needs {batch_len} sequence(s), {remaining} remaining"
+                    ))));
+                }
+                continue;
+            }
+            reserved.push((req_ptr, next_seq));
+            next_seq += batch_len;
+        }
+        if next_seq == first_group_seq {
+            // No admitted operation needs a sequence. A zero-operation fence
+            // can still sync; refused puts leave the WAL length and committed
+            // sequence unchanged.
             if need_sync {
                 if let Err(e) = crate::profile::timed!(
                     wal_sync_ns,
@@ -4692,39 +4867,25 @@ impl DB {
             }
             return Ok(false);
         }
+        self.sequence.store(next_seq, Ordering::Release);
 
-        let first_group_seq = self.sequence.load(Ordering::Acquire);
-        let last_group_seq = first_group_seq
-            .checked_add(total_ops)
-            .and_then(|next| next.checked_sub(1))
-            .ok_or_else(|| {
-                Error::invalid_argument("sequence number space exhausted".to_string())
-            })?;
-        if last_group_seq > MAX_SEQUENCE_NUMBER {
-            return Err(Error::invalid_argument(
-                "sequence number space exhausted".to_string(),
-            ));
-        }
-        self.sequence.store(last_group_seq + 1, Ordering::Release);
-
-        let track_report = batch_group.iter().any(|&ptr| {
+        let track_report = reserved.iter().any(|&(ptr, _)| {
             // SAFETY: request pointers remain valid and `wants_report` is immutable.
             unsafe { (*ptr).wants_report }
         });
         let mut wal_append_dur = Duration::ZERO;
         let mut wal_sync_dur = Duration::ZERO;
-        let mut assigned =
-            smallvec::SmallVec::<[(*mut WriteRequest, u64); 16]>::with_capacity(batch_group.len());
+        // Requests append in FIFO order, so the successfully written prefix of
+        // `reserved` is exactly the set that reached the WAL. Slicing that
+        // prefix avoids a second per-group allocation.
+        let mut appended = 0usize;
         let mut append_error: Option<Error> = None;
-        let mut next_seq = first_group_seq;
         let append_start = track_report.then(Instant::now);
 
-        for &req_ptr in batch_group {
+        for &(req_ptr, first_seq) in &reserved {
             // SAFETY: request pointers are owned by waiting writer stack frames
             // and these fields are immutable while queued.
             let (batch, durability) = unsafe { (&(*req_ptr).batch, (*req_ptr).durability) };
-            let first_seq = next_seq;
-            next_seq += batch.len() as u64;
 
             if durability != DurabilityMode::DisableWal {
                 let header = batch.wal_header(first_seq);
@@ -4739,12 +4900,13 @@ impl DB {
                     break;
                 }
             }
-            assigned.push((req_ptr, first_seq));
+            appended += 1;
             need_sync |= durability == DurabilityMode::WalSync;
         }
         if let Some(start) = append_start {
             wal_append_dur += start.elapsed();
         }
+        let assigned = &reserved[..appended];
 
         // Single fsync for all batches
         let any_wal = assigned.iter().any(|&(p, _)| {
@@ -4779,7 +4941,10 @@ impl DB {
         };
         if let Some(e) = wal_sync_err {
             self.set_bg_error(format!("WAL sync failed: {}", e));
-            for &rp in batch_group {
+            // Only requests admitted into `reserved` reached the WAL. A request
+            // refused for sequence capacity keeps its own `InvalidArgument`
+            // result instead of inheriting this unrelated I/O error.
+            for &(rp, _) in &reserved {
                 // SAFETY: the owner is blocked until `STATE_DONE`.
                 unsafe { (*rp).result = Some(Err(e.clone())) };
             }
@@ -4792,7 +4957,7 @@ impl DB {
             let apply_start = track_report.then(Instant::now);
             let mut applied_last_seq = None;
             let mut group_bytes = 0u64;
-            for &(req_ptr, first_seq) in &assigned {
+            for &(req_ptr, first_seq) in assigned {
                 // SAFETY: request pointers are still owned by this leader.
                 let batch = unsafe { &(*req_ptr).batch };
                 if !batch.is_empty() {
@@ -4844,7 +5009,7 @@ impl DB {
         } else {
             0
         };
-        for &(req_ptr, first_seq) in &assigned {
+        for &(req_ptr, first_seq) in assigned {
             // SAFETY: request pointers remain owned by this leader until `STATE_DONE`.
             unsafe {
                 let batch_len = (*req_ptr).batch.len() as u64;
@@ -4874,9 +5039,11 @@ impl DB {
 
         if let Some(e) = append_error {
             self.set_bg_error(e.to_string());
-            let mut assigned_iter = assigned.iter().map(|&(p, _)| p);
-            for &rp in batch_group {
-                if assigned_iter.next().is_some_and(|p| p == rp) {
+            // Only requests admitted into `reserved` reached the WAL. A request
+            // refused for sequence capacity keeps its own `InvalidArgument`
+            // result instead of being overwritten with this append error.
+            for (index, &(rp, _)) in reserved.iter().enumerate() {
+                if index < appended {
                     // SAFETY: the owner is blocked until `STATE_DONE`.
                     unsafe { (*rp).result = Some(Ok(())) };
                 } else {
@@ -5707,7 +5874,7 @@ impl Drop for DB {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-    use std::time::Instant;
+    use std::{ptr::from_mut, time::Instant};
 
     fn canonical_child(path: &Path) -> PathBuf {
         let parent = path.parent().expect("store entry must have a parent");
@@ -6282,7 +6449,7 @@ mod tests {
         });
         let mut completed = false;
         db.write_batch_group(
-            &requests.each_mut().map(std::ptr::from_mut),
+            &requests.each_mut().map(from_mut),
             std::ptr::null_mut(),
             &mut completed,
         )
@@ -6361,7 +6528,7 @@ mod tests {
                 state: AtomicU8::new(REQ_QUEUED),
             }
         });
-        let ptrs = requests.each_mut().map(std::ptr::from_mut);
+        let ptrs = requests.each_mut().map(from_mut);
         let mut wq = WriteQueueState {
             waiting_barriers: 0,
             queue: ptrs.into(),
@@ -8425,7 +8592,29 @@ mod tests {
     /// flock belongs to the open file description, so while another
     /// reference to it outlived the close, the failed open kept the lock and
     /// a same-process retry could not open the store.
-    #[cfg(unix)]
+    #[cfg(all(
+        unix,
+        any(
+            target_vendor = "apple",
+            target_os = "aix",
+            target_os = "android",
+            target_os = "cygwin",
+            target_os = "dragonfly",
+            target_os = "emscripten",
+            target_os = "freebsd",
+            target_os = "fuchsia",
+            target_os = "haiku",
+            target_os = "hurd",
+            target_os = "illumos",
+            target_os = "l4re",
+            target_os = "linux",
+            target_os = "netbsd",
+            target_os = "nto",
+            target_os = "openbsd",
+            target_os = "qnx",
+            target_os = "redox",
+        )
+    ))]
     #[test]
     fn failed_open_releases_the_directory_lock() {
         use std::cell::RefCell;
@@ -8723,11 +8912,35 @@ mod tests {
             db.put(b"a", b"1").unwrap();
             db.put(b"boom", b"2").unwrap();
             let flushed = catch_unwind(AssertUnwindSafe(|| db.flush()));
+            let flush_error = match flushed {
+                Ok(Err(error)) => error,
+                Ok(Ok(())) => panic!("a collector panic must surface as a flush error"),
+                Err(payload) => {
+                    // `Box<dyn Any>` renders as `Any { .. }`, hiding the text
+                    // this regression is about; downcast like the worker does.
+                    let msg = if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else {
+                        "unknown panic payload".to_string()
+                    };
+                    panic!("flush escaped as a panic: {msg}");
+                }
+            };
             assert!(
-                matches!(flushed, Ok(Err(_))),
-                "a collector panic must surface as a flush error"
+                flush_error.message().contains("collector rejected boom"),
+                "flush error must preserve the panic payload: {flush_error}"
             );
             assert!(db.put(b"c", b"3").is_err(), "engine must fail-stop");
+            let fail_stop = db
+                .read
+                .fail_stop_error()
+                .expect("a collector panic must latch a fail-stop error");
+            assert!(
+                fail_stop.message().contains("collector rejected boom"),
+                "latched fail-stop must preserve the panic payload: {fail_stop}"
+            );
         }
         let db = DB::open(DbOptions::default(), dir.path()).unwrap();
         assert_eq!(db.get(b"a").unwrap().as_deref(), Some(&b"1"[..]));
@@ -10041,6 +10254,29 @@ mod tests {
         assert!(db.lock_file.lock().is_none());
     }
 
+    #[cfg(all(
+        unix,
+        any(
+            target_vendor = "apple",
+            target_os = "aix",
+            target_os = "android",
+            target_os = "cygwin",
+            target_os = "dragonfly",
+            target_os = "emscripten",
+            target_os = "freebsd",
+            target_os = "fuchsia",
+            target_os = "haiku",
+            target_os = "hurd",
+            target_os = "illumos",
+            target_os = "l4re",
+            target_os = "linux",
+            target_os = "netbsd",
+            target_os = "nto",
+            target_os = "openbsd",
+            target_os = "qnx",
+            target_os = "redox",
+        )
+    ))]
     #[test]
     fn test_directory_lock_prevents_double_open() {
         let dir = tempfile::tempdir().unwrap();
@@ -11211,7 +11447,29 @@ mod tests {
                     }
                     // Even after teardown started on the subcompaction worker,
                     // `LOCK` must stay held while workers are still live.
-                    #[cfg(unix)]
+                    #[cfg(all(
+                        unix,
+                        any(
+                            target_vendor = "apple",
+                            target_os = "aix",
+                            target_os = "android",
+                            target_os = "cygwin",
+                            target_os = "dragonfly",
+                            target_os = "emscripten",
+                            target_os = "freebsd",
+                            target_os = "fuchsia",
+                            target_os = "haiku",
+                            target_os = "hurd",
+                            target_os = "illumos",
+                            target_os = "l4re",
+                            target_os = "linux",
+                            target_os = "netbsd",
+                            target_os = "nto",
+                            target_os = "openbsd",
+                            target_os = "qnx",
+                            target_os = "redox",
+                        )
+                    ))]
                     {
                         let probe = DB::open(
                             DbOptions::default()
@@ -11223,8 +11481,35 @@ mod tests {
                         self.lock_held_during_work
                             .store(probe.is_err(), Ordering::Release);
                     }
-                    #[cfg(not(unix))]
-                    self.lock_held_during_work.store(true, Ordering::Release);
+                    #[cfg(not(all(
+                        unix,
+                        any(
+                            target_vendor = "apple",
+                            target_os = "aix",
+                            target_os = "android",
+                            target_os = "cygwin",
+                            target_os = "dragonfly",
+                            target_os = "emscripten",
+                            target_os = "freebsd",
+                            target_os = "fuchsia",
+                            target_os = "haiku",
+                            target_os = "hurd",
+                            target_os = "illumos",
+                            target_os = "l4re",
+                            target_os = "linux",
+                            target_os = "netbsd",
+                            target_os = "nto",
+                            target_os = "openbsd",
+                            target_os = "qnx",
+                            target_os = "redox",
+                        )
+                    )))]
+                    {
+                        // The path is only probed on flock targets; read it in
+                        // the fallback so the fixture field stays used.
+                        let _ = &self.storage_path;
+                        self.lock_held_during_work.store(true, Ordering::Release);
+                    }
                 }
                 CompactionFilterDecision::Keep
             }
@@ -12095,7 +12380,7 @@ mod tests {
         });
         let mut completed = false;
         db.write_batch_group(
-            &requests.each_mut().map(std::ptr::from_mut),
+            &requests.each_mut().map(from_mut),
             std::ptr::null_mut(),
             &mut completed,
         )
@@ -12171,8 +12456,8 @@ mod tests {
                 state: AtomicU8::new(REQ_QUEUED),
             }
         };
-        let fence_ptr = std::ptr::from_mut(&mut fence);
-        let batch_ptr = std::ptr::from_mut(&mut batch_req);
+        let fence_ptr = from_mut(&mut fence);
+        let batch_ptr = from_mut(&mut batch_req);
         let mut completed = false;
         db.write_batch_group(&[fence_ptr, batch_ptr], fence_ptr, &mut completed)
             .unwrap();
@@ -12181,6 +12466,167 @@ mod tests {
         assert_eq!(report.group_size, 1);
         assert!(report.is_leader);
         assert_eq!(report.sequence, target_seq + 1);
+    }
+
+    /// At sequence exhaustion a put needs a sequence it cannot reserve and is
+    /// refused, but the grouped zero-operation fence still syncs and advances
+    /// the durable watermark without touching the WAL or committed sequence.
+    #[test]
+    fn grouped_fence_succeeds_when_sequence_space_is_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_test_db(dir.path());
+        db.sequence
+            .store(MAX_SEQUENCE_NUMBER + 1, Ordering::Release);
+        db.read
+            .committed_sequence
+            .store(MAX_SEQUENCE_NUMBER, Ordering::Release);
+        db.synced_wal_seq
+            .store(MAX_SEQUENCE_NUMBER - 1, Ordering::Release);
+        let wal_path = dir
+            .path()
+            .join(format!("{:06}.wal", db.inner.lock().wal_number));
+        let wal_before = fs::metadata(&wal_path).unwrap().len();
+
+        let mut put = {
+            let mut batch = WriteBatch::new();
+            batch.put(b"refused", b"value");
+            WriteRequest {
+                kind: WriteRequestKind::Batch,
+                no_slowdown: false,
+                batch,
+                durability: DurabilityMode::WalAsync,
+                wants_snapshot: false,
+                wants_report: false,
+                waiter: None,
+                result: None,
+                snapshot: None,
+                report: None,
+                state: AtomicU8::new(REQ_QUEUED),
+            }
+        };
+        let mut fence = WriteRequest {
+            kind: WriteRequestKind::WalFence {
+                target_seq: MAX_SEQUENCE_NUMBER,
+            },
+            no_slowdown: false,
+            batch: WriteBatch::new(),
+            durability: DurabilityMode::DisableWal,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+        let put_ptr = from_mut(&mut put);
+        let fence_ptr = from_mut(&mut fence);
+        let mut completed = false;
+        db.write_batch_group(&[put_ptr, fence_ptr], fence_ptr, &mut completed)
+            .unwrap();
+
+        assert_eq!(
+            put.result.take().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert!(fence.result.is_none(), "the fence is still admitted");
+        assert_eq!(db.read.current_sequence(), MAX_SEQUENCE_NUMBER);
+        assert_eq!(
+            db.synced_wal_seq.load(Ordering::Acquire),
+            MAX_SEQUENCE_NUMBER
+        );
+        assert_eq!(
+            fs::metadata(&wal_path).unwrap().len(),
+            wal_before,
+            "a refused group must not append WAL records"
+        );
+        assert!(db.get(b"refused").unwrap().is_none());
+    }
+
+    /// With one sequence left, the earlier FIFO put reserves it and is written
+    /// to the WAL; only the later request that needs a second sequence is
+    /// refused, and a grouped fence still syncs.
+    #[test]
+    fn partial_fit_group_admits_earlier_put_and_rejects_only_the_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_test_db(dir.path());
+        db.sequence.store(MAX_SEQUENCE_NUMBER, Ordering::Release);
+        db.read
+            .committed_sequence
+            .store(MAX_SEQUENCE_NUMBER - 1, Ordering::Release);
+        db.synced_wal_seq
+            .store(MAX_SEQUENCE_NUMBER - 2, Ordering::Release);
+        let wal_path = dir
+            .path()
+            .join(format!("{:06}.wal", db.inner.lock().wal_number));
+        let wal_before = fs::metadata(&wal_path).unwrap().len();
+
+        let request = |key: &[u8], value: &[u8]| {
+            let mut batch = WriteBatch::new();
+            batch.put(key, value);
+            WriteRequest {
+                kind: WriteRequestKind::Batch,
+                no_slowdown: false,
+                batch,
+                durability: DurabilityMode::WalAsync,
+                wants_snapshot: false,
+                wants_report: false,
+                waiter: None,
+                result: None,
+                snapshot: None,
+                report: None,
+                state: AtomicU8::new(REQ_QUEUED),
+            }
+        };
+        let mut fitted = request(b"fitted", b"value");
+        let mut overflow = request(b"overflow", b"value");
+        let mut fence = WriteRequest {
+            kind: WriteRequestKind::WalFence {
+                target_seq: MAX_SEQUENCE_NUMBER - 1,
+            },
+            no_slowdown: false,
+            batch: WriteBatch::new(),
+            durability: DurabilityMode::DisableWal,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+        let fitted_ptr = from_mut(&mut fitted);
+        let overflow_ptr = from_mut(&mut overflow);
+        let fence_ptr = from_mut(&mut fence);
+        let mut completed = false;
+        db.write_batch_group(
+            &[fitted_ptr, overflow_ptr, fence_ptr],
+            fence_ptr,
+            &mut completed,
+        )
+        .unwrap();
+
+        assert!(fitted.result.is_none(), "the earlier put is admitted");
+        assert_eq!(
+            overflow.result.take().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert!(fence.result.is_none());
+        assert_eq!(db.read.current_sequence(), MAX_SEQUENCE_NUMBER);
+        assert_eq!(db.sequence.load(Ordering::Acquire), MAX_SEQUENCE_NUMBER + 1);
+        assert_eq!(
+            db.synced_wal_seq.load(Ordering::Acquire),
+            MAX_SEQUENCE_NUMBER
+        );
+        assert!(
+            fs::metadata(&wal_path).unwrap().len() > wal_before,
+            "the admitted put must append its WAL record"
+        );
+        assert_eq!(
+            db.get(b"fitted").unwrap().as_deref(),
+            Some(b"value".as_slice())
+        );
+        assert!(db.get(b"overflow").unwrap().is_none());
     }
 
     #[test]
@@ -12254,9 +12700,9 @@ mod tests {
             state: AtomicU8::new(REQ_QUEUED),
         };
 
-        let ptr_a = std::ptr::from_mut(&mut req_a);
-        let ptr_c = std::ptr::from_mut(&mut req_c);
-        let ptr_b = std::ptr::from_mut(&mut req_b);
+        let ptr_a = from_mut(&mut req_a);
+        let ptr_c = from_mut(&mut req_c);
+        let ptr_b = from_mut(&mut req_b);
         let mut completed = false;
         db.write_batch_group(&[ptr_a, ptr_c, ptr_b], ptr_b, &mut completed)
             .unwrap();
@@ -12278,6 +12724,216 @@ mod tests {
             Some(b"from_b".as_slice())
         );
         drop(snaps);
+    }
+
+    /// A request refused for sequence capacity must not charge peer same-key
+    /// metadata budget, or a later request that fits both limits is rejected.
+    #[test]
+    fn sequence_refused_request_does_not_exhaust_same_key_budget_for_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_test_db(dir.path());
+        let hot_key = vec![b'k'; 1024 * 1024];
+        // 30 versions leave room for exactly one more version of `hot_key`
+        // under `META_BLOCK_SPLIT_THRESHOLD`.
+        for i in 0..30u8 {
+            db.put(&hot_key, &[i]).unwrap();
+        }
+
+        // One sequence remains (`MAX_SEQUENCE_NUMBER`); `committed_sequence` is
+        // one behind it.
+        db.sequence.store(MAX_SEQUENCE_NUMBER, Ordering::Release);
+        db.read
+            .committed_sequence
+            .store(MAX_SEQUENCE_NUMBER - 1, Ordering::Release);
+
+        // A needs two sequences (one put on the hot key plus one elsewhere),
+        // so it overflows the remaining capacity.
+        let mut batch_a = WriteBatch::new();
+        batch_a.put(&hot_key, b"a1");
+        batch_a.put(b"other", b"a2");
+        let mut refused = WriteRequest {
+            kind: WriteRequestKind::Batch,
+            no_slowdown: false,
+            batch: batch_a,
+            durability: DurabilityMode::WalAsync,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+        // B needs one sequence and fits the remaining same-key budget without
+        // A's charges.
+        let mut batch_b = WriteBatch::new();
+        batch_b.put(&hot_key, b"b1");
+        let mut fitted = WriteRequest {
+            kind: WriteRequestKind::Batch,
+            no_slowdown: false,
+            batch: batch_b,
+            durability: DurabilityMode::WalAsync,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+
+        let refused_ptr = from_mut(&mut refused);
+        let fitted_ptr = from_mut(&mut fitted);
+        let mut completed = false;
+        db.write_batch_group(&[refused_ptr, fitted_ptr], fitted_ptr, &mut completed)
+            .unwrap();
+
+        assert_eq!(
+            refused.result.take().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert!(
+            fitted.result.is_none(),
+            "the fitted put must be admitted when the refused peer leaves no charges"
+        );
+        assert_eq!(db.get(&hot_key).unwrap().as_deref(), Some(b"b1".as_slice()));
+        assert_eq!(db.read.current_sequence(), MAX_SEQUENCE_NUMBER);
+        assert_eq!(db.sequence.load(Ordering::Acquire), MAX_SEQUENCE_NUMBER + 1);
+    }
+
+    /// A request refused for sequence capacity must not register the simulated
+    /// intra-group snapshot that a later range deletion needs to fit.
+    #[test]
+    fn sequence_refused_snapshot_does_not_consume_peer_range_stripe() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_test_db(dir.path());
+        db.snapshot_list
+            .range_stripe_limit
+            .store(2, Ordering::Relaxed);
+        db.read
+            .committed_sequence
+            .store(MAX_SEQUENCE_NUMBER - 1, Ordering::Release);
+        db.sequence.store(MAX_SEQUENCE_NUMBER, Ordering::Release);
+        // One live snapshot plus A's requested snapshot reaches the limit of
+        // two, but A overflows the remaining sequence capacity.
+        let live = db.snapshot();
+
+        let mut batch_a = WriteBatch::new();
+        batch_a.put(b"a", b"1");
+        batch_a.put(b"b", b"2");
+        let mut refused = WriteRequest {
+            kind: WriteRequestKind::Batch,
+            no_slowdown: false,
+            batch: batch_a,
+            durability: DurabilityMode::WalAsync,
+            wants_snapshot: true,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+        // B is a one-operation range deletion that fits the remaining sequence.
+        let mut batch_b = WriteBatch::new();
+        batch_b.delete_range(b"a", b"z");
+        let mut fitted = WriteRequest {
+            kind: WriteRequestKind::Batch,
+            no_slowdown: false,
+            batch: batch_b,
+            durability: DurabilityMode::WalAsync,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+
+        let refused_ptr = from_mut(&mut refused);
+        let fitted_ptr = from_mut(&mut fitted);
+        let mut completed = false;
+        db.write_batch_group(&[refused_ptr, fitted_ptr], fitted_ptr, &mut completed)
+            .unwrap();
+
+        assert_eq!(
+            refused.result.take().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert!(
+            fitted.result.is_none(),
+            "the range deletion must be admitted when the refused snapshot is not simulated"
+        );
+        assert_eq!(db.read.current_sequence(), MAX_SEQUENCE_NUMBER);
+        assert_eq!(db.sequence.load(Ordering::Acquire), MAX_SEQUENCE_NUMBER + 1);
+        drop(live);
+    }
+
+    /// A WAL sync failure must not overwrite a peer request's
+    /// sequence-capacity refusal in the same partial-fit group.
+    #[test]
+    fn wal_sync_failure_preserves_sequence_refusal_results() {
+        use crate::wal::writer::FAIL_NEXT_SYNC;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = open_test_db(dir.path());
+        db.sequence.store(MAX_SEQUENCE_NUMBER, Ordering::Release);
+        db.read
+            .committed_sequence
+            .store(MAX_SEQUENCE_NUMBER - 1, Ordering::Release);
+        db.synced_wal_seq
+            .store(MAX_SEQUENCE_NUMBER - 2, Ordering::Release);
+
+        let mut batch_fit = WriteBatch::new();
+        batch_fit.put(b"fitted", b"value");
+        let mut fitted = WriteRequest {
+            kind: WriteRequestKind::Batch,
+            no_slowdown: false,
+            batch: batch_fit,
+            durability: DurabilityMode::WalSync,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+        let mut batch_over = WriteBatch::new();
+        batch_over.put(b"overflow", b"value");
+        let mut refused = WriteRequest {
+            kind: WriteRequestKind::Batch,
+            no_slowdown: false,
+            batch: batch_over,
+            durability: DurabilityMode::WalAsync,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        };
+
+        let fitted_ptr = from_mut(&mut fitted);
+        let refused_ptr = from_mut(&mut refused);
+        let mut completed = false;
+        FAIL_NEXT_SYNC.with(|fail| fail.set(true));
+        let result = db.write_batch_group(&[fitted_ptr, refused_ptr], fitted_ptr, &mut completed);
+        FAIL_NEXT_SYNC.with(|fail| fail.set(false));
+
+        assert!(result.is_err(), "the injected sync failure must surface");
+        assert_eq!(
+            fitted.result.take().unwrap().unwrap_err().kind(),
+            ErrorKind::Io,
+            "the admitted synced write receives the WAL error"
+        );
+        assert_eq!(
+            refused.result.take().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidArgument,
+            "the refused request keeps its own sequence-capacity error"
+        );
     }
 
     #[test]
@@ -13283,7 +13939,29 @@ mod tests {
         db.close().unwrap();
     }
 
-    #[cfg(unix)]
+    #[cfg(all(
+        unix,
+        any(
+            target_vendor = "apple",
+            target_os = "aix",
+            target_os = "android",
+            target_os = "cygwin",
+            target_os = "dragonfly",
+            target_os = "emscripten",
+            target_os = "freebsd",
+            target_os = "fuchsia",
+            target_os = "haiku",
+            target_os = "hurd",
+            target_os = "illumos",
+            target_os = "l4re",
+            target_os = "linux",
+            target_os = "netbsd",
+            target_os = "nto",
+            target_os = "openbsd",
+            target_os = "qnx",
+            target_os = "redox",
+        )
+    ))]
     #[test]
     fn unix_flock_distinguishes_contention_from_os_lock_failures() {
         use std::error::Error as StdError;

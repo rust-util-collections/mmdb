@@ -334,13 +334,28 @@ impl FlushQueue {
                         hook();
                     }
                     let result = catch_unwind(AssertUnwindSafe(|| ctx.flush(&frozen)))
-                        .unwrap_or_else(|_| Err(Error::background("flush worker panicked")));
+                        .unwrap_or_else(|payload| {
+                            // Match the serial compaction worker: keep the
+                            // user panic text in the background error that is
+                            // recorded and latched for fail-stop.
+                            let msg = if let Some(s) = payload.downcast_ref::<String>() {
+                                format!("flush worker panicked: {s}")
+                            } else if let Some(s) = payload.downcast_ref::<&str>() {
+                                format!("flush worker panicked: {s}")
+                            } else {
+                                "flush worker panicked with unknown payload".to_string()
+                            };
+                            tracing::error!("{msg}");
+                            Err(Error::background(msg))
+                        });
                     if let Err(e) = result {
                         ctx.bg_error.lock().get_or_insert_with(|| e.to_string());
                         ctx.has_bg_error.store(true, Ordering::Release);
                         self.fail(e);
                         return;
                     }
+                    // Release the worker's memtable reference before waiters can observe completion.
+                    drop(frozen);
                     {
                         let mut p = self.progress.lock();
                         p.durable += 1;
@@ -1429,15 +1444,65 @@ mod tests {
                         drop(db);
                     }
                     // Even after teardown started on `mmdb-flush`, `LOCK` must
-                    // stay held while the worker finishes.
-                    #[cfg(unix)]
+                    // stay held while the worker finishes. Use the same
+                    // platform predicate as directory lock acquisition.
+                    #[cfg(all(
+                        unix,
+                        any(
+                            target_vendor = "apple",
+                            target_os = "aix",
+                            target_os = "android",
+                            target_os = "cygwin",
+                            target_os = "dragonfly",
+                            target_os = "emscripten",
+                            target_os = "freebsd",
+                            target_os = "fuchsia",
+                            target_os = "haiku",
+                            target_os = "hurd",
+                            target_os = "illumos",
+                            target_os = "l4re",
+                            target_os = "linux",
+                            target_os = "netbsd",
+                            target_os = "nto",
+                            target_os = "openbsd",
+                            target_os = "qnx",
+                            target_os = "redox",
+                        )
+                    ))]
                     {
                         let probe = DB::open(options(), &self.storage_path);
                         self.lock_held_during_flush
                             .store(probe.is_err(), Ordering::Release);
                     }
-                    #[cfg(not(unix))]
-                    self.lock_held_during_flush.store(true, Ordering::Release);
+                    #[cfg(not(all(
+                        unix,
+                        any(
+                            target_vendor = "apple",
+                            target_os = "aix",
+                            target_os = "android",
+                            target_os = "cygwin",
+                            target_os = "dragonfly",
+                            target_os = "emscripten",
+                            target_os = "freebsd",
+                            target_os = "fuchsia",
+                            target_os = "haiku",
+                            target_os = "hurd",
+                            target_os = "illumos",
+                            target_os = "l4re",
+                            target_os = "linux",
+                            target_os = "netbsd",
+                            target_os = "nto",
+                            target_os = "openbsd",
+                            target_os = "qnx",
+                            target_os = "redox",
+                        )
+                    )))]
+                    {
+                        // The path is only probed on flock targets; read it in
+                        // the fallback so the fixture field stays used.
+                        let _ = &self.storage_path;
+                        self.lock_held_during_flush.store(true, Ordering::Release);
+                    }
                 }
             }
             fn finish_block(&mut self) -> Vec<u8> {

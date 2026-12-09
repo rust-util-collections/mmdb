@@ -14,17 +14,10 @@
 
 ### [HIGH] Windows: writable open uses ordinary file handles for directory durability
 
-- **Where**: `src/db/directory.rs:54–72`, `src/wal/writer.rs:73–84,237–242`, `src/manifest/version_set.rs:589–593,980–985`.
-- **What**: On 64-bit Windows, creating a writable store or reopening a healthy one requires `File::open` on a directory. That operation fails even when the caller has permission to create ordinary files there. Creating a new WAL or MANIFEST can already have created the regular file when its parent-directory open fails.
-- **Why**: Rust's Windows `File::open` uses `CreateFileW` without `FILE_FLAG_BACKUP_SEMANTICS`, which is required to open a directory. The fallback for a search-only ancestor does not protect the required parent opens in creation, WAL sync or writable MANIFEST recovery. This is a static Win32 path check; neither architecture's Linux CI job exercises it.
-- **Fix**: Route directory publication through a Windows-supported durability implementation, including WAL creation and MANIFEST replacement. Verify create, sync, close and writable reopen on a native Windows filesystem.
-
-### [MEDIUM] WAL: group sequence exhaustion rejects a fence that needs no sequence
-
-- **Where**: `src/db.rs:4237–4257,4424–4427,4596–4600,4620–4655`.
-- **What**: If the last available sequence was used by a `WalAsync` put and `sync_wal()` groups with another put, both callers receive `InvalidArgument`. The same outstanding fence alone successfully syncs the WAL.
-- **Why**: The leader recognizes the fence target but validates the *total* operation count before syncing. One member that does not fit causes an early group-wide error, even for a zero-operation fence or an earlier batch that would fit. The existing mixed-fence test runs below the sequence limit.
-- **Fix**: Admit sequence-consuming requests individually in FIFO order, leaving zero-operation fences eligible. At the last sequence verify the put's refusal, the fence's success and watermark, and unchanged WAL length and sequence.
+- **Where**: `src/db/directory.rs:53–93`, `src/wal/writer.rs:75–95,289–302`, `src/manifest/version_set.rs:637–645,674–679,1044,1587–1595`.
+- **What**: On 64-bit Windows, creating a writable store or reopening a healthy one requires `File::open` on a directory, which fails even when the caller may create ordinary files there. Passing an existing empty directory to `DB::open` passes `directory::create_durable` because `src/db/directory.rs:72–80` swallows `PermissionDenied` (`ERROR_ACCESS_DENIED`) as a search-only ancestor, creates the MANIFEST at `version_set.rs:637–642`, then reaches `WalWriter::from_created_file` (`writer.rs:87–88`) and `sync_parent_dir`, whose directory open at `writer.rs:297–301` fails before `version_set.rs:645`. Passing a non-existent child fails first when `directory::create_durable` opens its parent at `directory.rs:83–85`.
+- **Why**: Rust's ordinary Windows `File::open` does not request `FILE_FLAG_BACKUP_SEMANTICS`, required for opening a directory; WAL creation and MANIFEST publication require these opens. Separately, writable `LOCK` acquisition uses `flock` only on the Unix targets whose `libc 0.2.191` bindings provide it (the shared directory-lock `cfg` predicate in `src/db.rs`), matching `docs/usage.md:42–46`, and `test_directory_lock_prevents_double_open` (`src/db.rs:10281–10293`) now uses that same predicate. The Win32 behavior was traced statically; no native Windows test ran.
+- **Fix**: Use a Windows-supported directory durability implementation for `create_durable`, WAL creation, and MANIFEST publication, and verify create, sync, close, and reopen on native Windows. The directory lock test now shares the Unix `flock` platform predicate, so it is not part of this Windows durability fix.
 
 ---
 
@@ -38,9 +31,15 @@
 
 ### [LOW] sst: some 32-bit Linux targets cannot compile `advise_willneed`'s `i64` `posix_fadvise` arguments
 
-- **Where**: `src/sst/table_reader/mod.rs` (`TableReader::advise_willneed`, the `i64::try_from` conversions passed to `libc::posix_fadvise`).
-- **What**: `advise_willneed` converts `offset` and `len` with `i64::try_from` and passes them directly to `libc::posix_fadvise`. On 32-bit GNU configurations that do not select `riscv32`, `gnu_time_bits64`, or `gnu_file_offset_bits64`, and on 32-bit uClibc configurations with a 32-bit `c_long`, `libc::off_t` is `i32`, so compilation fails with `E0308` mismatched types. The `target_os = "linux"` cfg excludes Android.
-- **Reason**: The Linux call at `src/sst/table_reader/mod.rs:2488–2505` still passes `i64`. In `libc-0.2.191`, `linux/gnu/b32/mod.rs:17–60` selects `i32` outside the named exceptions; `linux/uclibc/arm/mod.rs` uses `c_long` and `linux/uclibc/mips/mips32/mod.rs` uses `i32`. Both supported 64-bit ABIs use `i64`. Affected 32-bit targets are outside the [supported architecture guarantee](../README.md#supported-architectures).
+- **Where**: `src/sst/table_reader/mod.rs:2550–2575` (`TableReader::advise_willneed`), especially the `libc::posix_fadvise` call at `2568–2573`.
+- **What**: `advise_willneed` converts `offset` and `len` with `i64::try_from` and passes them directly to `libc::posix_fadvise`. Some 32-bit GNU and uClibc Linux configurations define `off_t` as `i32` (or `c_long`), so the call is predicted to fail type checking with `E0308`. The `target_os = "linux"` cfg excludes Android.
+- **Reason**: In `libc-0.2.191`, `linux/gnu/b32/mod.rs:17–60` defines `off_t` as `i32` outside `riscv32`, `gnu_time_bits64`, and `gnu_file_offset_bits64`; in uClibc, `linux/uclibc/arm/mod.rs` uses `c_long` and `linux/uclibc/mips/mips32/mod.rs` uses `i32`. `x86_64-unknown-linux-gnux32` selects libc's `b64` definition and uses `i64`. Checked conversion to `libc::off_t` (skipping unrepresentable ranges) would fix compilation, but both supported 64-bit ABIs use `i64`, and affected 32-bit targets are outside the [supported architecture guarantee](../README.md#supported-architectures). This is based on inspected declarations; no 32-bit build was executed.
+
+### [LOW] compaction: `compute_split_points` overflows 32-bit `usize` multiplication at high file and subcompaction counts
+
+- **Where**: `src/compaction/leveled.rs:466–501` (`compute_split_points`), `build_sub_tasks` at `504–550`.
+- **What**: With `65,538` target-level files having distinct largest user keys (`boundaries.len() = 65,537`) and `max_subcompactions = 65,537` (`desired_splits = 65,536`), `i = 65,536` evaluates `i * boundaries.len() = 65,536 * 65,537 = 4,295,032,832`. On a 32-bit target, debug builds panic on `usize` overflow and release builds wrap to `idx = 0`. The selected indices are therefore `1, 2, …, 65,535, 0`: index `0` appears once, and the final split boundary goes backwards, violating the strictly increasing split-boundary invariant (`496–499`).
+- **Reason**: `desired_splits < boundaries.len()` (`489–492`), so `i * boundaries.len() < boundaries.len()^2`. On supported 64-bit `x86_64` and `aarch64` ABIs, reaching the first overflowing scale (`2^32 + 1` boundaries) would make the 24-byte `Vec` headers alone occupy about `96 GiB`, with key allocations and file metadata adding to that, whereas on 32-bit ABIs the overflow triggers at `65,538` files. Confirmed 32-bit-only defects are recorded under `Won't Fix` per the [supported architecture policy](../README.md#supported-architectures). Static trace; `target_inputs_keep_level_order_for_split_points` (`3366–3460`) uses 3 target files.
 
 ---
 

@@ -49,10 +49,12 @@
 //! [`DB::open_read_only_with_options`]. Read-only recovery adopts the level count
 //! and prefix length recorded in the MANIFEST.
 //!
-//! On Unix, an existing `LOCK` file provides cooperative shared locking. A
-//! missing `LOCK` (and every platform without Unix `flock`) must be treated as
-//! an unlocked immutable snapshot: keep the directory stable for the handle's
-//! entire lifetime and do not use it alongside a live writer.
+//! On Unix targets where MMDB enables `flock`-based locking (whose `libc`
+//! provides `flock` and the `LOCK_*` flags), an existing `LOCK` file provides
+//! cooperative shared locking. A missing `LOCK` (and every target where MMDB
+//! uses the unlocked fallback) must be treated as an unlocked immutable
+//! snapshot: keep the directory stable for the handle's entire lifetime and do
+//! not use it alongside a live writer.
 
 mod cache;
 mod compaction;

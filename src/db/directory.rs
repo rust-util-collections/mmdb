@@ -13,8 +13,9 @@ use std::{
 /// device such as `/dev/null` reads as immediate EOF; neither is store state.
 /// Directories pass through to each path's own open/read handling: reading
 /// `CURRENT`, a MANIFEST, or an eligible WAL reports `EISDIR`; opening a
-/// writable `LOCK` reports `EISDIR`; a read-only `LOCK` directory opens and
-/// takes a shared `flock` without reading bytes; and a live SST size check
+/// writable `LOCK` reports `EISDIR`; on `flock`-enabled targets a read-only
+/// `LOCK` directory opens and takes a shared `flock` without reading bytes;
+/// and a live SST size check
 /// reports `Corruption: SST file too small` or its later read reports
 /// `EISDIR`. A missing path keeps its original `NotFound` error. Metadata
 /// failures retain their original I/O source so callers can report
