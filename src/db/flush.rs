@@ -354,6 +354,8 @@ impl FlushQueue {
                         self.fail(e);
                         return;
                     }
+                    // Release the worker's memtable reference before waiters can observe completion.
+                    drop(frozen);
                     {
                         let mut p = self.progress.lock();
                         p.durable += 1;
