@@ -9,7 +9,7 @@ rows on disk. Read-only open retains them in memory.
 
 | Name | Role and format |
 |---|---|
-| `LOCK` | On Unix a writable opener takes an exclusive nonblocking `flock`. Read-only openers share a lock if the file exists. With no `LOCK`, or on a platform without Unix `flock`, a read-only caller must keep the directory stable. |
+| `LOCK` | On Unix targets where MMDB enables `flock`-based locking (whose `libc` provides `flock` and the `LOCK_*` flags), a writable opener takes an exclusive nonblocking `flock`. Read-only openers share a lock if the file exists. With no `LOCK`, or where MMDB uses the unlocked fallback, a read-only caller must keep the directory stable. |
 | `CURRENT` | Names the active `MANIFEST-{number}`. On creation and rotation, MMDB syncs the new MANIFEST, writes and syncs a temporary `CURRENT` file, renames it to `CURRENT`, and syncs the directory. |
 | `MANIFEST-*` | WAL-framed metadata. The first logical record is the 16-byte `DBHeader` containing `MMDB` followed by three little-endian `u32` fields for format version (5), level count (2–16), and prefix length. Further `VersionEdit` records describe file additions and deletions, WAL and file numbers, and sequence state. |
 | `*.wal` | A log of encoded write batches. Its 32 KiB blocks contain `Full`, `First`, `Middle`, or `Last` fragments. Each seven-byte header holds CRC32 of the type and payload, a little-endian 16-bit payload length, and the type byte. A batch starts with its little-endian first sequence (8 bytes) and operation count (4 bytes). |
@@ -23,8 +23,10 @@ the open and a device's immediate EOF from being mistaken for store state.
 Directories pass through to each path's own operation: reading `CURRENT`, a
 MANIFEST, or an eligible WAL reports `EISDIR`; a live SST size check reports
 `Corruption: SST file too small` or its later read reports `EISDIR`; opening a
-writable `LOCK` reports `EISDIR`; and a read-only `LOCK` opens the directory,
-takes a shared `flock`, and never reads bytes from it. Missing paths keep their
+writable `LOCK` reports `EISDIR`; and a read-only `LOCK` opens the directory
+and never reads bytes from it, taking a shared `flock` on targets where MMDB
+enables `flock`-based locking (the unlocked fallback retains the opened handle
+without locking). Missing paths keep their
 `NotFound` behavior, and an existing `LOCK` is checked the same way before
 either opener touches it.
 

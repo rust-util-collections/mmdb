@@ -122,7 +122,7 @@ impl PinnedSlice {
     /// value-only allocation, whose capacity equals the visible value length.
     /// Memtable-backed and empty pins return `None` because they retain no
     /// SST allocation.
-    #[cfg(feature = "test-utils")]
+    #[cfg(any(test, feature = "test-utils"))]
     #[doc(hidden)]
     pub fn sst_backing_charge(&self) -> Option<(usize, usize)> {
         match &self.0 {

@@ -1504,7 +1504,19 @@ impl LeveledCompaction {
                 for h in handles {
                     results.push(match h.join() {
                         Ok(r) => r,
-                        Err(_) => Err(Error::background("sub-compaction thread panicked")),
+                        Err(payload) => {
+                            // Keep a user filter panic's text in the returned
+                            // error so it survives into the caller-visible and
+                            // latched fail-stop messages.
+                            let msg = if let Some(s) = payload.downcast_ref::<String>() {
+                                format!("sub-compaction thread panicked: {s}")
+                            } else if let Some(s) = payload.downcast_ref::<&str>() {
+                                format!("sub-compaction thread panicked: {s}")
+                            } else {
+                                "sub-compaction thread panicked with unknown payload".to_string()
+                            };
+                            Err(Error::background(msg))
+                        }
                     });
                 }
                 if let Some(err) = spawn_err {
@@ -2869,8 +2881,7 @@ mod tests {
         // `PARALLEL_SUB_COMPACTIONS_TAKEN` counter — that the parallel path
         // was genuinely taken, not just that the (already well-tested)
         // serial merge logic produced correct output.
-        use std::sync::Arc;
-        use std::sync::atomic::Ordering as AtomicOrdering;
+        use std::sync::{Arc, atomic::Ordering as AtomicOrdering};
 
         use super::{
             CompactionContext, CompactionTask, LeveledCompaction, PARALLEL_SUB_COMPACTIONS_TAKEN,
@@ -2992,13 +3003,128 @@ mod tests {
     }
 
     #[test]
+    fn parallel_sub_compaction_panic_keeps_the_filter_payload() {
+        // A filter panic in a scoped sub-compaction thread used to become a
+        // payload-less "sub-compaction thread panicked" error. Run a real
+        // parallel split (level >= 1, two or more sub-compactions, live
+        // bottommost values) and require the caller-visible error to retain
+        // the filter's panic text.
+        use std::sync::{Arc, atomic::Ordering as AtomicOrdering};
+
+        use super::{
+            CompactionContext, CompactionTask, LeveledCompaction, PARALLEL_SUB_COMPACTIONS_TAKEN,
+        };
+        use crate::manifest::{version::TableFile, version_edit::FileMetaData};
+        use crate::options::{CompactionFilter, CompactionFilterDecision};
+        use crate::sst::table_builder::{TableBuildOptions, TableBuilder};
+        use crate::types::{InternalKey, ValueType};
+
+        struct PanicFilter;
+        impl CompactionFilter for PanicFilter {
+            fn filter(&self, _: usize, _: &[u8], _: &[u8]) -> CompactionFilterDecision {
+                panic!("sub-compaction filter boom");
+            }
+        }
+
+        fn build_sst(dir: &std::path::Path, number: u64, keys: &[usize]) -> TableFile {
+            let path = dir.join(format!("{:06}.sst", number));
+            let mut builder = TableBuilder::new(
+                &path,
+                TableBuildOptions {
+                    bloom_bits_per_key: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut smallest = Vec::new();
+            let mut largest = Vec::new();
+            for (idx, &i) in keys.iter().enumerate() {
+                let uk = format!("key_{:06}", i);
+                let ik = InternalKey::new(uk.as_bytes(), 10, ValueType::Value);
+                let val = format!("val_{}", i);
+                if idx == 0 {
+                    smallest = ik.as_bytes().to_vec();
+                }
+                largest = ik.as_bytes().to_vec();
+                builder.add(ik.as_bytes(), val.as_bytes()).unwrap();
+            }
+            let result = builder.finish().unwrap();
+            TableFile {
+                meta: FileMetaData {
+                    number,
+                    file_size: result.file_size,
+                    smallest_key: result.smallest_key.unwrap_or(smallest),
+                    largest_key: result.largest_key.unwrap_or(largest),
+                    has_range_deletions: false,
+                },
+                reader: Arc::new(crate::sst::table_reader::TableReader::open(&path).unwrap()),
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let source_file = build_sst(dir.path(), 1, &(0..300).collect::<Vec<_>>());
+        let target_files = vec![
+            build_sst(dir.path(), 2, &(0..100).collect::<Vec<_>>()),
+            build_sst(dir.path(), 3, &(100..200).collect::<Vec<_>>()),
+            build_sst(dir.path(), 4, &(200..300).collect::<Vec<_>>()),
+        ];
+        let task = CompactionTask {
+            level: 1,
+            target_level: 2,
+            input_files_level: vec![source_file],
+            input_files_next: target_files,
+            deeper_disjoint_levels: None,
+        };
+        let filter: Arc<dyn CompactionFilter> = Arc::new(PanicFilter);
+        let options = DbOptions {
+            max_subcompactions: usize::MAX,
+            compaction_filter: Some(filter),
+            ..Default::default()
+        };
+        // The filter panics inside a sub-compaction thread, so execution never
+        // reaches the directory sync after the merge. No directory handle is
+        // needed, and `File::open` on a directory fails on Windows.
+        let dir_sync: super::Mutex<Option<super::File>> = super::Mutex::new(None);
+        let ctx = CompactionContext {
+            dir_sync: &dir_sync,
+            manifest_poisoned: &super::AtomicBool::new(false),
+            db_path: dir.path(),
+            table_cache: None,
+            options: &options,
+            builds: &super::SstBuilds::default(),
+            rate_limiter: None,
+            stats: None,
+            active_snapshots: &[],
+        };
+
+        let before = PARALLEL_SUB_COMPACTIONS_TAKEN.load(AtomicOrdering::Relaxed);
+        let error = match LeveledCompaction::execute_compaction_io(
+            &ctx,
+            &task,
+            &FileNumbers::new(100),
+            true,
+        ) {
+            Ok(_) => panic!("the filter panic must abort the parallel compaction"),
+            Err(error) => error,
+        };
+        let after = PARALLEL_SUB_COMPACTIONS_TAKEN.load(AtomicOrdering::Relaxed);
+        assert!(
+            after > before,
+            "the regression must exercise the real parallel sub-compaction branch"
+        );
+        assert!(
+            error.message().contains("sub-compaction filter boom"),
+            "caller-visible error must retain the filter panic payload: {error}"
+        );
+    }
+
+    #[test]
     fn test_execute_compaction_io_parallelizes_with_range_deletions() {
         // Regression test: range deletions must not force execute_compaction_io
         // back to the serial path. A tombstone spanning a sub-compaction split
         // boundary must be visible to every sub-task so bottommost GC matches
         // the serial result exactly.
-        use std::sync::Arc;
-        use std::sync::atomic::Ordering as AtomicOrdering;
+        use std::sync::{Arc, atomic::Ordering as AtomicOrdering};
 
         use super::{
             CompactionContext, CompactionOutput, CompactionTask, LeveledCompaction,

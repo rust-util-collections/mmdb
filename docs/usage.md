@@ -39,10 +39,11 @@ eligible WAL records into memory. A large residual WAL can therefore require
 more RAM than `write_buffer_size`. Opening, reading, and closing leave the
 database files intact.
 
-On Unix, read-only handles share a nonblocking lock on the existing `LOCK`
-file. A writable handle requires an exclusive lock. If `LOCK` is missing,
-read-only open proceeds unlocked. In that case, and on platforms without Unix
-`flock`, the caller must keep the directory stable until the handle closes.
+On Unix targets where MMDB enables `flock`-based locking, read-only handles
+share a nonblocking lock on the existing `LOCK` file. A writable handle
+requires an exclusive lock. If `LOCK` is missing, read-only open proceeds
+unlocked. In that case, and where MMDB uses the unlocked fallback, the caller
+must keep the directory stable.
 
 Reads, scans, snapshots, and properties are available. On a usable read-only
 handle, fallible disk mutations, including an empty `write`, `ingest_sorted`,
