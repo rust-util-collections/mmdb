@@ -34,11 +34,74 @@ pub struct MemRangeTombstone {
 type RawTombstone = (Arc<[u8]>, Arc<[u8]>, SequenceNumber);
 
 #[derive(Clone)]
-struct TombstoneTier {
-    count: usize,
+struct TombstoneBounds {
     min_begin: Arc<[u8]>,
     max_end: Arc<[u8]>,
     max_seq: SequenceNumber,
+}
+
+impl TombstoneBounds {
+    fn empty(empty_slice: &Arc<[u8]>) -> Self {
+        Self {
+            min_begin: Arc::clone(empty_slice),
+            max_end: Arc::clone(empty_slice),
+            max_seq: 0,
+        }
+    }
+
+    fn include(
+        &mut self,
+        was_empty: bool,
+        begin: &Arc<[u8]>,
+        end: &Arc<[u8]>,
+        seq: SequenceNumber,
+    ) {
+        if was_empty {
+            self.min_begin = Arc::clone(begin);
+            self.max_end = Arc::clone(end);
+            self.max_seq = seq;
+        } else {
+            if begin.as_ref() < self.min_begin.as_ref() {
+                self.min_begin = Arc::clone(begin);
+            }
+            if end.as_ref() > self.max_end.as_ref() {
+                self.max_end = Arc::clone(end);
+            }
+            if seq > self.max_seq {
+                self.max_seq = seq;
+            }
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        if other.min_begin.as_ref() < self.min_begin.as_ref() {
+            self.min_begin = other.min_begin;
+        }
+        if other.max_end.as_ref() > self.max_end.as_ref() {
+            self.max_end = other.max_end;
+        }
+        if other.max_seq > self.max_seq {
+            self.max_seq = other.max_seq;
+        }
+    }
+
+    fn contains_point(&self, user_key: &[u8]) -> bool {
+        user_key >= self.min_begin.as_ref() && user_key < self.max_end.as_ref()
+    }
+
+    fn may_cover_point(&self, user_key: &[u8], min_seq_exclusive: SequenceNumber) -> bool {
+        self.max_seq > min_seq_exclusive && self.contains_point(user_key)
+    }
+
+    fn overlaps_range(&self, min_key: &[u8], max_key: &[u8]) -> bool {
+        self.min_begin.as_ref() <= max_key && self.max_end.as_ref() > min_key
+    }
+}
+
+#[derive(Clone)]
+struct TombstoneTier {
+    count: usize,
+    bounds: TombstoneBounds,
     retained_bytes: usize,
     raw: Arc<Vec<RawTombstone>>,
     index: Arc<FragmentedRangeTombstoneList>,
@@ -52,28 +115,20 @@ struct TombstoneTier {
 /// inserting a small range after a large-endpoint range copies zero payload bytes.
 #[derive(Clone)]
 struct ActiveTombstoneIndex {
-    min_begin: Arc<[u8]>,
-    max_end: Arc<[u8]>,
-    max_seq: SequenceNumber,
+    bounds: TombstoneBounds,
     tiers: Vec<TombstoneTier>,
     tail: Vec<RawTombstone>,
-    tail_min_begin: Arc<[u8]>,
-    tail_max_end: Arc<[u8]>,
-    tail_max_seq: SequenceNumber,
+    tail_bounds: TombstoneBounds,
 }
 
 impl Default for ActiveTombstoneIndex {
     fn default() -> Self {
         let empty: Arc<[u8]> = Arc::from(&[][..]);
         Self {
-            min_begin: Arc::clone(&empty),
-            max_end: Arc::clone(&empty),
-            max_seq: 0,
+            bounds: TombstoneBounds::empty(&empty),
             tiers: Vec::new(),
             tail: Vec::new(),
-            tail_min_begin: Arc::clone(&empty),
-            tail_max_end: empty,
-            tail_max_seq: 0,
+            tail_bounds: TombstoneBounds::empty(&empty),
         }
     }
 }
@@ -92,57 +147,24 @@ impl ActiveTombstoneIndex {
     }
 
     fn append(&mut self, begin: Arc<[u8]>, end: Arc<[u8]>, seq: SequenceNumber) {
-        if self.tiers.is_empty() && self.tail.is_empty() {
-            self.min_begin = Arc::clone(&begin);
-            self.max_end = Arc::clone(&end);
-            self.max_seq = seq;
-        } else {
-            if begin.as_ref() < self.min_begin.as_ref() {
-                self.min_begin = Arc::clone(&begin);
-            }
-            if end.as_ref() > self.max_end.as_ref() {
-                self.max_end = Arc::clone(&end);
-            }
-            if seq > self.max_seq {
-                self.max_seq = seq;
-            }
-        }
-
-        if self.tail.is_empty() {
-            self.tail_min_begin = Arc::clone(&begin);
-            self.tail_max_end = Arc::clone(&end);
-            self.tail_max_seq = seq;
-        } else {
-            if begin.as_ref() < self.tail_min_begin.as_ref() {
-                self.tail_min_begin = Arc::clone(&begin);
-            }
-            if end.as_ref() > self.tail_max_end.as_ref() {
-                self.tail_max_end = Arc::clone(&end);
-            }
-            if seq > self.tail_max_seq {
-                self.tail_max_seq = seq;
-            }
-        }
+        self.bounds.include(
+            self.tiers.is_empty() && self.tail.is_empty(),
+            &begin,
+            &end,
+            seq,
+        );
+        self.tail_bounds
+            .include(self.tail.is_empty(), &begin, &end, seq);
         self.tail.push((begin, end, seq));
 
         if self.tail.len() >= TOMBSTONE_TAIL_CAP {
             let empty: Arc<[u8]> = Arc::from(&[][..]);
-            let mut min_begin = std::mem::replace(&mut self.tail_min_begin, Arc::clone(&empty));
-            let mut max_end = std::mem::replace(&mut self.tail_max_end, empty);
-            let mut max_seq = self.tail_max_seq;
-            self.tail_max_seq = 0;
+            let mut bounds =
+                std::mem::replace(&mut self.tail_bounds, TombstoneBounds::empty(&empty));
             let mut merged = std::mem::take(&mut self.tail);
             while self.tiers.last().is_some_and(|t| t.count == merged.len()) {
                 let prev = self.tiers.pop().unwrap();
-                if prev.min_begin.as_ref() < min_begin.as_ref() {
-                    min_begin = prev.min_begin;
-                }
-                if prev.max_end.as_ref() > max_end.as_ref() {
-                    max_end = prev.max_end;
-                }
-                if prev.max_seq > max_seq {
-                    max_seq = prev.max_seq;
-                }
+                bounds.merge(prev.bounds);
                 let mut combined = Vec::with_capacity(prev.raw.len() + merged.len());
                 combined.extend(prev.raw.iter().cloned());
                 combined.append(&mut merged);
@@ -154,9 +176,7 @@ impl ActiveTombstoneIndex {
                 merged.capacity() * size_of::<RawTombstone>() + index.approximate_heap_bytes();
             self.tiers.push(TombstoneTier {
                 count,
-                min_begin,
-                max_end,
-                max_seq,
+                bounds,
                 retained_bytes,
                 raw: Arc::new(merged),
                 index,
@@ -169,18 +189,12 @@ impl ActiveTombstoneIndex {
         user_key: &[u8],
         read_seq: SequenceNumber,
     ) -> SequenceNumber {
-        if (self.tiers.is_empty() && self.tail.is_empty())
-            || user_key < self.min_begin.as_ref()
-            || user_key >= self.max_end.as_ref()
+        if (self.tiers.is_empty() && self.tail.is_empty()) || !self.bounds.contains_point(user_key)
         {
             return 0;
         }
         let mut best: SequenceNumber = 0;
-        if !self.tail.is_empty()
-            && self.tail_max_seq > best
-            && user_key >= self.tail_min_begin.as_ref()
-            && user_key < self.tail_max_end.as_ref()
-        {
+        if !self.tail.is_empty() && self.tail_bounds.may_cover_point(user_key, best) {
             for (begin, end, seq) in &self.tail {
                 if *seq <= read_seq
                     && *seq > best
@@ -192,10 +206,7 @@ impl ActiveTombstoneIndex {
             }
         }
         for tier in self.tiers.iter().rev() {
-            if tier.max_seq <= best
-                || user_key < tier.min_begin.as_ref()
-                || user_key >= tier.max_end.as_ref()
-            {
+            if !tier.bounds.may_cover_point(user_key, best) {
                 continue;
             }
             let seq = tier.index.max_covering_tombstone_seq(user_key, read_seq);
@@ -208,14 +219,12 @@ impl ActiveTombstoneIndex {
 
     fn overlaps_user_key_range(&self, min_key: &[u8], max_key: &[u8]) -> bool {
         if (self.tiers.is_empty() && self.tail.is_empty())
-            || self.min_begin.as_ref() > max_key
-            || self.max_end.as_ref() <= min_key
+            || !self.bounds.overlaps_range(min_key, max_key)
         {
             return false;
         }
         if !self.tail.is_empty()
-            && self.tail_min_begin.as_ref() <= max_key
-            && self.tail_max_end.as_ref() > min_key
+            && self.tail_bounds.overlaps_range(min_key, max_key)
             && self
                 .tail
                 .iter()
@@ -224,8 +233,7 @@ impl ActiveTombstoneIndex {
             return true;
         }
         for tier in &self.tiers {
-            if tier.min_begin.as_ref() <= max_key
-                && tier.max_end.as_ref() > min_key
+            if tier.bounds.overlaps_range(min_key, max_key)
                 && tier
                     .raw
                     .iter()
@@ -337,6 +345,60 @@ impl MemTable {
     }
 
     /// Insert an entry. `key` is the user key; it will be encoded as an InternalKey.
+    fn append_range_tombstone(&self, key: &[u8], value: &[u8], sequence: SequenceNumber) -> usize {
+        let mut ranges = self.range_tombstones.write();
+        let old_cap = ranges.capacity();
+        let begin: Arc<[u8]> = Arc::from(key);
+        let end: Arc<[u8]> = Arc::from(value);
+        ranges.push(MemRangeTombstone {
+            begin: Arc::clone(&begin),
+            end: Arc::clone(&end),
+            seq: sequence,
+        });
+        let mut next_idx = self
+            .active_tombstones
+            .load()
+            .as_deref()
+            .cloned()
+            .unwrap_or_default();
+        next_idx.append(begin, end, sequence);
+        let idx_bytes = next_idx.retained_bytes();
+        self.active_tombstones.store(Some(Arc::new(next_idx)));
+        self.tombstone_index_bytes
+            .store(idx_bytes, Ordering::Relaxed);
+        let allocated = (ranges.capacity() - old_cap) * size_of::<MemRangeTombstone>()
+            + key.len()
+            + value.len();
+        self.has_range_deletions.store(true, Ordering::Release);
+        allocated
+    }
+
+    fn prepare_entry<'a>(
+        &self,
+        key: &[u8],
+        raw_value: &'a [u8],
+        value_type: ValueType,
+    ) -> (&'a [u8], usize) {
+        if value_type != ValueType::RangeDeletion && !self.has_point_entries.load(Ordering::Relaxed)
+        {
+            self.has_point_entries.store(true, Ordering::Release);
+        }
+        let value = if value_type == ValueType::Deletion {
+            &[]
+        } else {
+            raw_value
+        };
+        let charge = crate::types::BatchEntry {
+            key,
+            value,
+            value_type,
+        }
+        .metadata_charge();
+        let bucket = &self.metadata_buckets[Self::metadata_bucket(key)];
+        let new_bucket = bucket.fetch_add(charge, Ordering::Relaxed) + charge;
+        (value, new_bucket)
+    }
+
     pub fn put(&self, key: &[u8], value: &[u8], sequence: SequenceNumber, value_type: ValueType) {
         // An empty or inverted range deletion `[begin, end)` with `begin >= end`
         // covers no keys. Storing it would leave a RangeDeletion entry keyed at
@@ -347,46 +409,9 @@ impl MemTable {
         }
         let mut allocated = 0;
         if value_type == ValueType::RangeDeletion {
-            let mut ranges = self.range_tombstones.write();
-            let old_cap = ranges.capacity();
-            let begin: Arc<[u8]> = Arc::from(key);
-            let end: Arc<[u8]> = Arc::from(value);
-            ranges.push(MemRangeTombstone {
-                begin: Arc::clone(&begin),
-                end: Arc::clone(&end),
-                seq: sequence,
-            });
-            let mut next_idx = self
-                .active_tombstones
-                .load()
-                .as_deref()
-                .cloned()
-                .unwrap_or_default();
-            next_idx.append(begin, end, sequence);
-            let idx_bytes = next_idx.retained_bytes();
-            self.active_tombstones.store(Some(Arc::new(next_idx)));
-            self.tombstone_index_bytes
-                .store(idx_bytes, Ordering::Relaxed);
-            allocated += (ranges.capacity() - old_cap) * size_of::<MemRangeTombstone>()
-                + key.len()
-                + value.len();
-            self.has_range_deletions.store(true, Ordering::Release);
-        } else if !self.has_point_entries.load(Ordering::Relaxed) {
-            self.has_point_entries.store(true, Ordering::Release);
+            allocated += self.append_range_tombstone(key, value, sequence);
         }
-        let value = if value_type == ValueType::Deletion {
-            &[]
-        } else {
-            value
-        };
-        let charge = crate::types::BatchEntry {
-            key,
-            value,
-            value_type,
-        }
-        .metadata_charge();
-        let bucket = &self.metadata_buckets[Self::metadata_bucket(key)];
-        let new_bucket = bucket.fetch_add(charge, Ordering::Relaxed) + charge;
+        let (value, new_bucket) = self.prepare_entry(key, value, value_type);
         if new_bucket > self.max_metadata_bucket.load(Ordering::Relaxed) {
             self.max_metadata_bucket
                 .fetch_max(new_bucket, Ordering::Relaxed);
@@ -423,51 +448,11 @@ impl MemTable {
                 // Release `arena` before taking `range_tombstones` so the two
                 // internal locks never nest.
                 drop(arena_guard.take());
-                {
-                    let mut ranges = self.range_tombstones.write();
-                    let old_cap = ranges.capacity();
-                    let begin: Arc<[u8]> = Arc::from(key);
-                    let end: Arc<[u8]> = Arc::from(raw_value);
-                    ranges.push(MemRangeTombstone {
-                        begin: Arc::clone(&begin),
-                        end: Arc::clone(&end),
-                        seq,
-                    });
-                    let mut next_idx = self
-                        .active_tombstones
-                        .load()
-                        .as_deref()
-                        .cloned()
-                        .unwrap_or_default();
-                    next_idx.append(begin, end, seq);
-                    let idx_bytes = next_idx.retained_bytes();
-                    self.active_tombstones.store(Some(Arc::new(next_idx)));
-                    self.tombstone_index_bytes
-                        .store(idx_bytes, Ordering::Relaxed);
-                    total_allocated += (ranges.capacity() - old_cap)
-                        * size_of::<MemRangeTombstone>()
-                        + key.len()
-                        + raw_value.len();
-                    self.has_range_deletions.store(true, Ordering::Release);
-                }
+                total_allocated += self.append_range_tombstone(key, raw_value, seq);
                 arena_guard = Some(self.inner.lock_arena());
-            } else if !self.has_point_entries.load(Ordering::Relaxed) {
-                self.has_point_entries.store(true, Ordering::Release);
             }
 
-            let value = if value_type == ValueType::Deletion {
-                &[]
-            } else {
-                raw_value
-            };
-            let charge = crate::types::BatchEntry {
-                key,
-                value,
-                value_type,
-            }
-            .metadata_charge();
-            let bucket = &self.metadata_buckets[Self::metadata_bucket(key)];
-            let new_bucket = bucket.fetch_add(charge, Ordering::Relaxed) + charge;
+            let (value, new_bucket) = self.prepare_entry(key, raw_value, value_type);
             if new_bucket > max_bucket_seen {
                 max_bucket_seen = new_bucket;
             }
