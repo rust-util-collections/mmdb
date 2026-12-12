@@ -9,14 +9,12 @@ once for qualifying shipped library changes.
 
 For `all`, run the final repository gate before the first edit and record
 existing failures. Reuse that run if the state stays identical. Walk the
-vertical review objective categories sequentially (non-security storage,
-documentation, API, durability, error/resource, concurrency, and performance/
-test categories first; security-related categories—`unsafe` memory/provenance
-soundness, untrusted on-disk decoding/bounds safety, and filesystem/lock
-boundary safety—strictly last in ascending adversarial order). Within each
-category, prioritize recent fix history, preserve disjoint read-only coverage
-for large files, and commit each verified root-cause repair immediately before
-moving to the next finding or category.
+[vertical review categories](../../docs/ai/review-core.md#2-review-priority-effort-allocation-not-automatic-severity)
+sequentially (documentation and non-security storage categories `1`–`6`
+first; security categories `7`–`9` strictly last in ascending adversarial
+order). Within each category, prioritize recent fix history, preserve
+disjoint read-only coverage for large files, and commit each verified
+root-cause repair immediately before moving to the next finding or category.
 
 ## Verify historical commit claims
 

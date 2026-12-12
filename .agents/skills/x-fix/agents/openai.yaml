@@ -1,6 +1,6 @@
 interface:
   display_name: "mmdb Fix"
-  short_description: "Repair selected findings in validated local commits"
-  default_prompt: "Use $x-fix to repair selected findings in validated local commits in this repository."
+  short_description: "Resolve findings vertically per root cause in atomic local commits"
+  default_prompt: "Use $x-fix to resolve selected findings vertically by category (security last), committing each validated root cause locally in this repository."
 policy:
   allow_implicit_invocation: false

@@ -143,10 +143,10 @@ Notes on gate execution:
 
 ## Version and tag
 
-`$x-commit` and `$x-fix` never bump `Cargo.toml` or create tags. `$x-overhaul`
-performs at most one patch bump (`X.Y.Z` → `X.Y.(Z+1)`) after the Final
-repository gate passes with zero in-scope `Open` findings and zero unreviewed
-ledger gaps.
+`$x-commit`, `$x-fix`, `$x-tidy-docs`, and `$x-tidy-code` never bump
+`Cargo.toml` or create tags. `$x-overhaul` performs at most one patch bump
+(`X.Y.Z` → `X.Y.(Z+1)`) after the Final repository gate passes with zero
+in-scope `Open` findings and zero unreviewed ledger gaps.
 
 A bump is owed **only** when **shipped library inputs** changed since the latest
 commit that modified `package.version` in `Cargo.toml`. This is a whitelist: a
