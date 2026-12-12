@@ -227,6 +227,88 @@ impl LevelIterator {
         self.open_file_and_seek(Some(target));
     }
 
+    fn open_table_iter(&self, tf: &TableFile) -> TableIterator {
+        let mut table_iter = TableIterator::new(tf.reader.clone())
+            .with_fill_cache(self.fill_cache)
+            .with_fill_index_cache(self.fill_index_cache);
+        table_iter.set_config(self.config.clone());
+        table_iter
+    }
+
+    fn step_forward(&mut self, mut step: impl FnMut(&mut TableIterator) -> bool) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        loop {
+            // `file_index == files.len()` is the exhausted state; repeated
+            // advances must not move it past the end of the file list.
+            if self.current_iter.is_none() && self.file_index >= self.files.len() {
+                return false;
+            }
+            if self.current_iter.is_none() && self.file_index < self.files.len() {
+                self.open_file_and_seek(None);
+                if self.current_iter.is_none() {
+                    return false;
+                }
+            }
+            if let Some(ref mut iter) = self.current_iter {
+                if step(iter) {
+                    return true;
+                }
+                // Exhaustion may actually be a mid-file I/O error. Advancing
+                // to the next file would silently truncate this file's
+                // contribution — stop and surface the error instead.
+                if let Some(e) = iter.iter_error() {
+                    self.error = Some(e.clone());
+                    self.current_iter = None;
+                    return false;
+                }
+            }
+            self.current_iter = None;
+            self.file_index += 1;
+            if self.file_index >= self.files.len() {
+                return false;
+            }
+        }
+    }
+
+    fn scan_backward_for_entry(
+        &mut self,
+        upper_count: usize,
+        mut position: impl FnMut(&mut TableIterator),
+    ) {
+        for idx in (0..upper_count).rev() {
+            let tf = &self.files[idx];
+            match self.check_file_filters(tf) {
+                FileFilter::Pass => {}
+                FileFilter::BeforeRange => break,
+                FileFilter::Skip | FileFilter::AfterRange => continue,
+            }
+            let mut table_iter = self.open_table_iter(tf);
+            position(&mut table_iter);
+            if let Some(e) = table_iter.iter_error() {
+                // A repositioning I/O error is indistinguishable from "no
+                // entry" via current(); skipping the file would silently
+                // drop its keys from the scan. Stop and surface the error.
+                self.error = Some(e.clone());
+                self.file_index = 0;
+                self.current_iter = None;
+                return;
+            }
+            // The file passed file-level filters, but block-property filters or
+            // the upper bound may leave the table iterator unpositioned. Only
+            // accept it if it yielded an entry; otherwise keep scanning earlier
+            // files.
+            if table_iter.has_current() {
+                self.file_index = idx;
+                self.current_iter = Some(table_iter);
+                return;
+            }
+        }
+        self.file_index = 0;
+        self.current_iter = None;
+    }
+
     /// Open the file at file_index (skipping filtered files) and optionally seek.
     fn open_file_and_seek(&mut self, target: Option<&[u8]>) {
         while self.file_index < self.files.len() {
@@ -243,10 +325,7 @@ impl LevelIterator {
                     continue;
                 }
             }
-            let mut table_iter = TableIterator::new(tf.reader.clone())
-                .with_fill_cache(self.fill_cache)
-                .with_fill_index_cache(self.fill_index_cache);
-            table_iter.set_config(self.config.clone());
+            let mut table_iter = self.open_table_iter(tf);
             if let Some(t) = target {
                 table_iter.seek(t);
                 if let Some(e) = table_iter.iter_error() {
@@ -269,40 +348,10 @@ impl Iterator for LevelIterator {
     type Item = (Vec<u8>, Vec<u8>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.error.is_some() {
-            return None;
-        }
-        loop {
-            // `file_index == files.len()` is the exhausted state; repeated
-            // advances must not move it past the end of the file list.
-            if self.current_iter.is_none() && self.file_index >= self.files.len() {
-                return None;
-            }
-            // If no iterator is open yet, try to open the current file.
-            if self.current_iter.is_none() && self.file_index < self.files.len() {
-                self.open_file_and_seek(None);
-                self.current_iter.as_ref()?;
-            }
-            if let Some(ref mut iter) = self.current_iter {
-                if let Some(entry) = iter.next() {
-                    return Some(entry);
-                }
-                // Exhaustion may actually be a mid-file I/O error. Advancing
-                // to the next file would silently truncate this file's
-                // contribution — stop and surface the error instead.
-                if let Some(e) = iter.iter_error() {
-                    self.error = Some(e.clone());
-                    self.current_iter = None;
-                    return None;
-                }
-            }
-            // Current file exhausted — move to next
-            self.current_iter = None;
-            self.file_index += 1;
-            if self.file_index >= self.files.len() {
-                return None;
-            }
-        }
+        let mut key_buf = Vec::new();
+        let mut val_buf = Vec::new();
+        self.next_into(&mut key_buf, &mut val_buf)
+            .then_some((key_buf, val_buf))
     }
 }
 
@@ -311,24 +360,10 @@ impl super::merge::SeekableIterator for LevelIterator {
         self.seek_impl(target);
     }
 
-    fn current(&self) -> Option<(Vec<u8>, LazyValue)> {
-        let mut key_buf = Vec::new();
-        let mut val_out = LazyValue::empty();
-        self.current_into_lazy(&mut key_buf, &mut val_out)
-            .then_some((key_buf, val_out))
-    }
-
     fn current_into_lazy(&self, key_buf: &mut Vec<u8>, val_out: &mut LazyValue) -> bool {
         self.current_iter
             .as_ref()
             .is_some_and(|iter| iter.current_into_lazy(key_buf, val_out))
-    }
-
-    fn prev(&mut self) -> Option<(Vec<u8>, LazyValue)> {
-        let mut key_buf = Vec::new();
-        let mut val_out = LazyValue::empty();
-        self.prev_into_lazy(&mut key_buf, &mut val_out)
-            .then_some((key_buf, val_out))
     }
 
     fn prev_into_lazy(&mut self, key_buf: &mut Vec<u8>, val_out: &mut LazyValue) -> bool {
@@ -363,10 +398,7 @@ impl super::merge::SeekableIterator for LevelIterator {
                 }
                 FileFilter::Skip | FileFilter::AfterRange => continue,
             }
-            let mut table_iter = TableIterator::new(tf.reader.clone())
-                .with_fill_cache(self.fill_cache)
-                .with_fill_index_cache(self.fill_index_cache);
-            table_iter.set_config(self.config.clone());
+            let mut table_iter = self.open_table_iter(tf);
             table_iter.seek_to_last();
             if let Some(e) = table_iter.iter_error() {
                 self.error = Some(e.clone());
@@ -409,37 +441,7 @@ impl super::merge::SeekableIterator for LevelIterator {
         // only 1-2 tries are needed, but when prefix bloom filtering rejects
         // candidates we must continue scanning to avoid missing entries.
         // Early return on first match keeps this O(1) amortized.
-        let start = idx - 1;
-        let min_try = 0;
-        for try_idx in (min_try..=start).rev() {
-            let tf = &self.files[try_idx];
-            match self.check_file_filters(tf) {
-                FileFilter::Pass => {}
-                FileFilter::BeforeRange => break,
-                FileFilter::Skip | FileFilter::AfterRange => continue,
-            }
-            let mut table_iter = TableIterator::new(tf.reader.clone())
-                .with_fill_cache(self.fill_cache)
-                .with_fill_index_cache(self.fill_index_cache);
-            table_iter.set_config(self.config.clone());
-            table_iter.seek_for_prev(target);
-            if let Some(e) = table_iter.iter_error() {
-                // A repositioning I/O error is indistinguishable from "no
-                // entry" via current(); skipping the file would silently
-                // drop its keys from the scan. Stop and surface the error.
-                self.error = Some(e.clone());
-                self.file_index = 0;
-                self.current_iter = None;
-                return;
-            }
-            if table_iter.has_current() {
-                self.file_index = try_idx;
-                self.current_iter = Some(table_iter);
-                return;
-            }
-        }
-        self.file_index = 0;
-        self.current_iter = None;
+        self.scan_backward_for_entry(idx, |iter| iter.seek_for_prev(target));
     }
 
     fn seek_to_first(&mut self) {
@@ -463,67 +465,11 @@ impl super::merge::SeekableIterator for LevelIterator {
             return;
         }
         // Start from the last file and work backward
-        for idx in (0..self.files.len()).rev() {
-            let tf = &self.files[idx];
-            match self.check_file_filters(tf) {
-                FileFilter::Pass => {}
-                FileFilter::BeforeRange => break,
-                FileFilter::Skip | FileFilter::AfterRange => continue,
-            }
-            let mut table_iter = TableIterator::new(tf.reader.clone())
-                .with_fill_cache(self.fill_cache)
-                .with_fill_index_cache(self.fill_index_cache);
-            table_iter.set_config(self.config.clone());
-            table_iter.seek_to_last();
-            if let Some(e) = table_iter.iter_error() {
-                self.error = Some(e.clone());
-                self.file_index = 0;
-                self.current_iter = None;
-                return;
-            }
-            // The file passed the file-level filters, but block-property filters or
-            // the upper bound may leave the table iterator unpositioned. Only accept
-            // it if it actually yielded an entry; otherwise an earlier file holding
-            // matching keys would be skipped (mirrors seek_for_prev above).
-            if table_iter.has_current() {
-                self.file_index = idx;
-                self.current_iter = Some(table_iter);
-                return;
-            }
-        }
-        self.file_index = 0;
+        self.scan_backward_for_entry(self.files.len(), |iter| iter.seek_to_last());
     }
 
     fn next_into(&mut self, key_buf: &mut Vec<u8>, value_buf: &mut Vec<u8>) -> bool {
-        if self.error.is_some() {
-            return false;
-        }
-        loop {
-            if self.current_iter.is_none() && self.file_index >= self.files.len() {
-                return false;
-            }
-            if self.current_iter.is_none() && self.file_index < self.files.len() {
-                self.open_file_and_seek(None);
-                if self.current_iter.is_none() {
-                    return false;
-                }
-            }
-            if let Some(ref mut iter) = self.current_iter {
-                if iter.next_into(key_buf, value_buf) {
-                    return true;
-                }
-                if let Some(e) = iter.iter_error() {
-                    self.error = Some(e.clone());
-                    self.current_iter = None;
-                    return false;
-                }
-            }
-            self.current_iter = None;
-            self.file_index += 1;
-            if self.file_index >= self.files.len() {
-                return false;
-            }
-        }
+        self.step_forward(|iter| iter.next_into(key_buf, value_buf))
     }
 
     fn prefetch_first_block(&mut self) {
@@ -555,35 +501,7 @@ impl super::merge::SeekableIterator for LevelIterator {
     }
 
     fn advance_key(&mut self, key_buf: &mut Vec<u8>) -> bool {
-        if self.error.is_some() {
-            return false;
-        }
-        loop {
-            if self.current_iter.is_none() && self.file_index >= self.files.len() {
-                return false;
-            }
-            if self.current_iter.is_none() && self.file_index < self.files.len() {
-                self.open_file_and_seek(None);
-                if self.current_iter.is_none() {
-                    return false;
-                }
-            }
-            if let Some(ref mut iter) = self.current_iter {
-                if iter.advance_key(key_buf) {
-                    return true;
-                }
-                if let Some(e) = iter.iter_error() {
-                    self.error = Some(e.clone());
-                    self.current_iter = None;
-                    return false;
-                }
-            }
-            self.current_iter = None;
-            self.file_index += 1;
-            if self.file_index >= self.files.len() {
-                return false;
-            }
-        }
+        self.step_forward(|iter| iter.advance_key(key_buf))
     }
 
     fn materialize_value_into(&self, val_out: &mut LazyValue) {

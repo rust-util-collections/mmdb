@@ -46,6 +46,29 @@ enum IterSourceInner {
     Level { iter: LevelIterator },
 }
 
+macro_rules! for_seekable_inner {
+    ($inner:expr, |$iter:ident| $body:expr, _ => $other:expr) => {
+        match $inner {
+            IterSourceInner::Memtable { iter: $iter } => $body,
+            IterSourceInner::Sst { iter: $iter } => $body,
+            IterSourceInner::Level { iter: $iter } => $body,
+            _ => $other,
+        }
+    };
+}
+
+fn load_vec_entry(
+    entries: &[(Vec<u8>, Vec<u8>)],
+    idx: usize,
+    peeked_key: &mut Vec<u8>,
+    peeked_value: &mut LazyValue,
+) {
+    let (k, v) = &entries[idx];
+    peeked_key.clear();
+    peeked_key.extend_from_slice(k);
+    *peeked_value = LazyValue::Inline(v.clone());
+}
+
 /// Trait for iterators that support seeking and bidirectional traversal.
 ///
 /// Modeled after RocksDB's `InternalIterator` for production-quality
@@ -71,41 +94,33 @@ pub trait SeekableIterator: Iterator<Item = (Vec<u8>, Vec<u8>)> {
 
     /// Move to the previous entry. Returns the entry at the new position,
     /// or None if we've moved before the first entry.
+    #[cfg(test)]
     fn prev(&mut self) -> Option<(Vec<u8>, LazyValue)> {
-        None
+        let mut key_buf = Vec::new();
+        let mut val_out = LazyValue::empty();
+        self.prev_into_lazy(&mut key_buf, &mut val_out)
+            .then_some((key_buf, val_out))
     }
 
     /// Decode previous entry into reusable `(key_buf, LazyValue)` without copying values.
-    fn prev_into_lazy(&mut self, key_buf: &mut Vec<u8>, val_out: &mut LazyValue) -> bool {
-        match self.prev() {
-            Some((k, v)) => {
-                key_buf.clear();
-                key_buf.extend_from_slice(&k);
-                *val_out = v;
-                true
-            }
-            None => false,
-        }
+    fn prev_into_lazy(&mut self, _key_buf: &mut Vec<u8>, _val_out: &mut LazyValue) -> bool {
+        false
     }
 
     /// Return the entry at the current cursor position WITHOUT advancing.
     /// Used after seek_for_prev() / seek_to_last() to peek the current entry
     /// without moving the cursor forward — critical for correct backward iteration.
+    #[cfg(test)]
     fn current(&self) -> Option<(Vec<u8>, LazyValue)> {
-        None
+        let mut key_buf = Vec::new();
+        let mut val_out = LazyValue::empty();
+        self.current_into_lazy(&mut key_buf, &mut val_out)
+            .then_some((key_buf, val_out))
     }
 
     /// Populate reusable `(key_buf, LazyValue)` from the current reverse cursor position.
-    fn current_into_lazy(&self, key_buf: &mut Vec<u8>, val_out: &mut LazyValue) -> bool {
-        match self.current() {
-            Some((k, v)) => {
-                key_buf.clear();
-                key_buf.extend_from_slice(&k);
-                *val_out = v;
-                true
-            }
-            None => false,
-        }
+    fn current_into_lazy(&self, _key_buf: &mut Vec<u8>, _val_out: &mut LazyValue) -> bool {
+        false
     }
 
     /// Seek to the last entry <= target.
@@ -139,60 +154,36 @@ pub trait SeekableIterator: Iterator<Item = (Vec<u8>, Vec<u8>)> {
 }
 
 impl IterSource {
-    pub fn new(entries: Vec<(Vec<u8>, Vec<u8>)>) -> Self {
+    fn from_inner(inner: IterSourceInner) -> Self {
         Self {
-            inner: IterSourceInner::Vec { entries, pos: 0 },
+            inner,
             peeked_key: Vec::new(),
             peeked_value: LazyValue::empty(),
             has_peeked: false,
             value_materialized: false,
             level: usize::MAX,
         }
+    }
+
+    pub fn new(entries: Vec<(Vec<u8>, Vec<u8>)>) -> Self {
+        Self::from_inner(IterSourceInner::Vec { entries, pos: 0 })
     }
 
     #[cfg(test)]
     pub fn from_boxed(iter: Box<dyn Iterator<Item = (Vec<u8>, Vec<u8>)> + Send>) -> Self {
-        Self {
-            inner: IterSourceInner::Boxed(iter),
-            peeked_key: Vec::new(),
-            peeked_value: LazyValue::empty(),
-            has_peeked: false,
-            value_materialized: false,
-            level: usize::MAX,
-        }
+        Self::from_inner(IterSourceInner::Boxed(iter))
     }
 
     pub(crate) fn from_memtable(iter: MemTableCursorIter) -> Self {
-        Self {
-            inner: IterSourceInner::Memtable { iter },
-            peeked_key: Vec::new(),
-            peeked_value: LazyValue::empty(),
-            has_peeked: false,
-            value_materialized: false,
-            level: usize::MAX,
-        }
+        Self::from_inner(IterSourceInner::Memtable { iter })
     }
 
     pub fn from_table_iter(iter: TableIterator) -> Self {
-        Self {
-            inner: IterSourceInner::Sst { iter },
-            peeked_key: Vec::new(),
-            peeked_value: LazyValue::empty(),
-            has_peeked: false,
-            value_materialized: false,
-            level: usize::MAX,
-        }
+        Self::from_inner(IterSourceInner::Sst { iter })
     }
 
     pub fn from_level_iter(iter: LevelIterator) -> Self {
-        Self {
-            inner: IterSourceInner::Level { iter },
-            peeked_key: Vec::new(),
-            peeked_value: LazyValue::empty(),
-            has_peeked: false,
-            value_materialized: false,
-            level: usize::MAX,
-        }
+        Self::from_inner(IterSourceInner::Level { iter })
     }
 
     /// Tag this source with the LSM level it was read from (memtable/L0 = 0,
@@ -233,14 +224,11 @@ impl IterSource {
         if self.value_materialized {
             std::mem::swap(val_out, &mut self.peeked_value);
         } else {
-            match &self.inner {
-                IterSourceInner::Memtable { iter } => iter.materialize_value_into(val_out),
-                IterSourceInner::Sst { iter } => iter.materialize_value_into(val_out),
-                IterSourceInner::Level { iter } => iter.materialize_value_into(val_out),
-                IterSourceInner::Vec { .. } => unreachable!(),
-                #[cfg(test)]
-                IterSourceInner::Boxed(_) => unreachable!(),
-            }
+            for_seekable_inner!(
+                &self.inner,
+                |iter| SeekableIterator::materialize_value_into(iter, val_out),
+                _ => unreachable!()
+            );
         }
         self.has_peeked = false;
         self.value_materialized = false;
@@ -261,10 +249,7 @@ impl IterSource {
         match &mut self.inner {
             IterSourceInner::Vec { entries, pos } => {
                 if *pos < entries.len() {
-                    let (ref k, ref v) = entries[*pos];
-                    self.peeked_key.clear();
-                    self.peeked_key.extend_from_slice(k);
-                    self.peeked_value = LazyValue::Inline(v.clone());
+                    load_vec_entry(entries, *pos, &mut self.peeked_key, &mut self.peeked_value);
                     self.value_materialized = true;
                     *pos += 1;
                     true
@@ -286,17 +271,13 @@ impl IterSource {
                     false
                 }
             },
-            IterSourceInner::Memtable { iter } => {
+            other => {
                 self.value_materialized = false;
-                iter.advance_key(&mut self.peeked_key)
-            }
-            IterSourceInner::Sst { iter } => {
-                self.value_materialized = false;
-                iter.advance_key(&mut self.peeked_key)
-            }
-            IterSourceInner::Level { iter } => {
-                self.value_materialized = false;
-                iter.advance_key(&mut self.peeked_key)
+                for_seekable_inner!(
+                    other,
+                    |iter| SeekableIterator::advance_key(iter, &mut self.peeked_key),
+                    _ => unreachable!()
+                )
             }
         }
     }
@@ -309,10 +290,7 @@ impl IterSource {
             IterSourceInner::Vec { entries, pos } => {
                 if *pos >= 2 {
                     *pos -= 2;
-                    let (ref k, ref v) = entries[*pos];
-                    self.peeked_key.clear();
-                    self.peeked_key.extend_from_slice(k);
-                    self.peeked_value = LazyValue::Inline(v.clone());
+                    load_vec_entry(entries, *pos, &mut self.peeked_key, &mut self.peeked_value);
                     *pos += 1;
                     true
                 } else {
@@ -322,15 +300,15 @@ impl IterSource {
             }
             #[cfg(test)]
             IterSourceInner::Boxed(_) => false,
-            IterSourceInner::Memtable { iter } => {
-                iter.prev_into_lazy(&mut self.peeked_key, &mut self.peeked_value)
-            }
-            IterSourceInner::Sst { iter } => {
-                iter.prev_into_lazy(&mut self.peeked_key, &mut self.peeked_value)
-            }
-            IterSourceInner::Level { iter } => {
-                iter.prev_into_lazy(&mut self.peeked_key, &mut self.peeked_value)
-            }
+            other => for_seekable_inner!(
+                other,
+                |iter| SeekableIterator::prev_into_lazy(
+                    iter,
+                    &mut self.peeked_key,
+                    &mut self.peeked_value
+                ),
+                _ => unreachable!()
+            ),
         };
         self.value_materialized = ok;
         ok
@@ -338,12 +316,11 @@ impl IterSource {
 
     /// Propagate iteration bounds to the underlying seekable iterator (if any).
     pub fn set_config(&mut self, config: Arc<IterConfig>) {
-        match &mut self.inner {
-            IterSourceInner::Memtable { iter } => iter.set_config(config),
-            IterSourceInner::Sst { iter } => iter.set_config(config),
-            IterSourceInner::Level { iter } => iter.set_config(config),
+        for_seekable_inner!(
+            &mut self.inner,
+            |iter| SeekableIterator::set_config(iter, config),
             _ => {}
-        }
+        );
     }
 
     /// Return the first error from the underlying iterator, if any.
@@ -375,10 +352,7 @@ impl IterSource {
                 let idx = entries.partition_point(|(k, _)| compare(k, target) == Ordering::Less);
                 *pos = idx;
                 if *pos < entries.len() {
-                    let (ref k, ref v) = entries[*pos];
-                    self.peeked_key.clear();
-                    self.peeked_key.extend_from_slice(k);
-                    self.peeked_value = LazyValue::Inline(v.clone());
+                    load_vec_entry(entries, *pos, &mut self.peeked_key, &mut self.peeked_value);
                     self.has_peeked = true;
                     self.value_materialized = true;
                     *pos += 1;
@@ -388,23 +362,15 @@ impl IterSource {
             IterSourceInner::Boxed(_) => {
                 self.seek(target, compare);
             }
-            IterSourceInner::Memtable { iter } => {
-                iter.seek_to(target);
-                if iter.advance_key(&mut self.peeked_key) {
-                    self.has_peeked = true;
-                }
-            }
-            IterSourceInner::Sst { iter } => {
-                iter.seek_to(target);
-                if iter.advance_key(&mut self.peeked_key) {
-                    self.has_peeked = true;
-                }
-            }
-            IterSourceInner::Level { iter } => {
-                iter.seek_to(target);
-                if iter.advance_key(&mut self.peeked_key) {
-                    self.has_peeked = true;
-                }
+            other => {
+                self.has_peeked = for_seekable_inner!(
+                    other,
+                    |iter| {
+                        SeekableIterator::seek_to(iter, target);
+                        SeekableIterator::advance_key(iter, &mut self.peeked_key)
+                    },
+                    _ => unreachable!()
+                );
             }
         }
     }
@@ -443,10 +409,7 @@ impl IterSource {
                 let idx = entries.partition_point(|(k, _)| compare(k, target) != Ordering::Greater);
                 if idx > 0 {
                     *pos = idx - 1;
-                    let (ref k, ref v) = entries[*pos];
-                    self.peeked_key.clear();
-                    self.peeked_key.extend_from_slice(k);
-                    self.peeked_value = LazyValue::Inline(v.clone());
+                    load_vec_entry(entries, *pos, &mut self.peeked_key, &mut self.peeked_value);
                     self.has_peeked = true;
                     self.value_materialized = true;
                     *pos += 1;
@@ -454,33 +417,24 @@ impl IterSource {
                     *pos = 0;
                 }
             }
-            IterSourceInner::Memtable { iter } => {
-                iter.seek_for_prev(target);
-                if iter.current_into_lazy(&mut self.peeked_key, &mut self.peeked_value) {
-                    self.has_peeked = true;
-                    self.value_materialized = true;
-                }
-            }
-            IterSourceInner::Sst { iter } => {
-                SeekableIterator::seek_for_prev(iter, target);
-                if SeekableIterator::current_into_lazy(
-                    iter,
-                    &mut self.peeked_key,
-                    &mut self.peeked_value,
-                ) {
-                    self.has_peeked = true;
-                    self.value_materialized = true;
-                }
-            }
-            IterSourceInner::Level { iter } => {
-                iter.seek_for_prev(target);
-                if iter.current_into_lazy(&mut self.peeked_key, &mut self.peeked_value) {
-                    self.has_peeked = true;
-                    self.value_materialized = true;
-                }
-            }
             #[cfg(test)]
             IterSourceInner::Boxed(_) => {}
+            other => {
+                let loaded = for_seekable_inner!(
+                    other,
+                    |iter| {
+                        SeekableIterator::seek_for_prev(iter, target);
+                        SeekableIterator::current_into_lazy(
+                            iter,
+                            &mut self.peeked_key,
+                            &mut self.peeked_value,
+                        )
+                    },
+                    _ => unreachable!()
+                );
+                self.has_peeked = loaded;
+                self.value_materialized = loaded;
+            }
         }
     }
 
@@ -492,35 +446,24 @@ impl IterSource {
             IterSourceInner::Vec { entries, pos } => {
                 *pos = 0;
                 if !entries.is_empty() {
-                    let (ref k, ref v) = entries[0];
-                    self.peeked_key.clear();
-                    self.peeked_key.extend_from_slice(k);
-                    self.peeked_value = LazyValue::Inline(v.clone());
+                    load_vec_entry(entries, 0, &mut self.peeked_key, &mut self.peeked_value);
                     self.has_peeked = true;
                     self.value_materialized = true;
                     *pos = 1;
                 }
             }
-            IterSourceInner::Memtable { iter } => {
-                iter.seek_to_first();
-                if iter.advance_key(&mut self.peeked_key) {
-                    self.has_peeked = true;
-                }
-            }
-            IterSourceInner::Sst { iter } => {
-                iter.seek_to_first();
-                if iter.advance_key(&mut self.peeked_key) {
-                    self.has_peeked = true;
-                }
-            }
-            IterSourceInner::Level { iter } => {
-                iter.seek_to_first();
-                if iter.advance_key(&mut self.peeked_key) {
-                    self.has_peeked = true;
-                }
-            }
             #[cfg(test)]
             IterSourceInner::Boxed(_) => {}
+            other => {
+                self.has_peeked = for_seekable_inner!(
+                    other,
+                    |iter| {
+                        SeekableIterator::seek_to_first(iter);
+                        SeekableIterator::advance_key(iter, &mut self.peeked_key)
+                    },
+                    _ => unreachable!()
+                );
+            }
         }
     }
 
@@ -532,10 +475,7 @@ impl IterSource {
             IterSourceInner::Vec { entries, pos } => {
                 if !entries.is_empty() {
                     *pos = entries.len() - 1;
-                    let (ref k, ref v) = entries[*pos];
-                    self.peeked_key.clear();
-                    self.peeked_key.extend_from_slice(k);
-                    self.peeked_value = LazyValue::Inline(v.clone());
+                    load_vec_entry(entries, *pos, &mut self.peeked_key, &mut self.peeked_value);
                     self.has_peeked = true;
                     self.value_materialized = true;
                     *pos += 1;
@@ -543,34 +483,25 @@ impl IterSource {
                     *pos = 0;
                 }
             }
-            IterSourceInner::Memtable { iter } => {
-                iter.seek_to_last();
-                if iter.current_into_lazy(&mut self.peeked_key, &mut self.peeked_value) {
-                    self.has_peeked = true;
-                    self.value_materialized = true;
-                }
-            }
-            IterSourceInner::Sst { iter } => {
-                SeekableIterator::seek_to_last(iter);
-                if SeekableIterator::current_into_lazy(
-                    iter,
-                    &mut self.peeked_key,
-                    &mut self.peeked_value,
-                ) {
-                    self.has_peeked = true;
-                    self.value_materialized = true;
-                }
-            }
-            IterSourceInner::Level { iter } => {
-                iter.seek_to_last();
-                if iter.current_into_lazy(&mut self.peeked_key, &mut self.peeked_value) {
-                    self.has_peeked = true;
-                    self.value_materialized = true;
-                }
-            }
             #[cfg(test)]
             IterSourceInner::Boxed(_) => {
                 // Cannot seek to last on plain iterator
+            }
+            other => {
+                let loaded = for_seekable_inner!(
+                    other,
+                    |iter| {
+                        SeekableIterator::seek_to_last(iter);
+                        SeekableIterator::current_into_lazy(
+                            iter,
+                            &mut self.peeked_key,
+                            &mut self.peeked_value,
+                        )
+                    },
+                    _ => unreachable!()
+                );
+                self.has_peeked = loaded;
+                self.value_materialized = loaded;
             }
         }
     }

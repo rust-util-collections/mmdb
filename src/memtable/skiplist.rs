@@ -2,7 +2,7 @@
 
 use std::{ptr::NonNull, sync::Arc};
 
-use super::{MemTable, MemTablePin, skiplist_impl::ConcurrentSkipList};
+use super::{MemTable, skiplist_impl::ConcurrentSkipList};
 use crate::iterator::merge::SeekableIterator;
 use crate::types::{InternalKeyRef, LazyValue, SequenceNumber, ValueType, pack_sequence_and_type};
 
@@ -190,15 +190,6 @@ impl MemTableCursorIter {
         // backward" state (if we were even in it).
         self.exhausted_backward = false;
     }
-
-    #[inline]
-    fn pin_slice(&self, v: &[u8]) -> LazyValue {
-        if v.is_empty() {
-            LazyValue::empty()
-        } else {
-            LazyValue::MemTable(MemTablePin::from_raw(&self.memtable, NonNull::from(v)))
-        }
-    }
 }
 
 impl Iterator for MemTableCursorIter {
@@ -236,15 +227,6 @@ impl Iterator for MemTableCursorIter {
 impl SeekableIterator for MemTableCursorIter {
     fn seek_to(&mut self, target: &[u8]) {
         self.seek_internal(target);
-    }
-
-    fn current(&self) -> Option<(Vec<u8>, LazyValue)> {
-        if self.cursor.is_null() {
-            return None;
-        }
-        // SAFETY: cursor is non-null and comes from this skiplist.
-        let (k, v) = unsafe { self.sl().node_kv(self.cursor) };
-        Some((k.to_vec(), self.pin_slice(v)))
     }
 
     fn current_into_lazy(&self, key_buf: &mut Vec<u8>, val_out: &mut LazyValue) -> bool {
@@ -321,13 +303,6 @@ impl SeekableIterator for MemTableCursorIter {
         } else {
             val_out.set_empty();
         }
-    }
-
-    fn prev(&mut self) -> Option<(Vec<u8>, LazyValue)> {
-        let mut key_buf = Vec::new();
-        let mut val_out = LazyValue::empty();
-        self.prev_into_lazy(&mut key_buf, &mut val_out)
-            .then_some((key_buf, val_out))
     }
 
     fn prev_into_lazy(&mut self, key_buf: &mut Vec<u8>, val_out: &mut LazyValue) -> bool {

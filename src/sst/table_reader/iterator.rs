@@ -1231,26 +1231,12 @@ impl crate::iterator::merge::SeekableIterator for TableIterator {
         self.seek(target);
     }
 
-    fn current(&self) -> Option<(Vec<u8>, LazyValue)> {
-        let mut key_buf = Vec::new();
-        let mut val_out = LazyValue::empty();
-        self.current_into_lazy(&mut key_buf, &mut val_out)
-            .then_some((key_buf, val_out))
-    }
-
     fn current_into_lazy(&self, key_buf: &mut Vec<u8>, val_out: &mut LazyValue) -> bool {
         if !self.has_current() {
             return false;
         }
         self.copy_backward_into_lazy(self.block_pos, key_buf, val_out);
         true
-    }
-
-    fn prev(&mut self) -> Option<(Vec<u8>, LazyValue)> {
-        let mut key_buf = Vec::new();
-        let mut val_out = LazyValue::empty();
-        self.prev_into_lazy(&mut key_buf, &mut val_out)
-            .then_some((key_buf, val_out))
     }
 
     fn prev_into_lazy(&mut self, key_buf: &mut Vec<u8>, val_out: &mut LazyValue) -> bool {
