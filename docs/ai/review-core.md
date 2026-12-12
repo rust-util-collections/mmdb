@@ -223,9 +223,13 @@ contracts, and style notes.
 
 ## Agent handoff and response
 
-Prefer direct in-session review for small or single-subsystem scopes. When
-delegating read-only subsystem batches (`all` or large multi-subsystem diffs),
-pass this self-contained handoff with a concrete storage-invariant question:
+Prefer direct in-session review on the current `HEAD` for each active vertical
+category. Never launch `run_workflow` or parallel subagents across multiple
+categories (`1..9` or `2..9`), and never pre-scan Security categories (`7`–`9`)
+before categories `1`–`6` finish. When `all` genuinely requires delegating at
+most 1–2 bounded read-only file-slice lookups scoped **exclusively to the
+single active category `C`**, pass this self-contained handoff with a concrete
+storage-invariant question for `C` only:
 
 ```text
 Context: MMDB is an in-process embedded Rust LSM key-value library (vsdb storage

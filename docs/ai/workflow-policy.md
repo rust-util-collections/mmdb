@@ -81,9 +81,14 @@ Keep exact Rust and MMDB identifiers (`unsafe`, `ErrorKind::Corruption`,
 
 ### Review-agent handoffs
 
-Review small, single-commit, `staged`, `worktree`, or single-subsystem scopes
-directly in the current session. Spawn read-only subagents only when splitting
-large context materially helps (`all` or multi-subsystem ranges).
+Prefer direct in-session review on the current `HEAD` for each active vertical
+category. **At most one vertical category `C` may be active at any time:**
+never launch `run_workflow` or spawn multi-category subagent matrices across
+categories (`1..9` or `2..9`), and never delegate Security categories (`7`–`9`)
+before non-security categories (`1`–`6`) have completely finished and committed
+(or persisted `docs/audit.md` in `$x-review`). Spawn at most 1–2 bounded
+read-only file-slice helpers scoped **exclusively to the single active category
+`C`** only when `all` genuinely exceeds one context window.
 
 Use the [scoped handoff](review-core.md#agent-handoff-and-response) for each
 assignment. Keep the full coverage ledger in the coordinating session.

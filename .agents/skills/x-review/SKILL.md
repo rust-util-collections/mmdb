@@ -75,9 +75,16 @@ a still-present regression from one already repaired at HEAD.
 Audit the selected snapshot **vertically, one fine-grained objective category
 at a time**, in strict order. Complete each category—including refuting
 candidates against guards, caller obligations, and tests, and updating
-`docs/audit.md` on disk—before advancing to the next category. If a narrow
-scope has no surface in a category, verify that briefly and advance without
-reordering. Always keep security-related categories (`7`–`9`) after all
+`docs/audit.md` on disk—before advancing to the next category. **At most one
+category `C` may be active at any time:** never pre-scan future categories,
+never launch `run_workflow` scripts or parallel multi-category subagent
+matrices (`1..9` or `2..9`), and **never begin inspecting Security categories
+`7`–`9` until categories `1`–`6` have each completed and persisted their
+updates to `docs/audit.md`**. Prefer direct in-session inspection of category
+`C` (delegating at most 1–2 bounded read-only file-slice helpers scoped
+exclusively to active category `C` when `all` genuinely requires it). If a
+narrow scope has no surface in a category, verify that briefly and advance
+without reordering. Always keep security-related categories (`7`–`9`) after all
 non-security categories (`1`–`6`), with more directly adversarial topics last:
 
 1. **Documentation, Contracts & Metadata Alignment** — guides, rustdoc, specs,

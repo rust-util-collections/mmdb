@@ -128,13 +128,22 @@ directly adversarial topics closest to the very end:
 
 For each category `C` in `1..9`:
 
-1. **Focused audit:** Map in-scope files to subsystems, contracts, callers, and
-   tests for category `C`. Read full implementations; refute each candidate
-   against guards, caller obligations, and existing tests; merge same-root
-   findings within `C`; assess severity (`CRITICAL -> LOW`) and compatibility.
-   Recheck intersecting `Open` and `Won't Fix` registry entries belonging to
-   `C`. Only read-only investigation and read-only checks for `C` may run in
-   parallel; edits and commits on the checkout are strictly sequential.
+1. **Focused audit (strictly single-category — zero cross-category pre-scanning):**
+   At most **one** category `C` may be active at any time. Never pre-scan,
+   queue, or delegate future categories (`C + 1..9`), never launch
+   `run_workflow` scripts or multi-category subagent matrices (such as one
+   subagent per category `1..9` or subsystem subagents auditing `2..9` at
+   once), and **never inspect Security categories `7`–`9` until categories
+   `1`–`6` have each completely finished and committed all their repairs on
+   `HEAD`**. Map in-scope files to subsystems, contracts, callers, and tests
+   for category `C` on the **current `HEAD`** directly in the main session
+   (delegating at most 1–2 bounded read-only file-slice helpers scoped
+   exclusively to active category `C` only when `all` genuinely exceeds one
+   context window). Read full implementations; refute each candidate against
+   guards, caller obligations, and existing tests; merge same-root findings
+   within `C`; assess severity (`CRITICAL -> LOW`) and compatibility; and
+   recheck intersecting `Open` and `Won't Fix` registry entries belonging to
+   `C`. Edits and commits on the checkout are strictly sequential.
 2. **Resolve and commit strictly one root cause at a time:** Do not edit
    multiple defects in the tree before committing. For each confirmed root
    cause in `C` (`CRITICAL -> LOW`):
