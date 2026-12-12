@@ -446,6 +446,71 @@ struct WriteRequest {
     state: AtomicU8,
 }
 
+impl WriteRequest {
+    fn batch(
+        batch: WriteBatch,
+        write_options: &WriteOptions,
+        wants_snapshot: bool,
+        wants_report: bool,
+    ) -> Self {
+        Self {
+            batch,
+            kind: WriteRequestKind::Batch,
+            no_slowdown: write_options.no_slowdown,
+            durability: write_options.durability,
+            wants_snapshot,
+            wants_report,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        }
+    }
+
+    fn wal_fence(target_seq: u64) -> Self {
+        Self {
+            batch: WriteBatch::new(),
+            kind: WriteRequestKind::WalFence { target_seq },
+            no_slowdown: false,
+            durability: DurabilityMode::DisableWal,
+            wants_snapshot: false,
+            wants_report: false,
+            waiter: None,
+            result: None,
+            snapshot: None,
+            report: None,
+            state: AtomicU8::new(REQ_QUEUED),
+        }
+    }
+
+    fn into_outcome(
+        mut self,
+        queue_wait: Duration,
+    ) -> Result<(Option<ArcSnapshot>, Option<WriteReport>)> {
+        self.result.take().unwrap_or(Ok(()))?;
+        let mut report = self.report.take();
+        if let Some(ref mut r) = report {
+            r.queue_wait = queue_wait;
+        }
+        Ok((self.snapshot.take(), report))
+    }
+}
+
+fn check_sequence_budget(next_seq: u64, batch_len: u64) -> Result<()> {
+    if batch_len != 0
+        && !next_seq
+            .checked_add(batch_len - 1)
+            .is_some_and(|last| last <= MAX_SEQUENCE_NUMBER)
+    {
+        let remaining = (MAX_SEQUENCE_NUMBER + 1).saturating_sub(next_seq);
+        return Err(Error::invalid_argument(format!(
+            "sequence number space exhausted: request needs {batch_len} sequence(s), {remaining} remaining"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum WriteRequestKind {
     Batch,
@@ -476,12 +541,16 @@ struct WriteQueueState {
 unsafe impl Send for WriteQueueState {}
 
 impl WriteQueueState {
+    fn group_byte_cap(write_buffer_size: usize) -> usize {
+        const MAX_WRITE_BATCH_GROUP_BYTES: usize = 16 << 20;
+        (write_buffer_size / 2).min(MAX_WRITE_BATCH_GROUP_BYTES)
+    }
+
     fn can_drain_with(&self, new_payload_len: usize, write_buffer_size: usize) -> bool {
         if self.queue.is_empty() {
             return true;
         }
-        const MAX_WRITE_BATCH_GROUP_BYTES: usize = 16 << 20;
-        let cap = (write_buffer_size / 2).min(MAX_WRITE_BATCH_GROUP_BYTES);
+        let cap = Self::group_byte_cap(write_buffer_size);
         let mut bytes = new_payload_len;
         if bytes > cap {
             return false;
@@ -498,8 +567,7 @@ impl WriteQueueState {
     }
 
     fn drain_group(&mut self, write_buffer_size: usize) -> WriteGroup {
-        const MAX_WRITE_BATCH_GROUP_BYTES: usize = 16 << 20;
-        let cap = (write_buffer_size / 2).min(MAX_WRITE_BATCH_GROUP_BYTES);
+        let cap = Self::group_byte_cap(write_buffer_size);
         let mut bytes = 0usize;
         #[cfg(feature = "bench-metrics")]
         let mut group_bytes = 0;
@@ -2935,7 +3003,6 @@ impl DB {
         key: &[u8],
         value: &[u8],
     ) -> Result<()> {
-        self.check_writable().ctx()?;
         let mut batch = WriteBatch::new();
         batch.put(key, value);
         self.write_batch_inner(batch, write_options)
@@ -2946,7 +3013,6 @@ impl DB {
     }
 
     pub fn delete_with_options(&self, write_options: &WriteOptions, key: &[u8]) -> Result<()> {
-        self.check_writable().ctx()?;
         let mut batch = WriteBatch::new();
         batch.delete(key);
         self.write_batch_inner(batch, write_options)
@@ -2968,7 +3034,6 @@ impl DB {
         begin: &[u8],
         end: &[u8],
     ) -> Result<()> {
-        self.check_writable().ctx()?;
         let mut batch = WriteBatch::new();
         batch.delete_range(begin, end);
         self.write_batch_inner(batch, write_options)
@@ -2983,11 +3048,6 @@ impl DB {
         write_options: &WriteOptions,
         batch: WriteBatch,
     ) -> Result<()> {
-        self.check_writable().ctx()?;
-        batch.check_valid().ctx()?;
-        if batch.is_empty() {
-            return Ok(());
-        }
         self.write_batch_inner(batch, write_options)
     }
 
@@ -2997,14 +3057,6 @@ impl DB {
         write_options: &WriteOptions,
         batch: WriteBatch,
     ) -> Result<WriteReport> {
-        self.check_writable().ctx()?;
-        batch.check_valid().ctx()?;
-        if batch.is_empty() {
-            return Ok(WriteReport {
-                sequence: self.read.current_sequence(),
-                ..WriteReport::default()
-            });
-        }
         let (_, report) = self.write_batch_full(batch, write_options, false, true)?;
         Ok(report.expect("reported write populates WriteReport"))
     }
@@ -3017,11 +3069,6 @@ impl DB {
         write_options: &WriteOptions,
         batch: WriteBatch,
     ) -> Result<ArcSnapshot> {
-        self.check_writable().ctx()?;
-        batch.check_valid().ctx()?;
-        if batch.is_empty() {
-            return Ok(self.arc_snapshot());
-        }
         let (snapshot, _) = self.write_batch_full(batch, write_options, true, false)?;
         Ok(snapshot.expect("snapshot write populates ArcSnapshot"))
     }
@@ -3033,19 +3080,6 @@ impl DB {
         write_options: &WriteOptions,
         batch: WriteBatch,
     ) -> Result<(ArcSnapshot, WriteReport)> {
-        self.check_writable().ctx()?;
-        batch.check_valid().ctx()?;
-        if batch.is_empty() {
-            let snapshot = self.arc_snapshot();
-            let sequence = snapshot.sequence();
-            return Ok((
-                snapshot,
-                WriteReport {
-                    sequence,
-                    ..WriteReport::default()
-                },
-            ));
-        }
         let (snapshot, report) = self.write_batch_full(batch, write_options, true, true)?;
         Ok((
             snapshot.expect("snapshot write populates ArcSnapshot"),
@@ -4235,6 +4269,7 @@ impl DB {
         wants_snapshot: bool,
         wants_report: bool,
     ) -> Result<(Option<ArcSnapshot>, Option<WriteReport>)> {
+        self.check_writable().ctx()?;
         batch.check_valid().ctx()?;
         if batch.is_empty() {
             let snapshot = wants_snapshot.then(|| self.arc_snapshot());
@@ -4257,19 +4292,12 @@ impl DB {
             self.maybe_throttle_writes().ctx()?;
         }
 
-        self.enqueue_write(WriteRequest {
+        self.enqueue_write(WriteRequest::batch(
             batch,
-            kind: WriteRequestKind::Batch,
-            no_slowdown: write_options.no_slowdown,
-            durability: write_options.durability,
+            write_options,
             wants_snapshot,
             wants_report,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        })
+        ))
     }
 
     /// Make earlier WAL-enabled writes durable without adding a record or advancing MVCC.
@@ -4279,20 +4307,8 @@ impl DB {
         if self.synced_wal_seq.load(Ordering::Acquire) >= target_seq {
             return Ok(());
         }
-        self.enqueue_write(WriteRequest {
-            kind: WriteRequestKind::WalFence { target_seq },
-            no_slowdown: false,
-            batch: WriteBatch::new(),
-            durability: DurabilityMode::DisableWal,
-            wants_snapshot: false,
-            wants_report: false,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        })
-        .map(|_| ())
+        self.enqueue_write(WriteRequest::wal_fence(target_seq))
+            .map(|_| ())
     }
 
     fn complete_write_group(
@@ -4443,12 +4459,7 @@ impl DB {
                     queue_wait = start.elapsed();
                 }
                 if completed {
-                    req.result.take().unwrap_or(Ok(()))?;
-                    let mut report = req.report.take();
-                    if let Some(ref mut r) = report {
-                        r.queue_wait = queue_wait;
-                    }
-                    return Ok((req.snapshot.take(), report));
+                    return req.into_outcome(queue_wait);
                 }
                 promoted_group.expect("woken non-completed follower must hold promoted group")
             }
@@ -4473,12 +4484,7 @@ impl DB {
             self.prune_settled_dead_keys(Some(DEAD_KEY_PRUNE_PER_FLUSH), None, None);
         }
 
-        req.result.take().unwrap_or(Ok(()))?;
-        let mut report = req.report.take();
-        if let Some(ref mut r) = report {
-            r.queue_wait = queue_wait;
-        }
-        Ok((req.snapshot.take(), report))
+        req.into_outcome(queue_wait)
     }
 
     // Snapshot registration and group publication both hold inner. At the last
@@ -4538,17 +4544,10 @@ impl DB {
             // before it charges same-key budget or registers a simulated
             // intra-group snapshot. Charging a refused request would let it
             // reject a later request that fits both limits.
-            if batch_len != 0
-                && !sim_next_seq
-                    .checked_add(batch_len - 1)
-                    .is_some_and(|last| last <= MAX_SEQUENCE_NUMBER)
-            {
-                let remaining = (MAX_SEQUENCE_NUMBER + 1).saturating_sub(sim_next_seq);
+            if let Err(err) = check_sequence_budget(sim_next_seq, batch_len) {
                 // SAFETY: only the active leader writes `result` before `STATE_DONE`.
                 unsafe {
-                    (*ptr).result = Some(Err(Error::invalid_argument(format!(
-                        "sequence number space exhausted: request needs {batch_len} sequence(s), {remaining} remaining"
-                    ))));
+                    (*ptr).result = Some(Err(err));
                 }
                 return false;
             }
@@ -4688,18 +4687,11 @@ impl DB {
             // SAFETY: request pointers remain valid until the leader marks them
             // done; callers wait on the write queue for that signal.
             let batch_len = unsafe { (*req_ptr).batch.len() as u64 };
-            if batch_len != 0
-                && !next_seq
-                    .checked_add(batch_len - 1)
-                    .is_some_and(|last| last <= MAX_SEQUENCE_NUMBER)
-            {
-                let remaining = (MAX_SEQUENCE_NUMBER + 1).saturating_sub(next_seq);
+            if let Err(err) = check_sequence_budget(next_seq, batch_len) {
                 // SAFETY: only the active leader writes `result` before
                 // `STATE_DONE`.
                 unsafe {
-                    (*req_ptr).result = Some(Err(Error::invalid_argument(format!(
-                        "sequence number space exhausted: request needs {batch_len} sequence(s), {remaining} remaining"
-                    ))));
+                    (*req_ptr).result = Some(Err(err));
                 }
                 continue;
             }
@@ -6191,19 +6183,8 @@ mod tests {
         mixed.delete_range(b"a", b"z");
         let mut point = WriteBatch::new();
         point.put(b"admitted", b"value");
-        let mut requests = [mixed, point].map(|batch| WriteRequest {
-            batch,
-            kind: WriteRequestKind::Batch,
-            no_slowdown: false,
-            durability: DurabilityMode::WalAsync,
-            wants_snapshot: false,
-            wants_report: false,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        });
+        let mut requests = [mixed, point]
+            .map(|batch| WriteRequest::batch(batch, &WriteOptions::default(), false, false));
         let mut completed = false;
         db.write_batch_group(
             &requests.each_mut().map(from_mut),
@@ -6271,19 +6252,7 @@ mod tests {
         let mut requests = [3, 3, 1, 20].map(|length| {
             let mut batch = WriteBatch::new();
             batch.delete(&vec![0; length]);
-            WriteRequest {
-                batch,
-                kind: WriteRequestKind::Batch,
-                no_slowdown: false,
-                durability: DurabilityMode::WalAsync,
-                wants_snapshot: false,
-                wants_report: false,
-                waiter: None,
-                result: None,
-                snapshot: None,
-                report: None,
-                state: AtomicU8::new(REQ_QUEUED),
-            }
+            WriteRequest::batch(batch, &WriteOptions::default(), false, false)
         });
         let ptrs = requests.each_mut().map(from_mut);
         let mut wq = WriteQueueState {
@@ -11999,19 +11968,7 @@ mod tests {
         let mut requests = [0, 1, 2, 3].map(|_| {
             let mut batch = WriteBatch::new();
             batch.delete_range(b"a", b"z");
-            WriteRequest {
-                batch,
-                kind: WriteRequestKind::Batch,
-                no_slowdown: false,
-                durability: DurabilityMode::WalAsync,
-                wants_snapshot: true,
-                wants_report: false,
-                waiter: None,
-                result: None,
-                snapshot: None,
-                report: None,
-                state: AtomicU8::new(REQ_QUEUED),
-            }
+            WriteRequest::batch(batch, &WriteOptions::default(), true, false)
         });
         let mut completed = false;
         db.write_batch_group(
@@ -12061,35 +12018,16 @@ mod tests {
         let target_seq = db.read.current_sequence();
         assert!(db.synced_wal_seq.load(Ordering::Acquire) < target_seq);
 
-        let mut fence = WriteRequest {
-            kind: WriteRequestKind::WalFence { target_seq },
-            no_slowdown: false,
-            batch: WriteBatch::new(),
-            durability: DurabilityMode::DisableWal,
-            wants_snapshot: false,
-            wants_report: false,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        };
+        let mut fence = WriteRequest::wal_fence(target_seq);
         let mut batch_req = {
             let mut b = WriteBatch::new();
             b.put(b"k1", b"v1");
-            WriteRequest {
-                kind: WriteRequestKind::Batch,
-                no_slowdown: false,
-                batch: b,
-                durability: DurabilityMode::WalSync,
-                wants_snapshot: false,
-                wants_report: true,
-                waiter: None,
-                result: None,
-                snapshot: None,
-                report: None,
-                state: AtomicU8::new(REQ_QUEUED),
-            }
+            WriteRequest::batch(
+                b,
+                &WriteOptions::default().with_durability(DurabilityMode::WalSync),
+                false,
+                true,
+            )
         };
         let fence_ptr = from_mut(&mut fence);
         let batch_ptr = from_mut(&mut batch_req);
@@ -12125,35 +12063,9 @@ mod tests {
         let mut put = {
             let mut batch = WriteBatch::new();
             batch.put(b"refused", b"value");
-            WriteRequest {
-                kind: WriteRequestKind::Batch,
-                no_slowdown: false,
-                batch,
-                durability: DurabilityMode::WalAsync,
-                wants_snapshot: false,
-                wants_report: false,
-                waiter: None,
-                result: None,
-                snapshot: None,
-                report: None,
-                state: AtomicU8::new(REQ_QUEUED),
-            }
+            WriteRequest::batch(batch, &WriteOptions::default(), false, false)
         };
-        let mut fence = WriteRequest {
-            kind: WriteRequestKind::WalFence {
-                target_seq: MAX_SEQUENCE_NUMBER,
-            },
-            no_slowdown: false,
-            batch: WriteBatch::new(),
-            durability: DurabilityMode::DisableWal,
-            wants_snapshot: false,
-            wants_report: false,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        };
+        let mut fence = WriteRequest::wal_fence(MAX_SEQUENCE_NUMBER);
         let put_ptr = from_mut(&mut put);
         let fence_ptr = from_mut(&mut fence);
         let mut completed = false;
@@ -12199,37 +12111,11 @@ mod tests {
         let request = |key: &[u8], value: &[u8]| {
             let mut batch = WriteBatch::new();
             batch.put(key, value);
-            WriteRequest {
-                kind: WriteRequestKind::Batch,
-                no_slowdown: false,
-                batch,
-                durability: DurabilityMode::WalAsync,
-                wants_snapshot: false,
-                wants_report: false,
-                waiter: None,
-                result: None,
-                snapshot: None,
-                report: None,
-                state: AtomicU8::new(REQ_QUEUED),
-            }
+            WriteRequest::batch(batch, &WriteOptions::default(), false, false)
         };
         let mut fitted = request(b"fitted", b"value");
         let mut overflow = request(b"overflow", b"value");
-        let mut fence = WriteRequest {
-            kind: WriteRequestKind::WalFence {
-                target_seq: MAX_SEQUENCE_NUMBER - 1,
-            },
-            no_slowdown: false,
-            batch: WriteBatch::new(),
-            durability: DurabilityMode::DisableWal,
-            wants_snapshot: false,
-            wants_report: false,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        };
+        let mut fence = WriteRequest::wal_fence(MAX_SEQUENCE_NUMBER - 1);
         let fitted_ptr = from_mut(&mut fitted);
         let overflow_ptr = from_mut(&mut overflow);
         let fence_ptr = from_mut(&mut fence);
@@ -12283,57 +12169,22 @@ mod tests {
             }
         }
 
+        let sync_opts = WriteOptions::default().with_durability(DurabilityMode::WalSync);
         // Request A: `put(hot_key)` + `delete_range("r0", "r1")` -> rejected by range stripes.
         let mut batch_a = WriteBatch::new();
         batch_a.put(&hot_key, b"from_a");
         batch_a.delete_range(b"r0", b"r1");
-        let mut req_a = WriteRequest {
-            kind: WriteRequestKind::Batch,
-            no_slowdown: false,
-            batch: batch_a,
-            durability: DurabilityMode::WalSync,
-            wants_snapshot: false,
-            wants_report: false,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        };
+        let mut req_a = WriteRequest::batch(batch_a, &sync_opts, false, false);
 
         // Request B (the group driver): `put(hot_key)` (version 31 <= 31 max, valid!)
         let mut batch_b = WriteBatch::new();
         batch_b.put(&hot_key, b"from_b");
-        let mut req_b = WriteRequest {
-            kind: WriteRequestKind::Batch,
-            no_slowdown: false,
-            batch: batch_b,
-            durability: DurabilityMode::WalSync,
-            wants_snapshot: false,
-            wants_report: true,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        };
+        let mut req_b = WriteRequest::batch(batch_b, &sync_opts, false, true);
 
         // Also test `[admitted_unreported, driver_reported]` so `self_ptr` gets `is_leader == true`.
         let mut batch_c = WriteBatch::new();
         batch_c.put(b"other", b"ok");
-        let mut req_c = WriteRequest {
-            kind: WriteRequestKind::Batch,
-            no_slowdown: false,
-            batch: batch_c,
-            durability: DurabilityMode::WalSync,
-            wants_snapshot: false,
-            wants_report: false,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        };
+        let mut req_c = WriteRequest::batch(batch_c, &sync_opts, false, false);
 
         let ptr_a = from_mut(&mut req_a);
         let ptr_c = from_mut(&mut req_c);
@@ -12386,36 +12237,12 @@ mod tests {
         let mut batch_a = WriteBatch::new();
         batch_a.put(&hot_key, b"a1");
         batch_a.put(b"other", b"a2");
-        let mut refused = WriteRequest {
-            kind: WriteRequestKind::Batch,
-            no_slowdown: false,
-            batch: batch_a,
-            durability: DurabilityMode::WalAsync,
-            wants_snapshot: false,
-            wants_report: false,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        };
+        let mut refused = WriteRequest::batch(batch_a, &WriteOptions::default(), false, false);
         // B needs one sequence and fits the remaining same-key budget without
         // A's charges.
         let mut batch_b = WriteBatch::new();
         batch_b.put(&hot_key, b"b1");
-        let mut fitted = WriteRequest {
-            kind: WriteRequestKind::Batch,
-            no_slowdown: false,
-            batch: batch_b,
-            durability: DurabilityMode::WalAsync,
-            wants_snapshot: false,
-            wants_report: false,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        };
+        let mut fitted = WriteRequest::batch(batch_b, &WriteOptions::default(), false, false);
 
         let refused_ptr = from_mut(&mut refused);
         let fitted_ptr = from_mut(&mut fitted);
@@ -12456,35 +12283,11 @@ mod tests {
         let mut batch_a = WriteBatch::new();
         batch_a.put(b"a", b"1");
         batch_a.put(b"b", b"2");
-        let mut refused = WriteRequest {
-            kind: WriteRequestKind::Batch,
-            no_slowdown: false,
-            batch: batch_a,
-            durability: DurabilityMode::WalAsync,
-            wants_snapshot: true,
-            wants_report: false,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        };
+        let mut refused = WriteRequest::batch(batch_a, &WriteOptions::default(), true, false);
         // B is a one-operation range deletion that fits the remaining sequence.
         let mut batch_b = WriteBatch::new();
         batch_b.delete_range(b"a", b"z");
-        let mut fitted = WriteRequest {
-            kind: WriteRequestKind::Batch,
-            no_slowdown: false,
-            batch: batch_b,
-            durability: DurabilityMode::WalAsync,
-            wants_snapshot: false,
-            wants_report: false,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        };
+        let mut fitted = WriteRequest::batch(batch_b, &WriteOptions::default(), false, false);
 
         let refused_ptr = from_mut(&mut refused);
         let fitted_ptr = from_mut(&mut fitted);
@@ -12522,34 +12325,15 @@ mod tests {
 
         let mut batch_fit = WriteBatch::new();
         batch_fit.put(b"fitted", b"value");
-        let mut fitted = WriteRequest {
-            kind: WriteRequestKind::Batch,
-            no_slowdown: false,
-            batch: batch_fit,
-            durability: DurabilityMode::WalSync,
-            wants_snapshot: false,
-            wants_report: false,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        };
+        let mut fitted = WriteRequest::batch(
+            batch_fit,
+            &WriteOptions::default().with_durability(DurabilityMode::WalSync),
+            false,
+            false,
+        );
         let mut batch_over = WriteBatch::new();
         batch_over.put(b"overflow", b"value");
-        let mut refused = WriteRequest {
-            kind: WriteRequestKind::Batch,
-            no_slowdown: false,
-            batch: batch_over,
-            durability: DurabilityMode::WalAsync,
-            wants_snapshot: false,
-            wants_report: false,
-            waiter: None,
-            result: None,
-            snapshot: None,
-            report: None,
-            state: AtomicU8::new(REQ_QUEUED),
-        };
+        let mut refused = WriteRequest::batch(batch_over, &WriteOptions::default(), false, false);
 
         let fitted_ptr = from_mut(&mut fitted);
         let refused_ptr = from_mut(&mut refused);
