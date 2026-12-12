@@ -109,37 +109,12 @@ impl WalWriter {
         file_numbers: &crate::manifest::file_numbers::FileNumbers,
         on_sync_err: impl FnOnce(&Path),
     ) -> Result<(u64, Self)> {
-        loop {
-            let number = file_numbers.allocate()?;
-            let file_name = StoreFileKind::Wal.file_name(number);
-            let path = dir.join(&file_name);
-            #[cfg(test)]
-            WAL_NEW_CALLS.with(|n| n.set(n.get() + 1));
-            let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if !crate::db::directory::dir_has_exact_entry_name(dir, &file_name).ctx()? {
-                        continue;
-                    }
-                    return Err(e).ctx();
-                }
-                Err(e) => return Err(e).ctx(),
-            };
-            if let Err(e) = Self::sync_parent_dir(&path) {
-                drop(file);
-                on_sync_err(&path);
-                return Err(e).ctx();
-            }
-            return Ok((
-                number,
-                Self {
-                    writer: BufWriter::with_capacity(WAL_BUF_CAPACITY, file),
-                    block_offset: 0,
-                    end_offset: 0,
-                    last_writeback: 0,
-                },
-            ));
-        }
+        #[cfg(test)]
+        WAL_NEW_CALLS.with(|n| n.set(n.get() + 1));
+        let (number, path, file) = file_numbers.create_exclusive_file(dir, StoreFileKind::Wal)?;
+        Self::from_created_file(&path, file)
+            .inspect_err(|_| on_sync_err(&path))
+            .map(|writer| (number, writer))
     }
 
     /// Reopen a WAL file for appending, truncating it to `valid_len` first.

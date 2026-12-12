@@ -3,7 +3,7 @@
 use std::{
     fs::{self, File, OpenOptions},
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -32,6 +32,31 @@ impl FileNumbers {
     pub fn advance_to(&self, next: u64) {
         self.0.fetch_max(next, Ordering::Relaxed);
     }
+
+    /// Allocate the next file number and exclusively create its canonical store
+    /// file in `dir`, retrying past case-insensitive foreign aliases while
+    /// failing on an exact canonical collision.
+    pub fn create_exclusive_file(
+        &self,
+        dir: &Path,
+        kind: StoreFileKind,
+    ) -> Result<(u64, PathBuf, File)> {
+        loop {
+            let number = self.allocate()?;
+            let file_name = kind.file_name(number);
+            let path = dir.join(&file_name);
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => return Ok((number, path, file)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if !crate::db::directory::dir_has_exact_entry_name(dir, &file_name).ctx()? {
+                        continue;
+                    }
+                    return Err(e).ctx();
+                }
+                Err(e) => return Err(e).ctx(),
+            }
+        }
+    }
 }
 
 /// Own exactly one flush or compaction's new SSTs until the caller takes
@@ -59,26 +84,11 @@ impl<'a> PendingSsts<'a> {
     }
 
     pub fn create_file(&self) -> Result<(u64, File)> {
-        loop {
-            let number = self.numbers.allocate()?;
-            let file_name = StoreFileKind::Sst.file_name(number);
-            let path = self.directory.join(&file_name);
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(file) => {
-                    self.allocated.lock().push(number);
-                    return Ok((number, file));
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if !crate::db::directory::dir_has_exact_entry_name(self.directory, &file_name)
-                        .ctx()?
-                    {
-                        continue;
-                    }
-                    return Err(e).ctx();
-                }
-                Err(e) => return Err(e).ctx(),
-            }
-        }
+        let (number, _, file) = self
+            .numbers
+            .create_exclusive_file(self.directory, StoreFileKind::Sst)?;
+        self.allocated.lock().push(number);
+        Ok((number, file))
     }
 
     pub fn track(&self, numbers: impl Iterator<Item = u64>) {

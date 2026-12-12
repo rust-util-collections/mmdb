@@ -1456,34 +1456,11 @@ impl VersionSet {
         // slots), while deferring without truncating or unlinking if an exact
         // canonical `MANIFEST-*` entry already occupies the allocated number.
         let (new_manifest_number, new_manifest_path, current_tmp_path, manifest_file, tmp_file) = loop {
-            let Ok(candidate) = self.file_numbers.allocate() else {
-                tracing::warn!("MANIFEST rotation deferred: database file numbers exhausted");
-                return;
-            };
-            let manifest_name = StoreFileKind::Manifest.file_name(candidate);
-            let manifest_path = self.db_path.join(&manifest_name);
-            let manifest_file = match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&manifest_path)
+            let (candidate, manifest_path, manifest_file) = match self
+                .file_numbers
+                .create_exclusive_file(&self.db_path, StoreFileKind::Manifest)
             {
-                Ok(file) => file,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    match dir_has_exact_entry_name(&self.db_path, &manifest_name) {
-                        Ok(false) => continue,
-                        Ok(true) => {
-                            tracing::warn!("MANIFEST compaction deferred creating snapshot: {}", e);
-                            return;
-                        }
-                        Err(dir_err) => {
-                            tracing::warn!(
-                                "MANIFEST compaction deferred checking snapshot collision: {}",
-                                dir_err
-                            );
-                            return;
-                        }
-                    }
-                }
+                Ok(created) => created,
                 Err(e) => {
                     tracing::warn!("MANIFEST compaction deferred creating snapshot: {}", e);
                     return;
@@ -1513,82 +1490,66 @@ impl VersionSet {
             break (candidate, manifest_path, tmp_path, manifest_file, tmp_file);
         };
 
-        let mut new_writer =
-            match WalWriter::from_created_file(&new_manifest_path, manifest_file).ctx() {
+        let new_writer =
+            match (|| -> std::result::Result<WalWriter, Option<(&'static str, Error)>> {
+                let mut new_writer =
+                    WalWriter::from_created_file(&new_manifest_path, manifest_file)
+                        .ctx()
+                        .map_err(|e| Some(("creating snapshot", e)))?;
+
+                let snapshot_edit = VersionEdit::from_version_snapshot(
+                    &self.current,
+                    self.log_number,
+                    self.next_file_number(),
+                    self.last_sequence,
+                );
+
+                // Write the snapshot edit
+                let encoded = snapshot_edit.encode();
+                new_writer
+                    .add_record(&self.header.encode())
+                    .and_then(|()| new_writer.add_record(&encoded))
+                    .ctx()
+                    .map_err(|e| Some(("writing snapshot", e)))?;
+                new_writer
+                    .sync()
+                    .ctx()
+                    .map_err(|e| Some(("syncing snapshot", e)))?;
+
+                // Sync the OLD writer before publishing the new MANIFEST. The current
+                // edit may still sit in the old writer's buffer; if the CURRENT rename
+                // below turns out not to be durable (post-publish dir-fsync failure +
+                // crash), recovery falls back to the old MANIFEST — which must then
+                // contain everything `log_and_apply` reported as applied.
+                if let Err(e) = self.sync_manifest() {
+                    tracing::error!(
+                        "MANIFEST compaction could not sync the old manifest; \
+                     reopen the database to recover: {}",
+                        e
+                    );
+                    return Err(None);
+                }
+
+                // Publish CURRENT in two phases so a post-rename fsync failure cannot
+                // leave the live process appending to a different MANIFEST than CURRENT.
+                Self::write_current_tmp_contents(tmp_file, new_manifest_number)
+                    .ctx()
+                    .map_err(|e| Some(("writing CURRENT", e)))?;
+                Self::rename_current_file(&self.db_path, new_manifest_number)
+                    .ctx()
+                    .map_err(|e| Some(("publishing CURRENT", e)))?;
+                Ok(new_writer)
+            })() {
                 Ok(writer) => writer,
-                Err(e) => {
-                    drop(tmp_file);
+                Err(warn) => {
                     let _ = fs::remove_file(&new_manifest_path);
                     let _ = fs::remove_file(&current_tmp_path);
-                    tracing::warn!("MANIFEST compaction deferred creating snapshot: {}", e);
+                    if let Some((stage, e)) = warn {
+                        tracing::warn!("MANIFEST compaction deferred {stage}: {e}");
+                    }
                     return;
                 }
             };
-
-        let snapshot_edit = VersionEdit::from_version_snapshot(
-            &self.current,
-            self.log_number,
-            self.next_file_number(),
-            self.last_sequence,
-        );
-
-        // Write the snapshot edit
-        let encoded = snapshot_edit.encode();
-        if let Err(e) = new_writer
-            .add_record(&self.header.encode())
-            .and_then(|()| new_writer.add_record(&encoded))
-            .ctx()
-        {
-            drop(new_writer);
-            drop(tmp_file);
-            let _ = fs::remove_file(&new_manifest_path);
-            let _ = fs::remove_file(&current_tmp_path);
-            tracing::warn!("MANIFEST compaction deferred writing snapshot: {}", e);
-            return;
-        }
-        if let Err(e) = new_writer.sync().ctx() {
-            drop(new_writer);
-            drop(tmp_file);
-            let _ = fs::remove_file(&new_manifest_path);
-            let _ = fs::remove_file(&current_tmp_path);
-            tracing::warn!("MANIFEST compaction deferred syncing snapshot: {}", e);
-            return;
-        }
-
-        // Sync the OLD writer before publishing the new MANIFEST. The current
-        // edit may still sit in the old writer's buffer; if the CURRENT rename
-        // below turns out not to be durable (post-publish dir-fsync failure +
-        // crash), recovery falls back to the old MANIFEST — which must then
-        // contain everything `log_and_apply` reported as applied.
-        if let Err(e) = self.sync_manifest() {
-            drop(new_writer);
-            drop(tmp_file);
-            let _ = fs::remove_file(&new_manifest_path);
-            let _ = fs::remove_file(&current_tmp_path);
-            tracing::error!(
-                "MANIFEST compaction could not sync the old manifest; \
-                 reopen the database to recover: {}",
-                e
-            );
-            return;
-        }
-
-        // Publish CURRENT in two phases so a post-rename fsync failure cannot
-        // leave the live process appending to a different MANIFEST than CURRENT.
-        if let Err(e) = Self::write_current_tmp_contents(tmp_file, new_manifest_number).ctx() {
-            drop(new_writer);
-            let _ = fs::remove_file(&new_manifest_path);
-            let _ = fs::remove_file(&current_tmp_path);
-            tracing::warn!("MANIFEST compaction deferred writing CURRENT: {}", e);
-            return;
-        }
-        if let Err(e) = Self::rename_current_file(&self.db_path, new_manifest_number).ctx() {
-            drop(new_writer);
-            let _ = fs::remove_file(&new_manifest_path);
-            let _ = fs::remove_file(&current_tmp_path);
-            tracing::warn!("MANIFEST compaction deferred publishing CURRENT: {}", e);
-            return;
-        }
 
         let old_manifest_number = self.manifest_number;
         self.manifest_number = new_manifest_number;
