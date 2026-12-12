@@ -211,61 +211,11 @@ impl<C: KeyComparator> MergingIterator<C> {
 
     /// Get the next (key, value) pair from the merged stream (forward direction).
     pub fn next_entry(&mut self) -> Option<(Vec<u8>, LazyValue)> {
-        if self.error.is_some() {
-            return None;
-        }
-        // Direction check must come before single-source fast path:
-        // after prev_entry() sets direction=Backward, the source is
-        // backward-positioned and must be re-seeked forward.
-        if self.direction != Direction::Forward {
-            self.switch_to_forward();
-        }
-
-        // Single-source fast path: bypass heap entirely.
-        if self.single_source {
-            if !self.initialized {
-                self.initialized = true;
-                self.sources[0].prefetch_hint();
-                let _ = self.sources[0].peek_key_only();
-            }
-            let entry = self.sources[0].take_peeked();
-            if let Some(ref entry) = entry {
-                // Track current key for direction switching (same as multi-source path).
-                self.current_key.clear();
-                self.current_key.extend_from_slice(&entry.0);
-                let _ = self.sources[0].peek_key_only();
-            }
-            if !self.sources[0].has_peeked {
-                self.latch_source_error(0);
-            }
-            return entry;
-        }
-
-        self.init_heap();
-
-        if self.heap_size == 0 {
-            return None;
-        }
-
-        // The minimum is at heap[0]
-        let min_idx = self.heap[0];
-        let entry = self.sources[min_idx].take_peeked()?;
-
-        self.current_key.clear();
-        self.current_key.extend_from_slice(&entry.0);
-
-        // Advance the source and peek its next key
-        let _ = self.sources[min_idx].peek_key_only();
-
-        if self.sources[min_idx].has_peeked {
-            // Source still has entries — sift down to maintain heap
-            self.sift_down(0);
-        } else {
-            // Source exhausted (or failed) — remove from heap
-            self.remove_exhausted_top(min_idx);
-        }
-
-        Some(entry)
+        self.peek_key()?;
+        let mut key = Vec::new();
+        let mut val = LazyValue::empty();
+        self.take_entry_into(&mut key, &mut val)
+            .then_some((key, val))
     }
 
     /// Get the previous key, value and source index in backward order,
@@ -412,6 +362,51 @@ impl<C: KeyComparator> MergingIterator<C> {
         self.init_heap_positioned();
     }
 
+    /// Advance source `idx` forward to the first entry `>= target`, taking at
+    /// most `MAX_STEPS` incremental steps before falling back to a full seek.
+    /// Returns `false` if a source read/decode error was latched.
+    fn step_source_toward(&mut self, idx: usize, target: &[u8]) -> bool {
+        const MAX_STEPS: usize = 4;
+        if let Some(k) = self.sources[idx].peek_key_only() {
+            if self.compare.compare(k, target) != Ordering::Less {
+                return true;
+            }
+        } else {
+            return !self.latch_source_error(idx);
+        }
+        let mut stepped = 0;
+        let mut reached = false;
+        loop {
+            self.sources[idx].skip_peeked();
+            stepped += 1;
+            if let Some(k) = self.sources[idx].peek_key_only() {
+                if self.compare.compare(k, target) != Ordering::Less {
+                    reached = true;
+                    break;
+                }
+            } else if self.latch_source_error(idx) {
+                // The fallback seek below would clear the failure.
+                return false;
+            } else {
+                // Clean exhaustion: no later entry exists, so a fallback seek
+                // could only re-open and re-read the source.
+                reached = true;
+                break;
+            }
+            if stepped >= MAX_STEPS {
+                break;
+            }
+        }
+        if !reached {
+            let cmp = |a: &[u8], b: &[u8]| self.compare.compare(a, b);
+            self.sources[idx].seek_to(target, &cmp);
+            if !self.sources[idx].has_peeked && self.latch_source_error(idx) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Optimized seek: when `try_next` is true and the current position is <=
     /// target (forward direction), try advancing sources with up to 4 `next()`
     /// calls before falling back to a full seek.  This avoids expensive binary
@@ -427,96 +422,25 @@ impl<C: KeyComparator> MergingIterator<C> {
             && !self.current_key.is_empty()
             && self.compare.compare(self.current_key.as_slice(), target) == Ordering::Less
         {
-            const MAX_STEPS: usize = 4;
-
             if self.single_source {
-                // Single-source: advance up to MAX_STEPS before falling back to full seek,
-                // latching any read/decode error before a fallback seek could run.
-                let mut stepped = 0;
-                let mut reached = false;
-                if self.sources[0]
-                    .peek_key_only()
-                    .is_some_and(|k| self.compare.compare(k, target) != Ordering::Less)
-                {
-                    reached = true;
-                } else if self.latch_source_error(0) {
-                    self.current_key.clear();
-                    return;
-                } else if !self.sources[0].has_peeked {
-                    reached = true;
-                }
-                while !reached {
-                    self.sources[0].skip_peeked();
-                    stepped += 1;
-                    if let Some(k) = self.sources[0].peek_key_only() {
-                        if self.compare.compare(k, target) != Ordering::Less {
-                            reached = true;
-                            break;
-                        }
-                    } else if self.latch_source_error(0) {
-                        self.current_key.clear();
-                        return;
-                    } else {
-                        reached = true;
-                        break;
-                    }
-                    if stepped >= MAX_STEPS {
-                        break;
-                    }
-                }
-                if !reached {
-                    let cmp = |a: &[u8], b: &[u8]| self.compare.compare(a, b);
-                    self.sources[0].seek_to(target, &cmp);
-                    if !self.sources[0].has_peeked {
-                        self.latch_source_error(0);
-                    }
-                }
+                let _ = self.step_source_toward(0, target);
                 self.current_key.clear();
                 return;
             }
 
-            // Multi-source: advance each source individually
+            // Multi-source: advance each non-exhausted source individually.
             self.init_heap();
+            if self.error.is_some() {
+                self.current_key.clear();
+                return;
+            }
             for i in 0..self.sources.len() {
                 if !self.sources[i].has_peeked {
                     continue;
                 }
-                let key_less = {
-                    let k = self.sources[i].peeked_key.as_slice();
-                    self.compare.compare(k, target) == Ordering::Less
-                };
-                if !key_less {
-                    continue; // already >= target
-                }
-                // Try stepping forward
-                let mut stepped = 0;
-                let mut reached = false;
-                loop {
-                    self.sources[i].skip_peeked();
-                    stepped += 1;
-                    if let Some(k) = self.sources[i].peek_key_only() {
-                        if self.compare.compare(k, target) != Ordering::Less {
-                            reached = true;
-                            break;
-                        }
-                    } else if self.latch_source_error(i) {
-                        // The fallback seek below would clear the failure.
-                        return;
-                    } else {
-                        // Clean exhaustion: no later entry exists, so a
-                        // fallback seek could only re-open and re-read the
-                        // source (mirrors the single-source path above).
-                        reached = true;
-                        break;
-                    }
-                    if stepped >= MAX_STEPS {
-                        break;
-                    }
-                }
-                if !reached {
-                    // Not yet at target — fallback to full seek
-                    let cmp = |a: &[u8], b: &[u8]| self.compare.compare(a, b);
-                    self.sources[i].seek_to(target, &cmp);
+                if !self.step_source_toward(i, target) {
+                    self.current_key.clear();
+                    return;
                 }
             }
             // Rebuild heap

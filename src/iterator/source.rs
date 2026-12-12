@@ -235,14 +235,6 @@ impl IterSource {
         true
     }
 
-    /// Take the peeked key/lazy-value, transferring ownership.
-    pub fn take_peeked(&mut self) -> Option<(Vec<u8>, LazyValue)> {
-        let mut key_out = Vec::new();
-        let mut val_out = LazyValue::empty();
-        self.take_peeked_into(&mut key_out, &mut val_out)
-            .then_some((key_out, val_out))
-    }
-
     /// Advance the inner iterator and store its key in `peeked_key` (deferring value
     /// materialization for `Memtable` / `Sst` / `Level` sources).
     fn advance_key_into_buffer(&mut self) -> bool {

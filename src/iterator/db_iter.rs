@@ -64,7 +64,7 @@ pub struct DBIterator {
     prev_best_key: Vec<u8>,
     prev_best_val: LazyValue,
     /// True when the last operation was a backward resolution (prev/seek_to_last).
-    /// On the next forward iteration (next_visible_into), the merger must be re-seeked
+    /// On the next forward iteration (`next_visible_step`), the merger must be re-seeked
     /// past the current user key to resume forward scanning correctly.
     backward_positioned: bool,
     /// Optional callback: if it returns `true` for a user key, that entry is skipped.
@@ -73,8 +73,8 @@ pub struct DBIterator {
     /// seek target >= this, the merger can try stepping forward instead of
     /// full re-seeking all sources.
     last_seek_key: Option<Vec<u8>>,
-    /// Fast path: true when no range tombstones and no skip_point callback.
-    /// Enables next_visible_clean_into() which skips tombstone checks.
+    /// Fast path: true when no range tombstones, key filters, or skip_point callback
+    /// are active. Selects `next_visible_step::<true>()` which skips those checks.
     clean_read: bool,
     /// Semantic corruption while decoding an internal key (short trailer /
     /// unknown type). Surfaced via [`Self::error`] so callers do not treat it
@@ -309,7 +309,7 @@ impl DBIterator {
             return;
         };
         // `current` already holds a user key (internal key was truncated
-        // in next_visible_into), so do NOT call user_key() again.
+        // in next_visible_step), so do NOT call user_key() again.
         if key.len() < prefix_len {
             self.advance();
             return;
@@ -378,148 +378,11 @@ impl DBIterator {
     /// Advance the streaming iterator to the next visible `(user_key, value)` pair,
     /// populating `self.scratch_key` and `self.scratch_val` in place (`0` steady-state
     /// heap allocations for both skipped and returned rows).
-    fn next_visible_into(&mut self) -> bool {
-        if self.has_failed() {
-            self.halt_on_error();
-            return false;
-        }
-        self.resume_forward_after_backward();
-        // Decisions extracted from peek_key() to avoid borrow conflicts.
-        // peek_key() borrows self.merger; we need
-        // self.range_tombstones.max_covering_tombstone_seq_for_level(..) etc.
-        enum Action {
-            Skip,
-            Take {
-                uk_len: usize,
-            },
-            /// Check the source level after dropping the borrowed key.
-            TakeCheckTombstone {
-                uk_len: usize,
-                seq: SequenceNumber,
-                source: usize,
-            },
-        }
-        // Copy visibility parameters out of self: peek_key() holds a
-        // mutable borrow of self.merger across the checks below.
-        let snapshot = self.sequence;
-        let has_batch_overlay = self.has_batch_overlay;
-        loop {
-            let action = {
-                let Some((ikey_ref, source)) = self.merger.peek_key() else {
-                    return false;
-                };
-                match decode_internal_key(ikey_ref) {
-                    Err(e) => {
-                        self.key_decode_error = Some(e);
-                        self.halt_on_error();
-                        return false;
-                    }
-                    Ok((_, seq, vt)) => {
-                        let uk_len = ikey_ref.len() - 8;
-
-                        // Upper bound check before sequence filtering: key order
-                        // guarantees every remaining entry across all sources is
-                        // at or above the exclusive upper bound.
-                        if let Some(ref ub) = self.config.upper
-                            && ikey_ref[..uk_len] >= **ub
-                        {
-                            return false;
-                        } else if !(seq <= snapshot || (has_batch_overlay && source == 0)) {
-                            Action::Skip
-                        } else if let Some(ref lb) = self.config.lower
-                            && ikey_ref[..uk_len] < **lb
-                        {
-                            Action::Skip
-                        } else if vt == ValueType::RangeDeletion {
-                            // Skip RangeDeletion entries — tombstones are pre-loaded.
-                            // Do NOT update dedup_user_key: RangeDeletion is not a point
-                            // mutation for this user key. Updating it would suppress a
-                            // same-key Value via-dedup instead of the proper range
-                            // tombstone coverage check (which uses strict >).
-                            Action::Skip
-                        } else if self.has_dedup_key
-                            && self.dedup_user_key.as_slice() == &ikey_ref[..uk_len]
-                        {
-                            // Duplicate user key — already saw newest version
-                            Action::Skip
-                        } else {
-                            // New user key — update dedup state
-                            self.dedup_user_key.clear();
-                            self.dedup_user_key.extend_from_slice(&ikey_ref[..uk_len]);
-                            self.has_dedup_key = true;
-
-                            if vt == ValueType::Deletion {
-                                Action::Skip
-                            } else if self.range_tombstones.is_empty() {
-                                Action::Take { uk_len }
-                            } else {
-                                Action::TakeCheckTombstone {
-                                    uk_len,
-                                    seq,
-                                    source,
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-
-            let uk_len = match action {
-                Action::Skip => {
-                    self.merger.advance_entry();
-                    continue;
-                }
-                Action::TakeCheckTombstone {
-                    uk_len,
-                    seq,
-                    source,
-                } => {
-                    let source_level = self.merger.source_level(source);
-                    let level_filter = if source_level != usize::MAX {
-                        Some(source_level)
-                    } else {
-                        None
-                    };
-                    let covered = self.range_tombstones.max_covering_tombstone_seq_for_level(
-                        &self.dedup_user_key,
-                        self.tombstone_snapshot(),
-                        level_filter,
-                    ) > seq;
-                    if covered {
-                        self.merger.advance_entry();
-                        continue;
-                    }
-                    uk_len
-                }
-                Action::Take { uk_len } => uk_len,
-            };
-            if !self
-                .merger
-                .take_entry_into(&mut self.scratch_key, &mut self.scratch_val)
-            {
-                return false;
-            }
-            self.scratch_key.truncate(uk_len);
-            if self
-                .skip_point
-                .as_ref()
-                .is_some_and(|sp| sp(&self.scratch_key))
-                || !self.config.matches(&self.scratch_key)
-            {
-                continue;
-            }
-            self.last_user_key.clear();
-            self.last_user_key.extend_from_slice(&self.scratch_key);
-            self.has_last_key = true;
-            return true;
-        }
-    }
-
-    /// Streamlined next_visible_clean_into for the common case: no range tombstones,
-    /// no skip_point callback. Populates `self.scratch_key` and `self.scratch_val`
-    /// with zero steady-state heap allocations.
+    ///
+    /// When `CLEAN` is `true`, no range tombstones, `skip_point` callback, or
+    /// key filters are active, so those checks compile away completely.
     #[inline(always)]
-    fn next_visible_clean_into(&mut self) -> bool {
+    fn next_visible_step<const CLEAN: bool>(&mut self) -> bool {
         if self.has_failed() {
             self.halt_on_error();
             return false;
@@ -543,8 +406,9 @@ impl DBIterator {
             };
             let uk_len = ikey_ref.len() - 8;
 
-            // Upper bound check before sequence filtering: key order proves
-            // exhaustion for every remaining source entry.
+            // Upper bound check before sequence filtering: key order guarantees
+            // every remaining entry across all sources is at or above the
+            // exclusive upper bound.
             if let Some(ref ub) = self.config.upper
                 && ikey_ref[..uk_len] >= **ub
             {
@@ -556,7 +420,6 @@ impl DBIterator {
                 continue;
             }
 
-            // Lower bound
             if let Some(ref lb) = self.config.lower
                 && ikey_ref[..uk_len] < **lb
             {
@@ -564,7 +427,9 @@ impl DBIterator {
                 continue;
             }
 
-            // Dedup + deletion check
+            // Skip RangeDeletion entries (tombstones are pre-loaded; updating
+            // dedup_user_key here would suppress a same-key Value instead of
+            // using strict `>` tombstone coverage) and older duplicate versions.
             if vt == ValueType::RangeDeletion
                 || (self.has_dedup_key && self.dedup_user_key.as_slice() == &ikey_ref[..uk_len])
             {
@@ -572,7 +437,7 @@ impl DBIterator {
                 continue;
             }
 
-            // New user key
+            // New user key — update dedup state.
             self.dedup_user_key.clear();
             self.dedup_user_key.extend_from_slice(&ikey_ref[..uk_len]);
             self.has_dedup_key = true;
@@ -582,6 +447,20 @@ impl DBIterator {
                 continue;
             }
 
+            if !CLEAN && !self.range_tombstones.is_empty() {
+                let source_level = self.merger.source_level(source);
+                let level_filter = (source_level != usize::MAX).then_some(source_level);
+                let covered = self.range_tombstones.max_covering_tombstone_seq_for_level(
+                    &self.dedup_user_key,
+                    self.tombstone_snapshot(),
+                    level_filter,
+                ) > seq;
+                if covered {
+                    self.merger.advance_entry();
+                    continue;
+                }
+            }
+
             if !self
                 .merger
                 .take_entry_into(&mut self.scratch_key, &mut self.scratch_val)
@@ -589,6 +468,15 @@ impl DBIterator {
                 return false;
             }
             self.scratch_key.truncate(uk_len);
+            if !CLEAN
+                && (self
+                    .skip_point
+                    .as_ref()
+                    .is_some_and(|sp| sp(&self.scratch_key))
+                    || !self.config.matches(&self.scratch_key))
+            {
+                continue;
+            }
             self.last_user_key.clear();
             self.last_user_key.extend_from_slice(&self.scratch_key);
             self.has_last_key = true;
@@ -623,9 +511,9 @@ impl DBIterator {
         }
         self.recycle_current();
         let found = if self.clean_read {
-            self.next_visible_clean_into()
+            self.next_visible_step::<true>()
         } else {
-            self.next_visible_into()
+            self.next_visible_step::<false>()
         };
         if found {
             let k = std::mem::take(&mut self.scratch_key);
