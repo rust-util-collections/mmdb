@@ -32,7 +32,9 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use crate::cache::block_cache::BlockCache;
 use crate::cache::table_cache::TableCache;
 use crate::compaction::LeveledCompaction;
-use crate::compaction::leveled::{CompactionContext, CompactionHint, PostCompactionCleanup};
+use crate::compaction::leveled::{
+    CompactionContext, CompactionHint, CompactionTask, PostCompactionCleanup,
+};
 use crate::error::{Error, Result, ResultExt};
 use crate::iterator::db_iter::DBIterator;
 use crate::iterator::level_iter::LevelIterator;
@@ -910,12 +912,7 @@ impl LevelRewrite<'_> {
                         waited_for_claim,
                     });
                 };
-                let inputs: Vec<_> = task
-                    .input_files_level
-                    .iter()
-                    .chain(&task.input_files_next)
-                    .cloned()
-                    .collect();
+                let inputs = task.all_inputs();
                 let selected: Vec<_> = inputs.iter().map(|tf| tf.meta.number).collect();
                 if selected.iter().any(|n| claimed.contains(n)) {
                     drop(claimed);
@@ -1314,6 +1311,47 @@ struct CompactionClaim {
 impl Drop for CompactionClaim {
     fn drop(&mut self) {
         self.claims.release(&self.numbers);
+    }
+}
+
+/// A picked compaction whose input numbers were inserted into
+/// `DB::compacting_files` under the pick's locks. The job wraps
+/// `claimed_numbers` in a `CompactionClaim` once the pick lock is released.
+struct ClaimedCompaction {
+    task: CompactionTask,
+    file_numbers: Arc<FileNumbers>,
+    /// L0 inputs whose count `publish_installed_compaction` decrements.
+    l0_inputs: Vec<u64>,
+    is_bottom: bool,
+    active_snapshots: Vec<SequenceNumber>,
+    claimed_numbers: Vec<u64>,
+}
+
+impl ClaimedCompaction {
+    /// Claim every input of `task` in `claimed`, then capture the active
+    /// snapshots, both under the `DB::inner` lock that picked `task`.
+    fn claim(
+        version: &Version,
+        num_levels: usize,
+        file_numbers: Arc<FileNumbers>,
+        task: CompactionTask,
+        l0_inputs: Vec<u64>,
+        claimed: &mut HashSet<u64>,
+        snapshots: &SnapshotList,
+    ) -> Self {
+        let all_inputs = task.all_inputs();
+        let is_bottom =
+            LeveledCompaction::is_bottommost_level(version, task.level, num_levels, &all_inputs);
+        let claimed_numbers: Vec<u64> = all_inputs.iter().map(|f| f.meta.number).collect();
+        claimed.extend(claimed_numbers.iter().copied());
+        Self {
+            task,
+            file_numbers,
+            l0_inputs,
+            is_bottom,
+            active_snapshots: snapshots.as_sorted_vec(),
+            claimed_numbers,
+        }
     }
 }
 
@@ -2450,6 +2488,100 @@ impl DB {
                             }
                             .prune_candidates(candidates, should_stop);
                         };
+                        // Run one claimed job: I/O with no lock held, install and
+                        // publish under `inner`, then MANIFEST sync and SST cleanup
+                        // with no lock held. Returns whether an edit was installed;
+                        // `kind` prefixes the I/O and install error messages.
+                        let run_claimed_job =
+                            |kind: &str,
+                             job: ClaimedCompaction|
+                             -> std::result::Result<bool, String> {
+                                let ClaimedCompaction {
+                                    task,
+                                    file_numbers,
+                                    l0_inputs,
+                                    is_bottom,
+                                    active_snapshots,
+                                    claimed_numbers,
+                                } = job;
+                                let _claim = CompactionClaim {
+                                    claims: Arc::clone(&bg_compacting_files),
+                                    numbers: claimed_numbers,
+                                };
+                                let _publish_panic = PublishFailStopOnPanic(Some(&publish_panic));
+
+                                // Phase 2: I/O (no lock held)
+                                let ctx = CompactionContext {
+                                    db_path: &bg_path,
+                                    table_cache: Some(&bg_table_cache),
+                                    dir_sync: &bg_dir_sync,
+                                    manifest_poisoned: &bg_manifest_poisoned,
+                                    options: &bg_options,
+                                    builds: &bg_builds,
+                                    rate_limiter: Some(&bg_rate_limiter),
+                                    stats: Some(&bg_stats),
+                                    active_snapshots: &active_snapshots,
+                                };
+                                let output = LeveledCompaction::execute_compaction_io(
+                                    &ctx,
+                                    &task,
+                                    &file_numbers,
+                                    is_bottom,
+                                )
+                                .map_err(|e| {
+                                    let msg = format!("{kind}compaction error: {e}");
+                                    latch_error(msg.clone());
+                                    msg
+                                })?;
+
+                                // Phase 3: validate and install the directory-synced outputs.
+                                let (cleanup, manifest_handle) = {
+                                    let mut inner = bg_inner.lock();
+                                    let cleanup = match LeveledCompaction::install_compaction(
+                                        output,
+                                        &mut inner.versions,
+                                        Some(&bg_table_cache),
+                                        Some(&bg_block_cache),
+                                        &bg_path,
+                                        Some(&bg_stats),
+                                        !bg_snapshot_list.is_empty(),
+                                    ) {
+                                        Ok(cleanup) => cleanup,
+                                        Err(e) => {
+                                            let msg =
+                                                format!("{kind}compaction install error: {e}");
+                                            if !bg_has_error.load(Ordering::Acquire) {
+                                                set_error(msg.clone());
+                                            }
+                                            return Err(msg);
+                                        }
+                                    };
+                                    let manifest_handle = publish_installed_compaction(
+                                        &cleanup,
+                                        &inner,
+                                        &bg_block_cache,
+                                        l0_inputs,
+                                        &bg_l0_count,
+                                        &bg_sv,
+                                        Some(&bg_dead_key_sweep),
+                                    );
+                                    (cleanup, manifest_handle)
+                                };
+                                // Phase 4: sync manifest + delete old SSTs (no lock)
+                                let Some(manifest_handle) = manifest_handle else {
+                                    return Ok(false);
+                                };
+                                if let Err(e) = confirm_manifest_durable(
+                                    &manifest_handle,
+                                    &bg_manifest_poisoned,
+                                ) {
+                                    let msg = format!("manifest sync error: {e}");
+                                    latch_error(msg.clone());
+                                    return Err(msg);
+                                }
+                                LeveledCompaction::run_post_compaction_cleanup(&cleanup, &bg_path);
+                                Ok(true)
+                            };
                         let mut retry_l0 = false;
                         loop {
                             // Wait for notification
@@ -2477,20 +2609,20 @@ impl DB {
                                     loop {
                                         loop {
                                             loop {
-                                            // Phase 1: pick and claim (short lock)
-                                            let pick = {
-                                                let inner = bg_inner.lock();
-                                                let version = inner.versions.current();
-                                                let mut claimed = bg_compacting_files.lock();
-                                                if should_stop() {
-                                                    return Ok(());
-                                                }
-                                                match LeveledCompaction::pick_compaction(
-                                                    &version,
-                                                    &bg_options,
-                                                    &claimed,
-                                                ) {
-                                                    Some(task) => {
+                                                // Phase 1: pick and claim (short lock)
+                                                let pick = {
+                                                    let inner = bg_inner.lock();
+                                                    let version = inner.versions.current();
+                                                    let mut claimed = bg_compacting_files.lock();
+                                                    if should_stop() {
+                                                        return Ok(());
+                                                    }
+                                                    LeveledCompaction::pick_compaction(
+                                                        &version,
+                                                        &bg_options,
+                                                        &claimed,
+                                                    )
+                                                    .map(|task| {
                                                         let l0_inputs: Vec<u64> = if task.level == 0
                                                         {
                                                             task.input_files_level
@@ -2500,63 +2632,110 @@ impl DB {
                                                         } else {
                                                             Vec::new()
                                                         };
-                                                        let file_numbers =
-                                                            inner.versions.file_numbers.clone();
-                                                        let all_inputs: Vec<_> = task
-                                                            .input_files_level
-                                                            .iter()
-                                                            .chain(task.input_files_next.iter())
-                                                            .cloned()
-                                                            .collect();
-                                                        let is_bottom =
-                                                            LeveledCompaction::is_bottommost_level(
-                                                                &version,
-                                                                task.level,
-                                                                bg_options.num_levels,
-                                                                &all_inputs,
-                                                            );
-                                                        let claimed_numbers: Vec<u64> = all_inputs
-                                                            .iter()
-                                                            .map(|f| f.meta.number)
-                                                            .collect();
-                                                        claimed.extend(
-                                                            claimed_numbers.iter().copied(),
-                                                        );
-                                                        let active_snaps =
-                                                            bg_snapshot_list.as_sorted_vec();
-                                                        Some((
+                                                        ClaimedCompaction::claim(
+                                                            &version,
+                                                            bg_options.num_levels,
+                                                            inner.versions.file_numbers.clone(),
                                                             task,
-                                                            file_numbers,
                                                             l0_inputs,
-                                                            is_bottom,
-                                                            active_snaps,
-                                                            claimed_numbers,
-                                                        ))
-                                                    }
-                                                    None => None,
-                                                }
-                                            };
-
-                                            let Some((
-                                                task,
-                                                file_numbers,
-                                                l0_inputs,
-                                                is_bottom,
-                                                active_snaps,
-                                                claimed_numbers,
-                                            )) = pick
-                                            else {
-                                                break;
-                                            };
-                                            let installed = {
-                                                let _claim = CompactionClaim {
-                                                    claims: Arc::clone(&bg_compacting_files),
-                                                    numbers: claimed_numbers,
+                                                            &mut claimed,
+                                                            &bg_snapshot_list,
+                                                        )
+                                                    })
                                                 };
-                                                let _publish_panic =
-                                                    PublishFailStopOnPanic(Some(&publish_panic));
 
-                                                // Phase 2: I/O (no lock held)
+                                                let Some(job) = pick else {
+                                                    break;
+                                                };
+                                                // Release `CompactionClaim` before pruning: `prune_candidates`
+                                                // acquires `write_queue`, while an L0 stop-trigger write stall
+                                                // holds `write_queue` across `CompactionClaims::wait_until_empty`.
+                                                if run_claimed_job("", job)? {
+                                                    drain_and_prune_filtered();
+                                                }
+                                            }
+
+                                            // Drain read-compaction hints only after organic backlog clears.
+                                            let mut hint_installed = false;
+                                            let hints: Vec<CompactionHint> =
+                                                mem::take(&mut *bg_hints.lock());
+                                            if !hints.is_empty() {
+                                                for hint in &hints {
+                                                    if should_stop() {
+                                                        return Ok(());
+                                                    }
+                                                    // Evaluate user filter `is_noop()` outside `DB::inner`,
+                                                    // covered by the SST callback re-entrancy guard.
+                                                    let allow_trivial_move = {
+                                                        let _build = bg_builds.enter();
+                                                        bg_options
+                                                            .compaction_filter
+                                                            .as_ref()
+                                                            .is_none_or(|f| f.is_noop())
+                                                    };
+                                                    let pick = {
+                                                        let inner = bg_inner.lock();
+                                                        let version = inner.versions.current();
+                                                        let mut claimed =
+                                                            bg_compacting_files.lock();
+                                                        if should_stop() {
+                                                            return Ok(());
+                                                        }
+                                                        LeveledCompaction::pick_compaction_for_hint(
+                                                            &version,
+                                                            &bg_options,
+                                                            hint,
+                                                            &claimed,
+                                                            allow_trivial_move,
+                                                        )
+                                                        .map(|task| {
+                                                            ClaimedCompaction::claim(
+                                                                &version,
+                                                                bg_options.num_levels,
+                                                                inner.versions.file_numbers.clone(),
+                                                                task,
+                                                                Vec::new(),
+                                                                &mut claimed,
+                                                                &bg_snapshot_list,
+                                                            )
+                                                        })
+                                                    };
+
+                                                    if let Some(job) = pick
+                                                        && run_claimed_job("hint ", job)?
+                                                    {
+                                                        hint_installed = true;
+                                                        drain_and_prune_filtered();
+                                                    }
+                                                }
+                                            }
+                                            if !hint_installed {
+                                                break;
+                                            }
+                                        }
+
+                                        // A pending sweep stays queued while snapshots
+                                        // are active. Once runnable, process deeper
+                                        // levels first so removing older copies can make
+                                        // shallower copies eligible in the same pass.
+                                        while !hold_deferred_sweep {
+                                            if should_stop()
+                                                || !bg_dead_key_sweep.is_pending()
+                                                || !bg_snapshot_list.is_empty()
+                                                || !bg_dead_key_sweep.try_start()
+                                            {
+                                                break;
+                                            }
+
+                                            let mut blocked_by_snapshot = false;
+                                            let mut deferred_l0 = false;
+                                            let mut waited_for_claim = false;
+                                            for level in (0..bg_options.num_levels).rev() {
+                                                if should_stop() {
+                                                    bg_dead_key_sweep.finish(true);
+                                                    return Ok(());
+                                                }
+                                                blocked_by_snapshot |= !bg_snapshot_list.is_empty();
                                                 let ctx = CompactionContext {
                                                     db_path: &bg_path,
                                                     table_cache: Some(&bg_table_cache),
@@ -2566,372 +2745,81 @@ impl DB {
                                                     builds: &bg_builds,
                                                     rate_limiter: Some(&bg_rate_limiter),
                                                     stats: Some(&bg_stats),
-                                                    active_snapshots: &active_snaps,
+                                                    active_snapshots: &[],
                                                 };
-                                                let output =
-                                                    LeveledCompaction::execute_compaction_io(
-                                                        &ctx,
-                                                        &task,
-                                                        &file_numbers,
-                                                        is_bottom,
-                                                    )
+                                                let on_sweep_error = |e: &Error| {
+                                                    latch_error(format!(
+                                                        "dead-key sweep error at L{level}: {e}"
+                                                    ));
+                                                };
+                                                let rewrite = LevelRewrite {
+                                                    inner: &bg_inner,
+                                                    snapshots: &bg_snapshot_list,
+                                                    claims: &bg_compacting_files,
+                                                    table_cache: &bg_table_cache,
+                                                    block_cache: &bg_block_cache,
+                                                    super_version: &bg_sv,
+                                                    l0_count: &bg_l0_count,
+                                                    mode: RewriteMode::Background {
+                                                        shutdown: &shutdown,
+                                                        has_bg_error: &bg_has_error,
+                                                        manifest_poisoned: &bg_manifest_poisoned,
+                                                        on_error: &on_sweep_error,
+                                                        on_panic: &publish_panic,
+                                                    },
+                                                };
+                                                let outcome = rewrite
+                                                    .run(level, &ctx, level == 0 && retry_l0)
                                                     .map_err(|e| {
-                                                        let msg = format!("compaction error: {e}");
-                                                        latch_error(msg.clone());
-                                                        msg
-                                                    })?;
-
-                                                // Phase 3: validate and install the directory-synced outputs.
-                                                let (cleanup, manifest_handle) = {
-                                                    let mut inner = bg_inner.lock();
-                                                    let cleanup =
-                                                        match LeveledCompaction::install_compaction(
-                                                            output,
-                                                            &mut inner.versions,
-                                                            Some(&bg_table_cache),
-                                                            Some(&bg_block_cache),
-                                                            &bg_path,
-                                                            Some(&bg_stats),
-                                                            !bg_snapshot_list.is_empty(),
-                                                        ) {
-                                                            Ok(cleanup) => cleanup,
-                                                            Err(e) => {
-                                                                let msg = format!(
-                                                                    "compaction install error: {e}"
-                                                                );
-                                                                if !bg_has_error
-                                                                    .load(Ordering::Acquire)
-                                                                {
-                                                                    set_error(msg.clone());
-                                                                }
-                                                                return Err(msg);
-                                                            }
-                                                        };
-                                                    let manifest_handle =
-                                                        publish_installed_compaction(
-                                                            &cleanup,
-                                                            &inner,
-                                                            &bg_block_cache,
-                                                            l0_inputs.iter().copied(),
-                                                            &bg_l0_count,
-                                                            &bg_sv,
-                                                            Some(&bg_dead_key_sweep),
-                                                        );
-                                                    (cleanup, manifest_handle)
-                                                };
-                                                // Phase 4: sync manifest + delete old SSTs (no lock)
-                                                if let Some(manifest_handle) = manifest_handle {
-                                                    if let Err(e) = confirm_manifest_durable(
-                                                        &manifest_handle,
-                                                        &bg_manifest_poisoned,
-                                                    ) {
-                                                        let msg =
-                                                            format!("manifest sync error: {e}");
-                                                        latch_error(msg.clone());
-                                                        return Err(msg);
-                                                    }
-                                                    LeveledCompaction::run_post_compaction_cleanup(
-                                                        &cleanup, &bg_path,
-                                                    );
-                                                    true
-                                                } else {
-                                                    false
-                                                }
-                                            };
-                                            // Release `CompactionClaim` before pruning: `prune_candidates`
-                                            // acquires `write_queue`, while an L0 stop-trigger write stall
-                                            // holds `write_queue` across `CompactionClaims::wait_until_empty`.
-                                            if installed {
-                                                drain_and_prune_filtered();
-                                            }
-                                        }
-
-                                        // Drain read-compaction hints only after organic backlog clears.
-                                        let mut hint_installed = false;
-                                        let hints: Vec<CompactionHint> =
-                                            mem::take(&mut *bg_hints.lock());
-                                        if !hints.is_empty() {
-                                            for hint in &hints {
-                                                if should_stop() {
-                                                    return Ok(());
-                                                }
-                                                // Evaluate user filter `is_noop()` outside `DB::inner`,
-                                                // covered by the SST callback re-entrancy guard.
-                                                let allow_trivial_move = {
-                                                    let _build = bg_builds.enter();
-                                                    bg_options
-                                                        .compaction_filter
-                                                        .as_ref()
-                                                        .is_none_or(|f| f.is_noop())
-                                                };
-                                                let pick = {
-                                                    let inner = bg_inner.lock();
-                                                    let version = inner.versions.current();
-                                                    let mut claimed = bg_compacting_files.lock();
-                                                    if should_stop() {
-                                                        return Ok(());
-                                                    }
-                                                    LeveledCompaction::pick_compaction_for_hint(
-                                                        &version,
-                                                        &bg_options,
-                                                        hint,
-                                                        &claimed,
-                                                        allow_trivial_move,
-                                                    )
-                                                    .map(|task| {
-                                                        let file_numbers =
-                                                            inner.versions.file_numbers.clone();
-                                                        let all_inputs: Vec<_> = task
-                                                            .input_files_level
-                                                            .iter()
-                                                            .chain(task.input_files_next.iter())
-                                                            .cloned()
-                                                            .collect();
-                                                        let is_bottom =
-                                                            LeveledCompaction::is_bottommost_level(
-                                                                &version,
-                                                                task.level,
-                                                                bg_options.num_levels,
-                                                                &all_inputs,
-                                                            );
-                                                        let claimed_numbers: Vec<u64> = all_inputs
-                                                            .iter()
-                                                            .map(|f| f.meta.number)
-                                                            .collect();
-                                                        claimed.extend(
-                                                            claimed_numbers.iter().copied(),
-                                                        );
-                                                        let active_snaps =
-                                                            bg_snapshot_list.as_sorted_vec();
-                                                        (
-                                                            task,
-                                                            file_numbers,
-                                                            is_bottom,
-                                                            active_snaps,
-                                                            claimed_numbers,
+                                                        format!(
+                                                            "dead-key sweep error at L{level}: {e}"
                                                         )
-                                                    })
-                                                };
-
-                                                if let Some((
-                                                    task,
-                                                    file_numbers,
-                                                    is_bottom,
-                                                    active_snaps,
-                                                    claimed_numbers,
-                                                )) = pick
-                                                {
-                                                    let installed = {
-                                                        let _claim = CompactionClaim {
-                                                            claims: Arc::clone(
-                                                                &bg_compacting_files,
-                                                            ),
-                                                            numbers: claimed_numbers,
-                                                        };
-                                                        let _publish_panic =
-                                                            PublishFailStopOnPanic(Some(
-                                                                &publish_panic,
-                                                            ));
-                                                        let ctx = CompactionContext {
-                                                            db_path: &bg_path,
-                                                            table_cache: Some(&bg_table_cache),
-                                                            dir_sync: &bg_dir_sync,
-                                                            manifest_poisoned:
-                                                                &bg_manifest_poisoned,
-                                                            options: &bg_options,
-                                                            builds: &bg_builds,
-                                                            rate_limiter: Some(&bg_rate_limiter),
-                                                            stats: Some(&bg_stats),
-                                                            active_snapshots: &active_snaps,
-                                                        };
-                                                        let output =
-                                                            LeveledCompaction::execute_compaction_io(
-                                                                &ctx,
-                                                                &task,
-                                                                &file_numbers,
-                                                                is_bottom,
-                                                            )
-                                                            .map_err(|e| {
-                                                                let msg = format!(
-                                                                    "hint compaction error: {e}"
-                                                                );
-                                                                latch_error(msg.clone());
-                                                                msg
-                                                            })?;
-
-                                                        let (cleanup, manifest_handle) = {
-                                                            let mut inner = bg_inner.lock();
-                                                            let cleanup = match LeveledCompaction::install_compaction(
-                                                                output,
-                                                                &mut inner.versions,
-                                                                Some(&bg_table_cache),
-                                                                Some(&bg_block_cache),
-                                                                &bg_path,
-                                                                Some(&bg_stats),
-                                                                !bg_snapshot_list.is_empty(),
-                                                            ) {
-                                                                Ok(cleanup) => cleanup,
-                                                                Err(e) => {
-                                                                    let msg = format!(
-                                                                        "hint compaction install error: {e}"
-                                                                    );
-                                                                    if !bg_has_error
-                                                                        .load(Ordering::Acquire)
-                                                                    {
-                                                                        set_error(msg.clone());
-                                                                    }
-                                                                    return Err(msg);
-                                                                }
-                                                            };
-                                                            let manifest_handle =
-                                                                publish_installed_compaction(
-                                                                    &cleanup,
-                                                                    &inner,
-                                                                    &bg_block_cache,
-                                                                    std::iter::empty(),
-                                                                    &bg_l0_count,
-                                                                    &bg_sv,
-                                                                    Some(&bg_dead_key_sweep),
-                                                                );
-                                                            (cleanup, manifest_handle)
-                                                        };
-                                                        if let Some(manifest_handle) =
-                                                            manifest_handle
-                                                        {
-                                                            if let Err(e) =
-                                                                confirm_manifest_durable(
-                                                                    &manifest_handle,
-                                                                    &bg_manifest_poisoned,
-                                                                )
-                                                            {
-                                                                let msg = format!(
-                                                                    "manifest sync error: {e}"
-                                                                );
-                                                                latch_error(msg.clone());
-                                                                return Err(msg);
-                                                            }
-                                                            LeveledCompaction::run_post_compaction_cleanup(
-                                                                &cleanup, &bg_path,
-                                                            );
-                                                            true
-                                                        } else {
-                                                            false
-                                                        }
-                                                    };
-                                                    if installed {
-                                                        hint_installed = true;
-                                                        drain_and_prune_filtered();
-                                                    }
+                                                    })?;
+                                                blocked_by_snapshot |= outcome.blocked_by_snapshot;
+                                                waited_for_claim |= outcome.waited_for_claim;
+                                                if level == 0 {
+                                                    deferred_l0 = !outcome.swept;
+                                                    retry_l0 = !outcome.swept && !retry_l0;
+                                                }
+                                                blocked_by_snapshot |= !bg_snapshot_list.is_empty();
+                                            }
+                                            // Prune keys removed by this pass while the sweep is still
+                                            // `Running` / `RunningPending` (and all compaction claims
+                                            // are released) so settled registrations clear `owed`
+                                            // before `finish` and before another worker can start.
+                                            drain_and_prune_filtered();
+                                            #[cfg(test)]
+                                            if deferred_l0 {
+                                                let hook = bg_dead_key_sweep
+                                                    .before_deferred_finish
+                                                    .lock()
+                                                    .take();
+                                                if let Some(hook) = hook {
+                                                    hook();
                                                 }
                                             }
-                                        }
-                                        if !hint_installed {
-                                            break;
-                                        }
-                                    }
-
-                                    // A pending sweep stays queued while snapshots
-                                    // are active. Once runnable, process deeper
-                                    // levels first so removing older copies can make
-                                    // shallower copies eligible in the same pass.
-                                    while !hold_deferred_sweep {
-                                        if should_stop()
-                                            || !bg_dead_key_sweep.is_pending()
-                                            || !bg_snapshot_list.is_empty()
-                                            || !bg_dead_key_sweep.try_start()
-                                        {
-                                            break;
-                                        }
-
-                                        let mut blocked_by_snapshot = false;
-                                        let mut deferred_l0 = false;
-                                        let mut waited_for_claim = false;
-                                        for level in (0..bg_options.num_levels).rev() {
-                                            if should_stop() {
-                                                bg_dead_key_sweep.finish(true);
-                                                return Ok(());
-                                            }
-                                            blocked_by_snapshot |= !bg_snapshot_list.is_empty();
-                                            let ctx = CompactionContext {
-                                                db_path: &bg_path,
-                                                table_cache: Some(&bg_table_cache),
-                                                dir_sync: &bg_dir_sync,
-                                                manifest_poisoned: &bg_manifest_poisoned,
-                                                options: &bg_options,
-                                                builds: &bg_builds,
-                                                rate_limiter: Some(&bg_rate_limiter),
-                                                stats: Some(&bg_stats),
-                                                active_snapshots: &[],
-                                            };
-                                            let on_sweep_error = |e: &Error| {
-                                                latch_error(format!(
-                                                    "dead-key sweep error at L{level}: {e}"
-                                                ));
-                                            };
-                                            let rewrite = LevelRewrite {
-                                                inner: &bg_inner,
-                                                snapshots: &bg_snapshot_list,
-                                                claims: &bg_compacting_files,
-                                                table_cache: &bg_table_cache,
-                                                block_cache: &bg_block_cache,
-                                                super_version: &bg_sv,
-                                                l0_count: &bg_l0_count,
-                                                mode: RewriteMode::Background {
-                                                    shutdown: &shutdown,
-                                                    has_bg_error: &bg_has_error,
-                                                    manifest_poisoned: &bg_manifest_poisoned,
-                                                    on_error: &on_sweep_error,
-                                                    on_panic: &publish_panic,
-                                                },
-                                            };
-                                            let outcome = rewrite
-                                                .run(level, &ctx, level == 0 && retry_l0)
-                                                .map_err(|e| {
-                                                    format!("dead-key sweep error at L{level}: {e}")
-                                                })?;
-                                            blocked_by_snapshot |= outcome.blocked_by_snapshot;
-                                            waited_for_claim |= outcome.waited_for_claim;
-                                            if level == 0 {
-                                                deferred_l0 = !outcome.swept;
-                                                retry_l0 = !outcome.swept && !retry_l0;
-                                            }
-                                            blocked_by_snapshot |= !bg_snapshot_list.is_empty();
-                                        }
-                                        // Prune keys removed by this pass while the sweep is still
-                                        // `Running` / `RunningPending` (and all compaction claims
-                                        // are released) so settled registrations clear `owed`
-                                        // before `finish` and before another worker can start.
-                                        drain_and_prune_filtered();
-                                        #[cfg(test)]
-                                        if deferred_l0 {
-                                            let hook = bg_dead_key_sweep
-                                                .before_deferred_finish
-                                                .lock()
-                                                .take();
-                                            if let Some(hook) = hook {
-                                                hook();
+                                            // A claim holder may have installed output in a
+                                            // deeper level already visited by this pass.
+                                            // Revisit all levels after waiting for it.
+                                            bg_dead_key_sweep.finish(
+                                                blocked_by_snapshot
+                                                    || deferred_l0
+                                                    || waited_for_claim,
+                                            );
+                                            // Publish Pending before checking whether the
+                                            // flush is still in flight. Another worker may
+                                            // have consumed its notification while this
+                                            // sweep was Running. If it already installed,
+                                            // retry here; otherwise its install follows
+                                            // this locked check and sends a new wake.
+                                            if deferred_l0
+                                                && !bg_inner.lock().immutable_memtables.is_empty()
+                                            {
+                                                hold_deferred_sweep = true;
+                                                break;
                                             }
                                         }
-                                        // A claim holder may have installed output in a
-                                        // deeper level already visited by this pass.
-                                        // Revisit all levels after waiting for it.
-                                        bg_dead_key_sweep
-                                            .finish(blocked_by_snapshot || deferred_l0 || waited_for_claim);
-                                        // Publish Pending before checking whether the
-                                        // flush is still in flight. Another worker may
-                                        // have consumed its notification while this
-                                        // sweep was Running. If it already installed,
-                                        // retry here; otherwise its install follows
-                                        // this locked check and sends a new wake.
-                                        if deferred_l0
-                                            && !bg_inner.lock().immutable_memtables.is_empty()
-                                        {
-                                            hold_deferred_sweep = true;
-                                            break;
-                                        }
-                                    }
-                                    let more_organic_work =
-                                        !should_stop() && {
+                                        let more_organic_work = !should_stop() && {
                                             let inner = bg_inner.lock();
                                             let version = inner.versions.current();
                                             let claimed = bg_compacting_files.lock();
@@ -2942,9 +2830,9 @@ impl DB {
                                             )
                                             .is_some()
                                         };
-                                    if !more_organic_work {
-                                        break;
-                                    }
+                                        if !more_organic_work {
+                                            break;
+                                        }
                                     }
                                     Ok(())
                                 },
@@ -3632,12 +3520,7 @@ impl DB {
                             Vec::new()
                         };
                         let file_numbers = inner.versions.file_numbers.clone();
-                        let all_inputs: Vec<_> = task
-                            .input_files_level
-                            .iter()
-                            .chain(task.input_files_next.iter())
-                            .cloned()
-                            .collect();
+                        let all_inputs = task.all_inputs();
                         let is_bottom = LeveledCompaction::is_bottommost_level(
                             &version,
                             task.level,
@@ -5277,44 +5160,32 @@ impl DB {
                             .iter()
                             .map(|f| f.meta.number)
                             .collect();
-                        let file_numbers = inner.versions.file_numbers.clone();
-                        let all_inputs: Vec<_> = task
-                            .input_files_level
-                            .iter()
-                            .chain(task.input_files_next.iter())
-                            .cloned()
-                            .collect();
-                        let is_bottom = LeveledCompaction::is_bottommost_level(
+                        // `claim` captures the snapshot list under the DB
+                        // lock, consistent with the inputs just picked.
+                        let job = ClaimedCompaction::claim(
                             &version,
-                            task.level,
                             force_opts.num_levels,
-                            &all_inputs,
+                            inner.versions.file_numbers.clone(),
+                            task,
+                            l0_inputs,
+                            &mut claimed,
+                            &self.snapshot_list,
                         );
-                        let claimed_numbers: Vec<u64> =
-                            all_inputs.iter().map(|f| f.meta.number).collect();
-                        claimed.extend(claimed_numbers.iter().copied());
-                        // Capture the snapshot list under the DB lock,
-                        // consistent with the inputs just picked.
-                        let active_snaps = self.snapshot_list.as_sorted_vec();
-                        (
-                            Some((
-                                task,
-                                file_numbers,
-                                l0_inputs,
-                                is_bottom,
-                                active_snaps,
-                                claimed_numbers,
-                            )),
-                            false,
-                        )
+                        (Some(job), false)
                     }
                     // A `None` pick while L0 is non-empty means an in-flight
                     // claim holds L0 files — not that L0 is drained.
                     None => (None, version.l0_file_count() > 0),
                 }
             }; // lock released
-            let Some((task, file_numbers, l0_inputs, is_bottom, active_snaps, claimed_numbers)) =
-                pick
+            let Some(ClaimedCompaction {
+                task,
+                file_numbers,
+                l0_inputs,
+                is_bottom,
+                active_snapshots,
+                claimed_numbers,
+            }) = pick
             else {
                 if mode != L0Drain::Opportunistic && l0_blocked {
                     // Wait (without holding `inner`) for the in-flight
@@ -5350,7 +5221,7 @@ impl DB {
                 builds: &self.read.builds,
                 rate_limiter: Some(&self.rate_limiter),
                 stats: Some(&self.read.stats),
-                active_snapshots: &active_snaps,
+                active_snapshots: &active_snapshots,
             };
             let output =
                 LeveledCompaction::execute_compaction_io(&ctx, &task, &file_numbers, is_bottom)

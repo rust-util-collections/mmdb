@@ -130,7 +130,16 @@ fn all_inputs_match<'a>(
         == count
 }
 
-impl CompactionTask {}
+impl CompactionTask {
+    /// Source-level inputs followed by target-level inputs, in pick order.
+    pub(crate) fn all_inputs(&self) -> Vec<TableFile> {
+        self.input_files_level
+            .iter()
+            .chain(&self.input_files_next)
+            .cloned()
+            .collect()
+    }
+}
 
 pub struct LeveledCompaction;
 
@@ -1448,12 +1457,7 @@ impl LeveledCompaction {
         // Collect ALL range tombstones once from ALL input files.
         // These must be shared across all sub-tasks because a single range
         // tombstone can span multiple sub-compaction key ranges.
-        let all_input_files: Vec<TableFile> = task
-            .input_files_level
-            .iter()
-            .chain(task.input_files_next.iter())
-            .cloned()
-            .collect();
+        let all_input_files = task.all_inputs();
         let range_fragments = collect_range_fragments(&all_input_files).ctx()?;
 
         let pending = PendingSsts::new(ctx.db_path, file_numbers);
