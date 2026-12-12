@@ -915,13 +915,14 @@ impl TableReader {
         self.point_value_with_probe(&mut probe, 0, fill_cache, fill_cache)
     }
 
-    pub(crate) fn point_value_with_probe<V: PointValue>(
+    #[inline]
+    fn resolve_point_data_block(
         &self,
         probe: &mut PointProbe<'_>,
-        covering_tombstone_seq: SequenceNumber,
-        fill_cache: bool,
         fill_index_cache: bool,
-    ) -> Result<Option<(Option<V>, SequenceNumber)>> {
+        first_key_buf: &mut IndexBound,
+        sep_buf: &mut IndexBound,
+    ) -> Result<Option<(BlockHandle, u64)>> {
         #[cfg(feature = "test-utils")]
         POINT_TABLE_PROBES.with(|count| count.set(count.get() + 1));
         if let Some(ref filter) = self.filter_data
@@ -929,19 +930,10 @@ impl TableReader {
         {
             return Ok(None);
         }
-        let user_key = probe.user_key;
         let seek_key = probe.seek_key();
         let part = self.point_partition(seek_key);
-        let mut first_key_buf = IndexBound::Empty;
-        let mut sep_buf = IndexBound::Empty;
         let Some((handle, idx)) = self
-            .lookup_point_index_entry(
-                part,
-                seek_key,
-                fill_index_cache,
-                &mut first_key_buf,
-                &mut sep_buf,
-            )
+            .lookup_point_index_entry(part, seek_key, fill_index_cache, first_key_buf, sep_buf)
             .ctx()?
         else {
             return Ok(None);
@@ -949,6 +941,29 @@ impl TableReader {
         let slot_tag = u32::try_from(part)
             .ok()
             .map_or(0, |p| (1u64 << 63) | (u64::from(p) << 32) | u64::from(idx));
+        Ok(Some((handle, slot_tag)))
+    }
+
+    pub(crate) fn point_value_with_probe<V: PointValue>(
+        &self,
+        probe: &mut PointProbe<'_>,
+        covering_tombstone_seq: SequenceNumber,
+        fill_cache: bool,
+        fill_index_cache: bool,
+    ) -> Result<Option<(Option<V>, SequenceNumber)>> {
+        let mut first_key_buf = IndexBound::Empty;
+        let mut sep_buf = IndexBound::Empty;
+        let Some((handle, slot_tag)) = self.resolve_point_data_block(
+            probe,
+            fill_index_cache,
+            &mut first_key_buf,
+            &mut sep_buf,
+        )?
+        else {
+            return Ok(None);
+        };
+        let user_key = probe.user_key;
+        let seek_key = probe.seek_key();
         self.point_in_data_block(
             (handle, first_key_buf.as_slice()),
             sep_buf.as_slice(),
@@ -966,33 +981,19 @@ impl TableReader {
         fill_index_cache: bool,
         on_hit: impl FnOnce(Option<&[u8]>, SequenceNumber) -> R,
     ) -> Result<ControlFlow<R>> {
-        #[cfg(feature = "test-utils")]
-        POINT_TABLE_PROBES.with(|count| count.set(count.get() + 1));
-        if let Some(ref filter) = self.filter_data
-            && !filter.may_match_hash(probe.bloom_hash())
-        {
-            return Ok(ControlFlow::Continue(()));
-        }
-        let user_key = probe.user_key;
-        let seek_key = probe.seek_key();
-        let part = self.point_partition(seek_key);
         let mut first_key_buf = IndexBound::Empty;
         let mut sep_buf = IndexBound::Empty;
-        let Some((handle, idx)) = self
-            .lookup_point_index_entry(
-                part,
-                seek_key,
-                fill_index_cache,
-                &mut first_key_buf,
-                &mut sep_buf,
-            )
-            .ctx()?
+        let Some((handle, slot_tag)) = self.resolve_point_data_block(
+            probe,
+            fill_index_cache,
+            &mut first_key_buf,
+            &mut sep_buf,
+        )?
         else {
             return Ok(ControlFlow::Continue(()));
         };
-        let slot_tag = u32::try_from(part)
-            .ok()
-            .map_or(0, |p| (1u64 << 63) | (u64::from(p) << 32) | u64::from(idx));
+        let user_key = probe.user_key;
+        let seek_key = probe.seek_key();
         if let Some(res) = self.point_in_cached_or_admitted_data_block::<PinnedSlice>(
             (&handle, first_key_buf.as_slice()),
             sep_buf.as_slice(),
@@ -1290,16 +1291,16 @@ impl TableReader {
         None
     }
 
-    fn point_in_uncached_data_block<V: PointValue>(
+    fn with_uncached_point_block<T>(
         &self,
-        handle: &BlockHandle,
-        first_key: &[u8],
-        sep: &[u8],
-        user_key: &[u8],
-        seek_key: &[u8],
-        covering_tombstone_seq: SequenceNumber,
-    ) -> Result<Option<(Option<V>, SequenceNumber)>> {
-        let run = |raw_buf: &mut Vec<u8>| -> Result<Option<(Option<V>, SequenceNumber)>> {
+        indexed: (&BlockHandle, &[u8], &[u8]),
+        probe: (&[u8], &[u8]),
+        f: impl FnOnce(&mut Vec<u8>, Option<ColdLocateMatch>) -> Result<T>,
+    ) -> Result<T> {
+        let (handle, first_key, sep) = indexed;
+        let (user_key, seek_key) = probe;
+        let mut f = Some(f);
+        let mut run = |raw_buf: &mut Vec<u8>| -> Result<T> {
             let scratch = ScratchCapGuard(raw_buf);
             let codec = Self::read_block_raw_and_verify(&self.file, handle, scratch.0).ctx()?;
             let mut decompressed;
@@ -1321,13 +1322,8 @@ impl TableReader {
                 seek_key,
             )
             .ctx()?;
-            Self::project_cold_match(located, covering_tombstone_seq, |range| {
-                // A large value may consume its disposable block. Bound the
-                // retained overhead even when a Vec has spare capacity.
-                let transfer = range.len() > COLD_SCRATCH_MAX_CAP
-                    && bytes.capacity() - range.len() <= COLD_SCRATCH_MAX_CAP;
-                V::project_uncached(bytes, range, transfer)
-            })
+            f.take()
+                .expect("uncached point block callback invoked once")(bytes, located)
         };
 
         COLD_BLOCK_SCRATCH
@@ -1344,68 +1340,45 @@ impl TableReader {
             })
     }
 
+    fn point_in_uncached_data_block<V: PointValue>(
+        &self,
+        handle: &BlockHandle,
+        first_key: &[u8],
+        sep: &[u8],
+        user_key: &[u8],
+        seek_key: &[u8],
+        covering_tombstone_seq: SequenceNumber,
+    ) -> Result<Option<(Option<V>, SequenceNumber)>> {
+        self.with_uncached_point_block(
+            (handle, first_key, sep),
+            (user_key, seek_key),
+            |bytes, located| {
+                Self::project_cold_match(located, covering_tombstone_seq, |range| {
+                    // A large value may consume its disposable block. Bound the
+                    // retained overhead even when a Vec has spare capacity.
+                    let transfer = range.len() > COLD_SCRATCH_MAX_CAP
+                        && bytes.capacity() - range.len() <= COLD_SCRATCH_MAX_CAP;
+                    V::project_uncached(bytes, range, transfer)
+                })
+            },
+        )
+    }
+
     fn visit_uncached_data_block<R>(
         &self,
         indexed: (&BlockHandle, &[u8], &[u8]),
         probe: (&[u8], &[u8], SequenceNumber),
         on_hit: impl FnOnce(Option<&[u8]>, SequenceNumber) -> R,
     ) -> Result<ControlFlow<R>> {
-        let (handle, first_key, sep) = indexed;
         let (user_key, seek_key, covering_tombstone_seq) = probe;
-        let mut on_hit = Some(on_hit);
-        let mut run = |raw_buf: &mut Vec<u8>| -> Result<ControlFlow<R>> {
-            let scratch = ScratchCapGuard(raw_buf);
-            let codec = Self::read_block_raw_and_verify(&self.file, handle, scratch.0).ctx()?;
-            let decompressed;
-            let bytes: &[u8] = match codec {
-                CompressionType::None => scratch.0.as_slice(),
-                _ => {
-                    decompressed = Self::decompress_block_slice(codec, scratch.0).ctx()?;
-                    decompressed.as_slice()
-                }
-            };
-            let (restart_offset, num_restarts) = validate_block_restarts(bytes).ctx()?;
-            let Some(matched) = validate_point_block_bytes_and_locate(
-                bytes,
-                restart_offset,
-                num_restarts,
-                first_key,
-                sep,
-                user_key,
-                seek_key,
-            )
-            .ctx()?
+        self.with_uncached_point_block(indexed, (user_key, seek_key), |bytes, located| {
+            let Some((value, seq)) =
+                Self::project_cold_match(located, covering_tombstone_seq, |range| &bytes[range])?
             else {
                 return Ok(ControlFlow::Continue(()));
             };
-            let cb = on_hit.take().expect("visitor invoked at most once");
-            match matched.value_type {
-                ValueType::Value if covering_tombstone_seq <= matched.entry_seq => {
-                    let slice =
-                        &bytes[matched.value_start..matched.value_start + matched.value_len];
-                    Ok(ControlFlow::Break(cb(Some(slice), matched.entry_seq)))
-                }
-                ValueType::Value | ValueType::Deletion => {
-                    Ok(ControlFlow::Break(cb(None, matched.entry_seq)))
-                }
-                ValueType::RangeDeletion => {
-                    Err(Error::corruption("range deletion in point data block"))
-                }
-            }
-        };
-
-        COLD_BLOCK_SCRATCH
-            .try_with(|cell| match cell.try_borrow_mut() {
-                Ok(mut scratch) => run(&mut scratch),
-                Err(_) => {
-                    let mut fallback = Vec::new();
-                    run(&mut fallback)
-                }
-            })
-            .unwrap_or_else(|_| {
-                let mut fallback = Vec::new();
-                run(&mut fallback)
-            })
+            Ok(ControlFlow::Break(on_hit(value, seq)))
+        })
     }
 
     pub(crate) fn grouped_point_value(
@@ -1473,32 +1446,17 @@ impl TableReader {
             Some(value) => {
                 let (uk, entry_seq, vt) = decode_internal_key(&encoded_ikey).ctx()?;
                 if uk == user_key {
-                    return Ok(Some((
-                        match vt {
-                            ValueType::Value => {
-                                if covering_tombstone_seq > entry_seq {
-                                    None
-                                } else {
-                                    Some(V::project(value, || {
-                                        PinnedSlice::from_block(
-                                            block.data_arc().clone(),
-                                            (value.as_ptr() as usize
-                                                - block.data().as_ptr() as usize)
-                                                as u32,
-                                            value.len() as u32,
-                                        )
-                                    }))
-                                }
-                            }
-                            ValueType::Deletion => None,
-                            ValueType::RangeDeletion => {
-                                return Err(Error::corruption(
-                                    "range deletion in point data block",
-                                ));
-                            }
-                        },
-                        entry_seq,
-                    )));
+                    let value_start = value.as_ptr() as usize - block.data().as_ptr() as usize;
+                    return Self::project_cached_match(
+                        block,
+                        Some(ColdLocateMatch {
+                            value_start,
+                            value_len: value.len(),
+                            entry_seq,
+                            value_type: vt,
+                        }),
+                        covering_tombstone_seq,
+                    );
                 }
                 Ok(None)
             }
@@ -1520,13 +1478,12 @@ impl TableReader {
         self.covering_sequence(user_key, read_seq, true)
     }
 
-    fn validate_range_leaf(part: &RangePartition, block: &Block) -> Result<()> {
+    fn for_each_range_leaf_interval(
+        block: &Block,
+        end: &mut SmallVec<[u8; 128]>,
+        mut visit: impl FnMut(&[u8], &[u8], &[[u8; 8]]) -> Result<()>,
+    ) -> Result<()> {
         let data_end = block.data_end_offset();
-        if data_end == 0 || block.num_restarts() == 0 {
-            return Err(Error::corruption("empty SST range leaf"));
-        }
-        let mut prev_end = SmallVec::<[u8; 128]>::from_slice(part.begin.as_slice());
-        let mut end = SmallVec::<[u8; 128]>::new();
         let mut offset = 0usize;
         let mut next_restart = 1u32;
         let mut seg_end = if block.num_restarts() > 1 {
@@ -1534,7 +1491,7 @@ impl TableReader {
         } else {
             data_end
         };
-        let mut first_entry = true;
+        end.clear();
         while offset < data_end {
             if offset == seg_end {
                 end.clear();
@@ -1546,20 +1503,31 @@ impl TableReader {
                     data_end
                 };
             }
-            let (vs, vl, next_off) =
-                decode_entry_reuse(&block.data()[..seg_end], offset, &mut end)?;
-            let v = &block.data()[vs..vs + vl];
-            let (begin, seqs) = decode_interval(v)?;
+            let (vs, vl, next_off) = decode_entry_reuse(&block.data()[..seg_end], offset, end)?;
+            let (begin, seqs) = decode_interval(&block.data()[vs..vs + vl])?;
+            visit(begin, end.as_slice(), seqs.as_chunks::<8>().0)?;
+            offset = next_off;
+        }
+        Ok(())
+    }
+
+    fn validate_range_leaf(part: &RangePartition, block: &Block) -> Result<()> {
+        if block.data_end_offset() == 0 || block.num_restarts() == 0 {
+            return Err(Error::corruption("empty SST range leaf"));
+        }
+        let mut prev_end = SmallVec::<[u8; 128]>::from_slice(part.begin.as_slice());
+        let mut end = SmallVec::<[u8; 128]>::new();
+        let mut first_entry = true;
+        Self::for_each_range_leaf_interval(block, &mut end, |begin, end_key, stripes| {
             if first_entry {
                 if begin != part.begin.as_slice() {
                     return Err(Error::corruption("incorrect range partition begin"));
                 }
                 first_entry = false;
             }
-            if begin < prev_end.as_slice() || begin >= end.as_slice() {
+            if begin < prev_end.as_slice() || begin >= end_key {
                 return Err(Error::corruption("overlapping range intervals"));
             }
-            let stripes = seqs.as_chunks::<8>().0;
             if u64::from_le_bytes(stripes[0]) == 0
                 || u64::from_le_bytes(*stripes.last().unwrap()) > MAX_SEQUENCE_NUMBER
                 || stripes
@@ -1571,9 +1539,9 @@ impl TableReader {
                 ));
             }
             prev_end.clear();
-            prev_end.extend_from_slice(&end);
-            offset = next_off;
-        }
+            prev_end.extend_from_slice(end_key);
+            Ok(())
+        })?;
         if first_entry || prev_end.as_slice() != part.end.as_slice() {
             return Err(Error::corruption("incorrect range partition end"));
         }
@@ -1930,35 +1898,12 @@ impl TableReader {
                 break;
             }
             let block = self.range_leaf_block(part, fill_cache)?;
-            let data_end = block.data_end_offset();
-            let mut offset = 0usize;
-            let mut next_restart = 1u32;
-            let mut seg_end = if block.num_restarts() > 1 {
-                block.restart_point(1) as usize
-            } else {
-                data_end
-            };
-            end.clear();
-            while offset < data_end {
-                if offset == seg_end {
-                    end.clear();
-                    let r = next_restart;
-                    next_restart = r + 1;
-                    seg_end = if r + 1 < block.num_restarts() {
-                        block.restart_point(r + 1) as usize
-                    } else {
-                        data_end
-                    };
+            Self::for_each_range_leaf_interval(&block, &mut end, |begin, end_key, stripes| {
+                if tombstone_overlaps_bounds(begin, end_key, lower, upper) {
+                    visit(begin, end_key, stripes);
                 }
-                let (vs, vl, next_off) =
-                    decode_entry_reuse(&block.data()[..seg_end], offset, &mut end)?;
-                let (begin, seqs) = decode_interval(&block.data()[vs..vs + vl])?;
-                let stripes = seqs.as_chunks::<8>().0;
-                if tombstone_overlaps_bounds(begin, &end, lower, upper) {
-                    visit(begin, &end, stripes);
-                }
-                offset = next_off;
-            }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -2378,13 +2323,7 @@ impl TableReader {
             }
             match entry.validated_ref() {
                 Some((block, ValidatedKind::DataOrdered)) => {
-                    let (k0, _, _) = block.decode_restart_entry(0)?;
-                    let (kl, _, _) = block.decode_restart_entry(block.num_restarts() - 1)?;
-                    if k0 != first_key || compare_internal_key(kl, sep).is_gt() {
-                        return Err(Error::corruption(
-                            "SST data block disagrees with index bounds",
-                        ));
-                    }
+                    Self::verify_ordered_bounds(&entry, block, first_key, sep, 0)?;
                     return Ok(block.clone());
                 }
                 Some((block, ValidatedKind::Data)) => {
