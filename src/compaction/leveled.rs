@@ -822,29 +822,21 @@ fn execute_sub_compaction_io(
                 && let Some(ref filter) = ctx.options.compaction_filter
                 && vt == ValueType::Value
             {
-                match filter.filter(params.target_level, user_key, final_value.as_slice()) {
-                    CompactionFilterDecision::Keep => {}
-                    CompactionFilterDecision::Remove => {
-                        let key_bottommost = params.is_bottommost
-                            || !key_exists_in_disjoint_levels(
-                                params.deeper_disjoint_levels.unwrap(),
-                                user_key,
-                            )?;
-                        if key_bottommost {
-                            filter_mutated = true;
-                            continue;
-                        }
-                    }
-                    CompactionFilterDecision::ChangeValue(new_val) => {
-                        let key_bottommost = params.is_bottommost
-                            || !key_exists_in_disjoint_levels(
-                                params.deeper_disjoint_levels.unwrap(),
-                                user_key,
-                            )?;
-                        if key_bottommost {
-                            filter_mutated = true;
+                let decision = filter.filter(params.target_level, user_key, final_value.as_slice());
+                if !matches!(decision, CompactionFilterDecision::Keep)
+                    && (params.is_bottommost
+                        || !key_exists_in_disjoint_levels(
+                            params.deeper_disjoint_levels.unwrap(),
+                            user_key,
+                        )?)
+                {
+                    filter_mutated = true;
+                    match decision {
+                        CompactionFilterDecision::Remove => continue,
+                        CompactionFilterDecision::ChangeValue(new_val) => {
                             *final_value = LazyValue::Inline(new_val);
                         }
+                        CompactionFilterDecision::Keep => unreachable!(),
                     }
                 }
             }
@@ -956,17 +948,39 @@ fn execute_sub_compaction_io(
     })
 }
 
+fn range_deletion_indices(files: &[TableFile]) -> Vec<usize> {
+    files
+        .iter()
+        .enumerate()
+        .filter_map(|(i, tf)| tf.meta.has_range_deletions.then_some(i))
+        .collect()
+}
+
 impl LeveledCompaction {
-    fn level_over_budget(version: &Version, options: &DbOptions, level: usize) -> bool {
+    fn level_budget_score(version: &Version, options: &DbOptions, level: usize) -> Option<f64> {
         let files = version.level_files(level);
         if files.is_empty() {
-            return false;
+            return None;
         }
         let size: u64 = files
             .iter()
             .map(|file| file.meta.file_size)
             .fold(0, u64::saturating_add);
-        size > 0 && size > Self::max_bytes_for_level(options, level)
+        if size == 0 {
+            return None;
+        }
+        let max_bytes = Self::max_bytes_for_level(options, level);
+        (size > max_bytes).then(|| {
+            if max_bytes == 0 {
+                f64::INFINITY
+            } else {
+                size as f64 / max_bytes as f64
+            }
+        })
+    }
+
+    fn level_over_budget(version: &Version, options: &DbOptions, level: usize) -> bool {
+        Self::level_budget_score(version, options, level).is_some()
     }
 
     /// Informational backlog test without scheduling work or opening input blocks.
@@ -1006,24 +1020,7 @@ impl LeveledCompaction {
 
         let mut candidates: smallvec::SmallVec<[(f64, usize); 8]> = smallvec::SmallVec::new();
         for level in 1..version.num_levels.saturating_sub(1) {
-            let files = version.level_files(level);
-            if files.is_empty() {
-                continue;
-            }
-            let size: u64 = files
-                .iter()
-                .map(|file| file.meta.file_size)
-                .fold(0, u64::saturating_add);
-            if size == 0 {
-                continue;
-            }
-            let max_bytes = Self::max_bytes_for_level(options, level);
-            if size > max_bytes {
-                let score = if max_bytes == 0 {
-                    f64::INFINITY
-                } else {
-                    size as f64 / max_bytes as f64
-                };
+            if let Some(score) = Self::level_budget_score(version, options, level) {
                 candidates.push((score, level));
             }
         }
@@ -1070,11 +1067,7 @@ impl LeveledCompaction {
         // pick repeats. Close L1 over point and tombstone extents, matching
         // `pick_level_compaction` and `pick_compaction_for_range`.
         let l1_files = version.level_files(1);
-        let l1_range_indices: Vec<usize> = l1_files
-            .iter()
-            .enumerate()
-            .filter_map(|(i, tf)| tf.meta.has_range_deletions.then_some(i))
-            .collect();
+        let l1_range_indices = range_deletion_indices(l1_files);
         let input_l1 = overlapping_files_in_disjoint_level(l1_files, &l1_range_indices, &input_l0);
         if input_l1
             .iter()
@@ -1121,16 +1114,8 @@ impl LeveledCompaction {
         } else {
             &[]
         };
-        let src_range_indices: Vec<usize> = files
-            .iter()
-            .enumerate()
-            .filter_map(|(i, tf)| tf.meta.has_range_deletions.then_some(i))
-            .collect();
-        let next_range_indices: Vec<usize> = next_files
-            .iter()
-            .enumerate()
-            .filter_map(|(i, tf)| tf.meta.has_range_deletions.then_some(i))
-            .collect();
+        let src_range_indices = range_deletion_indices(files);
+        let next_range_indices = range_deletion_indices(next_files);
         let mut evaluated_multi: HashSet<u64> = HashSet::new();
         let mut best: Option<LevelCandidate> = None;
 
@@ -1235,40 +1220,8 @@ impl LeveledCompaction {
         if range_is_empty(begin, end) {
             return None;
         }
-        // Check L0 first: collect L0 files overlapping the range
-        let l0_files = version.level_files(0);
-        let mut input_l0: Vec<TableFile> = Vec::new();
-        for tf in l0_files {
-            if file_overlaps_compact_bounds(tf, begin, end) {
-                input_l0.push(tf.clone());
-            }
-        }
-
-        if !input_l0.is_empty() {
-            // A range tombstone's end key is not represented by the file's
-            // smallest/largest metadata, so the bounds filter above can pick
-            // a tombstone whose real reach extends past [begin, end) without
-            // pulling in a same-level sibling that holds a point covered
-            // only by that wider reach. Close the source level transitively
-            // over real point and tombstone extents — same as
-            // `pick_level_compaction` — before deriving the target-level
-            // inputs. Otherwise a lone selected tombstone can trivial-move
-            // to L1 while the point it covers stays behind at L0, and
-            // level-aware tombstone lookups (which only let a tombstone
-            // cover keys at its own level or deeper) resurrect it.
-            input_l0 = overlapping_files_for_inputs(l0_files, &input_l0);
-            let input_l1 = overlapping_files_for_inputs(version.level_files(1), &input_l0);
-            return Some(CompactionTask {
-                level: 0,
-                target_level: 1,
-                input_files_level: input_l0,
-                input_files_next: input_l1,
-                deeper_disjoint_levels: None,
-            });
-        }
-
-        // Check L1..num_levels-1 cross-level compactions
-        for level in 1..version.num_levels - 1 {
+        // Check L0..num_levels-1 cross-level compactions in order.
+        for level in 0..version.num_levels - 1 {
             let files = version.level_files(level);
             let mut input_level: Vec<TableFile> = Vec::new();
             for tf in files {
@@ -1278,9 +1231,17 @@ impl LeveledCompaction {
             }
 
             if !input_level.is_empty() {
-                // Same source-level closure as L0 above: a selected file's
-                // tombstone reach can cover a same-level sibling's point
-                // that the bounds filter alone would leave behind.
+                // A range tombstone's end key is not represented by the file's
+                // smallest/largest metadata, so the bounds filter above can pick
+                // a tombstone whose real reach extends past [begin, end) without
+                // pulling in a same-level sibling that holds a point covered
+                // only by that wider reach. Close the source level transitively
+                // over real point and tombstone extents — same as
+                // `pick_level_compaction` — before deriving the target-level
+                // inputs. Otherwise a lone selected tombstone can trivial-move
+                // deeper while the point it covers stays behind, and
+                // level-aware tombstone lookups (which only let a tombstone
+                // cover keys at its own level or deeper) resurrect it.
                 input_level = overlapping_files_for_inputs(files, &input_level);
                 let next_level = level + 1;
                 let input_next =
