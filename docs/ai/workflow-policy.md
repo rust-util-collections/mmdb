@@ -139,10 +139,15 @@ One independent issue, root cause, or behavior change → one commit:
 - Create new local commits. Do not amend, rebase, rewrite history, push, or
   open a PR unless the user explicitly requests it. Create local version tags
   only during [version finalization](commit-protocol.md#version-and-tag).
-- Never commit a `docs/audit.md` inventory ahead of fixing the defects in the
-  same run. Remove pre-existing `Open` entries inside their fix commit; put
-  remaining registry-only dispositions (`Won't Fix`, `Rejected`, unresolved
-  `Open`, stale-entry cleanup) in one separate commit after code fixes.
+- Commit each validated root-cause fix, documentation topic, or deduplication
+  cluster **immediately as work progresses** rather than accumulating edits
+  across multiple issues or categories in the working tree to classify at the
+  end.
+- Never commit a `docs/audit.md` inventory ahead of fixing actionable defects
+  in the same category. Remove pre-existing `Open` entries inside their fix
+  commit; commit any remaining registry-only dispositions (`Won't Fix`,
+  `Rejected`, stale-entry cleanup) for the finished category in a separate
+  documentation commit before entering the next category.
 
 ## 4. Validation and failure
 

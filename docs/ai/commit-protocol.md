@@ -1,8 +1,9 @@
 # Atomic Commit Protocol
 
-Validation, staging, and local commit rules for `$x-commit`, `$x-fix`, and
-`$x-overhaul`. Crate version finalization, including the local Git tag, applies
-only to `$x-overhaul`. Use alongside `workflow-policy.md`.
+Validation, staging, and immediate incremental local commit rules for
+`$x-commit`, `$x-fix`, `$x-overhaul`, `$x-tidy-docs`, and `$x-tidy-code`.
+Crate version finalization, including the local Git tag, applies only to
+`$x-overhaul`. Use alongside `workflow-policy.md`.
 
 ## Invocation ledger
 

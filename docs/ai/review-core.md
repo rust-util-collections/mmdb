@@ -87,15 +87,25 @@ measure the caller's workload.
 
 ## 2. Review priority (effort allocation, not automatic severity)
 
-| Class | Focus | Default |
-|-------|-------|---------|
-| Concurrency / `unsafe` | Stacked/Tree Borrows provenance, atomics, lock order, `FlushQueue` / `MaintenanceState` / worker lifecycle | CRITICAL |
-| Durability | `DurabilityMode` + `WalFence`, `DirSynced`, MANIFEST `DBHeader`/sync, multi-WAL recovery, CRC32 framing | HIGH |
-| Control / resources | open/read-only/close paths, `PendingSsts`, `SnapshotLease` (`Weak<ReadState>`), cache/FD cleanup | HIGH |
-| API / semantics | `src/lib.rs` exports, `DbOptions` builders/defaults, MVCC & `[lower, upper)` bounds, `step_next`/`step_prev` | HIGH |
-| Error handling | fail-stop latches (`VersionSet::poisoned`, `ReadState::has_bg_error`, `FlushQueue::fail`), typed `ErrorKind` (`Busy`, `Background`, `Corruption`, `ReadOnly`, `DbClosed`) | MEDIUM |
-| Performance | quantified hot/warm-path allocations, lock hold across I/O, extra partition leaf reads | context |
-| Tests / docs / build | regression coverage, doc-code alignment, CI/gate parity | LOW unless broken |
+Walk vertical review categories in the order below so non-security categories
+complete end-to-end (with immediate per-unit commits in `$x-overhaul` /
+`$x-fix` or incremental `docs/audit.md` updates in `$x-review`) before any
+security-related category begins. Within the trailing security categories, keep
+more directly adversarial topics closest to the very end. The *Default* column
+guides reading effort and typical impact—not automatic severity or execution
+order ahead of earlier categories.
+
+| Order & Category | Focus | Default |
+|---|---|---|
+| 1. Docs / contracts / metadata | public docs, rustdoc, skill metadata, doc-code alignment | LOW unless broken |
+| 2. API / core semantics | `src/lib.rs` exports, `DbOptions` builders/defaults, MVCC & `[lower, upper)` bounds, `step_next`/`step_prev`, placeholders | HIGH |
+| 3. Durability / recovery | `DurabilityMode` + `WalFence`, `DirSynced`, MANIFEST `DBHeader`/sync, multi-WAL recovery, reopen/format compatibility | HIGH |
+| 4. Error handling / resources | fail-stop latches (`VersionSet::poisoned`, `ReadState::has_bg_error`, `FlushQueue::fail`), typed `ErrorKind`, open/read-only/close cleanup, `PendingSsts`, `SnapshotLease`, cache/FD bounds | HIGH |
+| 5. Concurrency / ordering | lock order, atomics, `FlushQueue` / `MaintenanceState` / worker lifecycle, `SuperVersion` read barriers | CRITICAL |
+| 6. Performance / tests / build | quantified hot/warm-path allocations, lock hold across I/O, extra partition leaf reads, regression coverage, CI/gate parity | context / LOW |
+| 7. Security I — Memory & aliasing safety (`unsafe`) | Stacked/Tree Borrows provenance, raw pointers, arena/skiplist `unsafe`, FFI wrappers, `// SAFETY:` preconditions | CRITICAL |
+| 8. Security II — Data storage & decoding safety | CRC32 framing, truncated/corrupted SST/WAL/MANIFEST records, integer/length/offset overflow & narrowing, bounded allocation | HIGH |
+| 9. Security III — Filesystem & boundary safety (last) | non-regular/symlink/FIFO WAL or DB path checks, `LOCK` file boundaries, environment/process isolation if applicable | HIGH |
 
 ## 3. Evidence
 

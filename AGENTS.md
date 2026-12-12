@@ -77,12 +77,12 @@ Invocation arguments are plain prompt text; run the selected skill's preflight
 commands explicitly. Each skill's `agents/openai.yaml` preserves explicit-only
 selection with `allow_implicit_invocation: false`.
 
-- [`$x-tidy-docs`](.agents/skills/x-tidy-docs/SKILL.md) — tidy all project documentation or the specified paths in the working tree
-- [`$x-review`](.agents/skills/x-review/SKILL.md) — review a scope (default: latest commit), report findings in the response, and reconcile `docs/audit.md`, reporting its decisions
-- [`$x-fix`](.agents/skills/x-fix/SKILL.md) — resolve Open findings, one validated commit each
-- [`$x-commit`](.agents/skills/x-commit/SKILL.md) — review and commit the selected changes
-- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — review, repair and locally commit one scope (default: latest commit).
-- [`$x-tidy-code`](.agents/skills/x-tidy-code/SKILL.md) — merge duplicated and redundant code into its owner without changing behavior; no commit
+- [`$x-tidy-docs`](.agents/skills/x-tidy-docs/SKILL.md) — tidy all project documentation or the specified paths vertically by owning topic, committing each validated unit locally (versions unchanged)
+- [`$x-review`](.agents/skills/x-review/SKILL.md) — review a scope vertically by objective category (security last), incrementally reconcile `docs/audit.md` after each category, and report findings and decisions
+- [`$x-fix`](.agents/skills/x-fix/SKILL.md) — resolve Open findings vertically by category (security last), one immediate validated local commit per root cause
+- [`$x-commit`](.agents/skills/x-commit/SKILL.md) — review, validate, and commit selected changes incrementally, one root-cause unit at a time
+- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — vertically review, repair, and incrementally commit one scope by objective category (security last; default: latest commit)
+- [`$x-tidy-code`](.agents/skills/x-tidy-code/SKILL.md) — merge duplicated and redundant code into its owner cluster by cluster without changing behavior, committing each validated cluster locally (versions unchanged)
 
 The [MMDB skill rules](.agents/skill-rules/) link the storage, validation and release contracts.
 

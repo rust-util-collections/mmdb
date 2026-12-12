@@ -65,6 +65,11 @@ rather than `unsafe`.
 
 ## Review priority
 
+Run this audit during the trailing **Security I — Memory & Aliasing Safety**
+category (after non-security functional, durability, error/resource,
+concurrency, and performance/test categories finish), inspecting files in the
+priority order below:
+
 | File | Priority | Focus |
 |------|----------|-------|
 | `src/memtable/skiplist_impl.rs` | CRITICAL | Checked `Layout`, `Slab` provenance, dedicated-slab cursor safety, `Release`/`Acquire` tower splice |

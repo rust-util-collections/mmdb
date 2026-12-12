@@ -8,9 +8,15 @@ once for qualifying shipped library changes.
 ## Establish the baseline
 
 For `all`, run the final repository gate before the first edit and record
-existing failures. Reuse that run if the state stays identical. Order the
-tracked coverage ledger by the review guide's priority classes and, within
-each class, recent fix history. Preserve disjoint coverage for large files.
+existing failures. Reuse that run if the state stays identical. Walk the
+vertical review objective categories sequentially (non-security storage,
+documentation, API, durability, error/resource, concurrency, and performance/
+test categories first; security-related categories—`unsafe` memory/provenance
+soundness, untrusted on-disk decoding/bounds safety, and filesystem/lock
+boundary safety—strictly last in ascending adversarial order). Within each
+category, prioritize recent fix history, preserve disjoint read-only coverage
+for large files, and commit each verified root-cause repair immediately before
+moving to the next finding or category.
 
 ## Verify historical commit claims
 
