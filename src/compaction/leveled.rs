@@ -589,6 +589,36 @@ fn collect_range_fragments(files: &[TableFile]) -> Result<Vec<RangeFragment>> {
     Ok(tombstones)
 }
 
+/// Finish one sub-compaction output table, then record its write bytes,
+/// range-tombstone extents, and metadata at `target_level`.
+fn finish_output_table(
+    builder: TableBuilder,
+    number: u64,
+    target_level: usize,
+    stats: Option<&Arc<DbStats>>,
+    new_files: &mut Vec<(u32, FileMetaData)>,
+    output_tombstones: &mut OutputTombstones,
+) -> Result<()> {
+    let result = builder.finish().ctx()?;
+    if let Some(s) = stats {
+        s.record_compaction_bytes(result.file_size);
+    }
+    if result.has_range_deletions {
+        output_tombstones.insert(number, result.range_tombstones);
+    }
+    new_files.push((
+        target_level as u32,
+        FileMetaData {
+            number,
+            file_size: result.file_size,
+            smallest_key: result.smallest_key.unwrap_or_default(),
+            largest_key: result.largest_key.unwrap_or_default(),
+            has_range_deletions: result.has_range_deletions,
+        },
+    ));
+    Ok(())
+}
+
 /// Execute a single sub-compaction covering [lower_bound, upper_bound).
 /// File numbers are allocated from a shared atomic counter to avoid collisions.
 /// Range deletions are shared across sub-tasks, clipped to the owned interval
@@ -829,23 +859,14 @@ fn execute_sub_compaction_io(
         if pending_cut && builder.is_some() && user_key != current_file_user_key.as_slice() {
             let mut previous = builder.take().unwrap();
             carry = previous.clip_at(user_key);
-            let result = previous.finish().ctx()?;
-            if let Some(s) = ctx.stats {
-                s.record_compaction_bytes(result.file_size);
-            }
-            if result.has_range_deletions {
-                output_tombstones.insert(current_file_number, result.range_tombstones);
-            }
-            new_files.push((
-                params.target_level as u32,
-                FileMetaData {
-                    number: current_file_number,
-                    file_size: result.file_size,
-                    smallest_key: result.smallest_key.unwrap_or_default(),
-                    largest_key: result.largest_key.unwrap_or_default(),
-                    has_range_deletions: result.has_range_deletions,
-                },
-            ));
+            finish_output_table(
+                previous,
+                current_file_number,
+                params.target_level,
+                ctx.stats,
+                &mut new_files,
+                &mut output_tombstones,
+            )?;
             current_size = 0;
             pending_cut = false;
         }
@@ -912,23 +933,14 @@ fn execute_sub_compaction_io(
 
     // Flush remaining builder
     if let Some(b) = builder {
-        let result = b.finish().ctx()?;
-        if let Some(s) = ctx.stats {
-            s.record_compaction_bytes(result.file_size);
-        }
-        if result.has_range_deletions {
-            output_tombstones.insert(current_file_number, result.range_tombstones);
-        }
-        new_files.push((
-            params.target_level as u32,
-            FileMetaData {
-                number: current_file_number,
-                file_size: result.file_size,
-                smallest_key: result.smallest_key.unwrap_or_default(),
-                largest_key: result.largest_key.unwrap_or_default(),
-                has_range_deletions: result.has_range_deletions,
-            },
-        ));
+        finish_output_table(
+            b,
+            current_file_number,
+            params.target_level,
+            ctx.stats,
+            &mut new_files,
+            &mut output_tombstones,
+        )?;
     }
 
     if let Some(e) = merger.error() {
