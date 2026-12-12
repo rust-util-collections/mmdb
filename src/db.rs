@@ -180,19 +180,7 @@ impl DeadKeySweepScheduler {
     /// Record that `keys` (the whole registry at the moment a threshold was
     /// crossed) are owed a sweep. The caller holds the registry write lock.
     fn mark_cohort(&self, keys: &HashSet<Vec<u8>>) {
-        let mut owed = self.owed.lock();
-        // Once the registry is at or above the threshold the cohort already
-        // contains every live registration, so re-adding the whole registry on
-        // each batch would clone it for nothing. Only keys that are not owed
-        // yet are new; they still need a copy because `owed` outlives the
-        // registry entries it mirrors.
-        for key in keys {
-            #[cfg(test)]
-            self.cohort_examined.fetch_add(1, Ordering::Relaxed);
-            if !owed.contains(key) {
-                owed.insert(key.clone());
-            }
-        }
+        self.mark_owed_many(keys.iter().map(Vec::as_slice));
     }
 
     /// Drop pruned registrations from the owed cohort. The caller holds the
@@ -2408,22 +2396,14 @@ impl DB {
             let bg_options = options.clone();
             let bg_table_cache = table_cache.clone();
             let bg_block_cache = block_cache.clone();
-            let bg_builds = builds.clone();
             let bg_rate_limiter = rate_limiter.clone();
-            let bg_stats = stats.clone();
             let bg_l0_count = l0_file_count.clone();
-            let bg_sv = super_version.clone();
             let shutdown = compaction_shutdown.clone();
-            let notify = compaction_notify.clone();
-            let bg_hints = read_compaction_hints.clone();
             let bg_snapshot_list = snapshot_list.clone();
-            let bg_has_error = has_bg_error.clone();
-            let bg_error_msg = bg_error.clone();
             let bg_compacting_files = compacting_files.clone();
             let bg_dead_keys = dead_keys.clone();
             let bg_filtered_dead_keys = filtered_dead_keys.clone();
             let bg_dead_key_sweep = dead_key_sweep.clone();
-            let bg_manifest_poisoned = manifest_poisoned.clone();
             let bg_dir_sync = dir_sync.clone();
             let worker_exit = WorkerLifecycle::enter(&worker_lifecycle);
 
@@ -2434,13 +2414,11 @@ impl DB {
                         // Helper: set background error and log it.
                         let set_error = |msg: String| {
                             tracing::error!("{}", msg);
-                            bg_error_msg.lock().get_or_insert(msg.clone());
-                            bg_has_error.store(true, Ordering::Release);
-                            bg_flush_queue.fail(Error::background(msg));
+                            bg_read.latch_bg_error(&bg_flush_queue, msg);
                         };
                         let latch_error = |msg: String| {
                             let _inner = bg_inner.lock();
-                            if !bg_has_error.load(Ordering::Acquire) {
+                            if !bg_read.has_bg_error.load(Ordering::Acquire) {
                                 set_error(msg);
                             }
                         };
@@ -2449,9 +2427,7 @@ impl DB {
                         // payload, logs it once, and upgrades this placeholder
                         // when no earlier root cause is latched.
                         let publish_panic = |msg: String| {
-                            bg_error_msg.lock().get_or_insert(msg.clone());
-                            bg_has_error.store(true, Ordering::Release);
-                            bg_flush_queue.fail(Error::background(msg));
+                            bg_read.latch_bg_error(&bg_flush_queue, msg);
                         };
 
                         // Declaring a `PublishFailStopOnPanic` after a
@@ -2463,8 +2439,8 @@ impl DB {
 
                         let should_stop = || {
                             shutdown.load(Ordering::Acquire)
-                                || bg_has_error.load(Ordering::Acquire)
-                                || bg_manifest_poisoned.load(Ordering::Acquire)
+                                || bg_read.has_bg_error.load(Ordering::Acquire)
+                                || bg_read.manifest_poisoned.load(Ordering::Acquire)
                         };
                         let drain_and_prune_filtered = || {
                             if should_stop() {
@@ -2511,11 +2487,11 @@ impl DB {
                                     db_path: &bg_path,
                                     table_cache: Some(&bg_table_cache),
                                     dir_sync: &bg_dir_sync,
-                                    manifest_poisoned: &bg_manifest_poisoned,
+                                    manifest_poisoned: &bg_read.manifest_poisoned,
                                     options: &bg_options,
-                                    builds: &bg_builds,
+                                    builds: &bg_read.builds,
                                     rate_limiter: Some(&bg_rate_limiter),
-                                    stats: Some(&bg_stats),
+                                    stats: Some(&bg_read.stats),
                                     active_snapshots: &active_snapshots,
                                 };
                                 let output = LeveledCompaction::execute_compaction_io(
@@ -2539,14 +2515,14 @@ impl DB {
                                         Some(&bg_table_cache),
                                         Some(&bg_block_cache),
                                         &bg_path,
-                                        Some(&bg_stats),
+                                        Some(&bg_read.stats),
                                         !bg_snapshot_list.is_empty(),
                                     ) {
                                         Ok(cleanup) => cleanup,
                                         Err(e) => {
                                             let msg =
                                                 format!("{kind}compaction install error: {e}");
-                                            if !bg_has_error.load(Ordering::Acquire) {
+                                            if !bg_read.has_bg_error.load(Ordering::Acquire) {
                                                 set_error(msg.clone());
                                             }
                                             return Err(msg);
@@ -2558,7 +2534,7 @@ impl DB {
                                         &bg_block_cache,
                                         l0_inputs,
                                         &bg_l0_count,
-                                        &bg_sv,
+                                        &bg_read.super_version,
                                         Some(&bg_dead_key_sweep),
                                     );
                                     (cleanup, manifest_handle)
@@ -2569,7 +2545,7 @@ impl DB {
                                 };
                                 if let Err(e) = confirm_manifest_durable(
                                     &manifest_handle,
-                                    &bg_manifest_poisoned,
+                                    &bg_read.manifest_poisoned,
                                 ) {
                                     let msg = format!("manifest sync error: {e}");
                                     latch_error(msg.clone());
@@ -2582,7 +2558,7 @@ impl DB {
                         loop {
                             // Wait for notification
                             {
-                                let (lock, cvar) = &*notify;
+                                let (lock, cvar) = &*bg_read.compaction_notify;
                                 let mut has_work = lock.lock();
                                 while !*has_work && !should_stop() {
                                     cvar.wait(&mut has_work);
@@ -2653,8 +2629,9 @@ impl DB {
 
                                             // Drain read-compaction hints only after organic backlog clears.
                                             let mut hint_installed = false;
-                                            let hints: Vec<CompactionHint> =
-                                                mem::take(&mut *bg_hints.lock());
+                                            let hints: Vec<CompactionHint> = mem::take(
+                                                &mut *bg_read.read_compaction_hints.lock(),
+                                            );
                                             if !hints.is_empty() {
                                                 for hint in &hints {
                                                     if should_stop() {
@@ -2663,7 +2640,7 @@ impl DB {
                                                     // Evaluate user filter `is_noop()` outside `DB::inner`,
                                                     // covered by the SST callback re-entrancy guard.
                                                     let allow_trivial_move = {
-                                                        let _build = bg_builds.enter();
+                                                        let _build = bg_read.builds.enter();
                                                         bg_options
                                                             .compaction_filter
                                                             .as_ref()
@@ -2736,11 +2713,11 @@ impl DB {
                                                     db_path: &bg_path,
                                                     table_cache: Some(&bg_table_cache),
                                                     dir_sync: &bg_dir_sync,
-                                                    manifest_poisoned: &bg_manifest_poisoned,
+                                                    manifest_poisoned: &bg_read.manifest_poisoned,
                                                     options: &bg_options,
-                                                    builds: &bg_builds,
+                                                    builds: &bg_read.builds,
                                                     rate_limiter: Some(&bg_rate_limiter),
-                                                    stats: Some(&bg_stats),
+                                                    stats: Some(&bg_read.stats),
                                                     active_snapshots: &[],
                                                 };
                                                 let on_sweep_error = |e: &Error| {
@@ -2754,12 +2731,13 @@ impl DB {
                                                     claims: &bg_compacting_files,
                                                     table_cache: &bg_table_cache,
                                                     block_cache: &bg_block_cache,
-                                                    super_version: &bg_sv,
+                                                    super_version: &bg_read.super_version,
                                                     l0_count: &bg_l0_count,
                                                     mode: RewriteMode::Background {
                                                         shutdown: &shutdown,
-                                                        has_bg_error: &bg_has_error,
-                                                        manifest_poisoned: &bg_manifest_poisoned,
+                                                        has_bg_error: &bg_read.has_bg_error,
+                                                        manifest_poisoned: &bg_read
+                                                            .manifest_poisoned,
                                                         on_error: &on_sweep_error,
                                                         on_panic: &publish_panic,
                                                     },
@@ -2842,23 +2820,16 @@ impl DB {
                                         .fetch_add(1, Ordering::Release);
                                 }
                                 Ok(Err(msg)) => {
-                                    if !bg_has_error.load(Ordering::Acquire) {
+                                    if !bg_read.has_bg_error.load(Ordering::Acquire) {
                                         set_error(msg);
                                     }
                                     break;
                                 }
                                 Err(panic_payload) => {
-                                    let msg = if let Some(s) =
-                                        panic_payload.downcast_ref::<String>()
-                                    {
-                                        format!("{PANIC_FAIL_STOP_PLACEHOLDER}: {s}")
-                                    } else if let Some(s) = panic_payload.downcast_ref::<&str>() {
-                                        format!("{PANIC_FAIL_STOP_PLACEHOLDER}: {s}")
-                                    } else {
-                                        format!(
-                                            "{PANIC_FAIL_STOP_PLACEHOLDER} with unknown payload"
-                                        )
-                                    };
+                                    let msg = ReadState::format_panic_payload(
+                                        PANIC_FAIL_STOP_PLACEHOLDER,
+                                        &*panic_payload,
+                                    );
                                     // The unwinding guard already latched a
                                     // payload-less placeholder before the
                                     // claim released. Log the panic exactly
@@ -2866,7 +2837,7 @@ impl DB {
                                     // an earlier root-cause error stays first.
                                     tracing::error!("{}", msg);
                                     let upgraded = {
-                                        let mut slot = bg_error_msg.lock();
+                                        let mut slot = bg_read.bg_error.lock();
                                         if slot.as_deref() == Some(PANIC_FAIL_STOP_PLACEHOLDER) {
                                             *slot = Some(msg.clone());
                                             true
@@ -2879,12 +2850,10 @@ impl DB {
                                             PANIC_FAIL_STOP_PLACEHOLDER,
                                             Error::background(msg),
                                         );
-                                    } else if !bg_has_error.load(Ordering::Acquire) {
+                                    } else if !bg_read.has_bg_error.load(Ordering::Acquire) {
                                         // The panic escaped outside any claimed
                                         // job, so no guard published it.
-                                        bg_error_msg.lock().get_or_insert(msg.clone());
-                                        bg_has_error.store(true, Ordering::Release);
-                                        bg_flush_queue.fail(Error::background(msg));
+                                        bg_read.latch_bg_error(&bg_flush_queue, msg);
                                     }
                                     break;
                                 }
@@ -4160,9 +4129,7 @@ impl DB {
     /// Record a background error, setting the fast-path flag and preserving the
     /// first root-cause message. All subsequent `check_usable()` calls return it.
     fn set_bg_error(&self, msg: String) {
-        self.read.bg_error.lock().get_or_insert(msg.clone());
-        self.read.has_bg_error.store(true, Ordering::Release);
-        self.flush_queue.fail(Error::background(msg));
+        self.read.latch_bg_error(&self.flush_queue, msg);
     }
 
     pub(super) fn fail_stop_if_manifest_poisoned(&self, op: &str, err: &Error) {
@@ -5049,16 +5016,10 @@ impl DB {
             storage_path: self.storage_path.clone(),
             dir_sync: self.dir_sync.clone(),
             options: self.options.clone(),
-            builds: self.read.builds.clone(),
-            stats: self.read.stats.clone(),
+            read: self.read.clone(),
             table_cache: self.table_cache.clone(),
             claims: self.compacting_files.clone(),
-            super_version: self.read.super_version.clone(),
             l0_file_count: self.l0_file_count.clone(),
-            compaction_notify: self.read.compaction_notify.clone(),
-            manifest_poisoned: self.read.manifest_poisoned.clone(),
-            has_bg_error: self.read.has_bg_error.clone(),
-            bg_error: self.read.bg_error.clone(),
             dead_keys: self.dead_keys.clone(),
             dead_key_sweep: self.dead_key_sweep.clone(),
         }
@@ -12764,11 +12725,7 @@ mod tests {
         let read = Arc::clone(&db.read);
         let queue = Arc::clone(&db.flush_queue);
         db.compacting_files.on_next_lock(move || {
-            read.bg_error
-                .lock()
-                .get_or_insert("injected fail-stop".to_string());
-            read.has_bg_error.store(true, Ordering::Release);
-            queue.fail(Error::background("injected fail-stop"));
+            read.latch_bg_error(&queue, "injected fail-stop".to_string());
         });
     }
 

@@ -8,7 +8,7 @@ use crate::{
     types::{MAX_GROUPED_READ_KEYS, range_is_empty},
 };
 use smallvec::SmallVec;
-use std::ops::ControlFlow;
+use std::{any::Any, ops::ControlFlow};
 
 pub(super) const OPEN: u8 = 0;
 pub(super) const CLOSING: u8 = 1;
@@ -487,6 +487,33 @@ impl ReadState {
             ));
         }
         None
+    }
+
+    /// Record a background error message as the fail-stop root cause and fail
+    /// pending flush waiters with `Error::background(msg)`.
+    pub(super) fn latch_bg_error(&self, flush_queue: &FlushQueue, msg: String) {
+        self.bg_error.lock().get_or_insert(msg.clone());
+        self.has_bg_error.store(true, Ordering::Release);
+        flush_queue.fail(Error::background(msg));
+    }
+
+    /// Record `err`'s message as the fail-stop root cause while delivering the
+    /// underlying error directly to pending `flush()` waiters.
+    pub(super) fn latch_bg_failure(&self, flush_queue: &FlushQueue, err: Error) {
+        self.bg_error.lock().get_or_insert_with(|| err.to_string());
+        self.has_bg_error.store(true, Ordering::Release);
+        flush_queue.fail(err);
+    }
+
+    /// Format a `catch_unwind` payload under `prefix` for fail-stop reporting.
+    pub(super) fn format_panic_payload(prefix: &str, payload: &(dyn Any + Send)) -> String {
+        if let Some(s) = payload.downcast_ref::<String>() {
+            format!("{prefix}: {s}")
+        } else if let Some(s) = payload.downcast_ref::<&str>() {
+            format!("{prefix}: {s}")
+        } else {
+            format!("{prefix} with unknown payload")
+        }
     }
 
     /// Take read-level samples and convert them into compaction hints.

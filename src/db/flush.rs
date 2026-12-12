@@ -338,20 +338,13 @@ impl FlushQueue {
                             // Match the serial compaction worker: keep the
                             // user panic text in the background error that is
                             // recorded and latched for fail-stop.
-                            let msg = if let Some(s) = payload.downcast_ref::<String>() {
-                                format!("flush worker panicked: {s}")
-                            } else if let Some(s) = payload.downcast_ref::<&str>() {
-                                format!("flush worker panicked: {s}")
-                            } else {
-                                "flush worker panicked with unknown payload".to_string()
-                            };
+                            let msg =
+                                ReadState::format_panic_payload("flush worker panicked", &*payload);
                             tracing::error!("{msg}");
                             Err(Error::background(msg))
                         });
                     if let Err(e) = result {
-                        ctx.bg_error.lock().get_or_insert_with(|| e.to_string());
-                        ctx.has_bg_error.store(true, Ordering::Release);
-                        self.fail(e);
+                        ctx.read.latch_bg_failure(self, e);
                         return;
                     }
                     // Release the worker's memtable reference before waiters can observe completion.
@@ -374,16 +367,10 @@ pub(super) struct FlushContext {
     pub(super) storage_path: PathBuf,
     pub(super) dir_sync: Arc<Mutex<Option<fs::File>>>,
     pub(super) options: DbOptions,
-    pub(super) builds: Arc<SstBuilds>,
-    pub(super) stats: Arc<DbStats>,
+    pub(super) read: Arc<ReadState>,
     pub(super) claims: Arc<CompactionClaims>,
     pub(super) table_cache: Arc<TableCache>,
-    pub(super) super_version: Arc<ArcSwap<SuperVersion>>,
     pub(super) l0_file_count: Arc<AtomicUsize>,
-    pub(super) compaction_notify: Arc<(Mutex<bool>, Condvar)>,
-    pub(super) manifest_poisoned: Arc<AtomicBool>,
-    pub(super) has_bg_error: Arc<AtomicBool>,
-    pub(super) bg_error: Arc<Mutex<Option<String>>>,
     /// Shared lazy-delete registry and scheduler. A flush can publish a
     /// memtable that an earlier threshold-triggered sweep could not inspect.
     pub(super) dead_keys: Arc<RwLock<HashSet<Vec<u8>>>>,
@@ -537,7 +524,7 @@ impl FlushContext {
     }
 
     pub(super) fn flush(&self, frozen: &FrozenMemtable) -> Result<()> {
-        let _build = self.builds.enter();
+        let _build = self.read.builds.enter();
         let outputs = DB::write_memtable_ssts(
             &frozen.old_mem,
             &self.storage_path,
@@ -554,7 +541,7 @@ impl FlushContext {
         for output in outputs {
             edit.add_file(0, file_metadata(output));
         }
-        let synced = sync_new_sst_parent_dir(&self.dir_sync, &self.manifest_poisoned)?;
+        let synced = sync_new_sst_parent_dir(&self.dir_sync, &self.read.manifest_poisoned)?;
         let tables = VersionSet::prepare_tables(
             &self.storage_path,
             Some(&self.table_cache),
@@ -582,7 +569,7 @@ impl FlushContext {
             let version = inner.versions.current();
             #[cfg(feature = "bench-metrics")]
             {
-                let mut p = self.stats.l0_profile.lock();
+                let mut p = self.read.stats.l0_profile.lock();
                 p.peak_installed_l0_files = p
                     .peak_installed_l0_files
                     .max(version.l0_file_count() as u64);
@@ -605,7 +592,7 @@ impl FlushContext {
                 inner.versions.manifest_sync_handle(),
             )
         };
-        confirm_manifest_durable(&manifest, &self.manifest_poisoned).ctx()?;
+        confirm_manifest_durable(&manifest, &self.read.manifest_poisoned).ctx()?;
         {
             let mut inner = self.inner.lock();
             let oldest = inner
@@ -616,12 +603,12 @@ impl FlushContext {
             inner.l0_install_epoch += 1;
             self.l0_file_count
                 .store(inner.versions.current().l0_file_count(), Ordering::Relaxed);
-            refresh_super_version(&self.super_version, &inner);
+            refresh_super_version(&self.read.super_version, &inner);
         }
         // Release the durable L0 claim before waking mmdb-compaction so an
         // immediate pick_l0_compaction does not see the new L0 SSTs in_flight.
         drop(claim);
-        self.stats.record_flush();
+        self.read.stats.record_flush();
         // A threshold-triggered sweep that ran before this flush could not see
         // a key still in the frozen memtable, so its registration outlived the
         // pass. Now that the SST is published, make the sweep eligible again.
@@ -651,8 +638,7 @@ impl FlushContext {
         if let Some(hook) = BEFORE_FLUSH_NOTIFY.with(|h| h.borrow_mut().take()) {
             hook(self);
         }
-        *self.compaction_notify.0.lock() = true;
-        self.compaction_notify.1.notify_one();
+        self.read.signal_compaction();
         Ok(())
     }
 }
