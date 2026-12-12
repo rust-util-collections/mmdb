@@ -47,6 +47,19 @@ pub(crate) enum StoreFileKind {
     CurrentTmp,
 }
 
+impl StoreFileKind {
+    /// Canonical name this engine creates for file `number` of this kind;
+    /// `parse_store_file_name` accepts exactly these spellings.
+    pub(crate) fn file_name(self, number: u64) -> String {
+        match self {
+            Self::Wal => format!("{number:06}.wal"),
+            Self::Sst => format!("{number:06}.sst"),
+            Self::Manifest => format!("MANIFEST-{number:06}"),
+            Self::CurrentTmp => format!("CURRENT.tmp.{number}"),
+        }
+    }
+}
+
 /// Parse a store file name back to its kind and number.
 ///
 /// Only the exact canonical spelling this engine creates is accepted —
@@ -65,20 +78,20 @@ pub(crate) fn parse_store_file_name(name: &str) -> Option<(StoreFileKind, u64)> 
         }
         digits.parse::<u64>().ok()
     }
-    if let Some(digits) = name.strip_suffix(".wal") {
-        let number = canonical_number(digits)?;
-        (name == format!("{number:06}.wal")).then_some((StoreFileKind::Wal, number))
+    let (kind, digits) = if let Some(digits) = name.strip_suffix(".wal") {
+        (StoreFileKind::Wal, digits)
     } else if let Some(digits) = name.strip_suffix(".sst") {
-        let number = canonical_number(digits)?;
-        (name == format!("{number:06}.sst")).then_some((StoreFileKind::Sst, number))
+        (StoreFileKind::Sst, digits)
     } else if let Some(digits) = name.strip_prefix("MANIFEST-") {
-        let number = canonical_number(digits)?;
-        (name == format!("MANIFEST-{number:06}")).then_some((StoreFileKind::Manifest, number))
+        (StoreFileKind::Manifest, digits)
     } else {
-        let digits = name.strip_prefix("CURRENT.tmp.")?;
-        let number = canonical_number(digits)?;
-        (name == format!("CURRENT.tmp.{number}")).then_some((StoreFileKind::CurrentTmp, number))
-    }
+        (
+            StoreFileKind::CurrentTmp,
+            name.strip_prefix("CURRENT.tmp.")?,
+        )
+    };
+    let number = canonical_number(digits)?;
+    (name == kind.file_name(number)).then_some((kind, number))
 }
 
 /// Evidence that all new SST directory entries precede the referencing edit.
@@ -272,7 +285,7 @@ impl VersionSet {
                 "CURRENT MANIFEST number is out of range: {manifest_name:?}"
             ))
         })?;
-        let canonical_name = format!("MANIFEST-{manifest_number:06}");
+        let canonical_name = StoreFileKind::Manifest.file_name(manifest_number);
         if manifest_name != canonical_name {
             return Err(Error::corruption(format!(
                 "CURRENT contains non-canonical MANIFEST name: {manifest_name:?}"
@@ -349,10 +362,11 @@ impl VersionSet {
         let reader = if let Some(cache) = cache {
             cache.get_reader(meta.number)
         } else {
-            TableReader::open(&db_path.join(format!("{:06}.sst", meta.number))).map(Arc::new)
+            TableReader::open(&db_path.join(StoreFileKind::Sst.file_name(meta.number)))
+                .map(Arc::new)
         }
         .map_err(|e| {
-            let path = db_path.join(format!("{:06}.sst", meta.number));
+            let path = db_path.join(StoreFileKind::Sst.file_name(meta.number));
             let note = format!("failed to open referenced SST {}", path.display());
             if e.source()
                 .and_then(|source| source.downcast_ref::<io::Error>())
@@ -630,7 +644,7 @@ impl VersionSet {
         let header = DBHeader::new(num_levels, prefix_len)?;
         let current = Arc::new(Version::new(num_levels));
         let manifest_number = 1;
-        let manifest_path = db_path.join(format!("MANIFEST-{:06}", manifest_number));
+        let manifest_path = db_path.join(StoreFileKind::Manifest.file_name(manifest_number));
         let mut manifest_writer = if replace_manifest_1 {
             WalWriter::new(&manifest_path).ctx()?
         } else {
@@ -767,7 +781,7 @@ impl VersionSet {
             .map_err(|e| Error::corruption("CURRENT contains invalid UTF-8").with_source(e))?;
         let manifest_name = manifest_name.trim_end_matches(['\r', '\n']);
         let manifest_number = Self::parse_manifest_number(manifest_name).ctx()?;
-        let manifest_path = db_path.join(format!("MANIFEST-{manifest_number:06}"));
+        let manifest_path = db_path.join(StoreFileKind::Manifest.file_name(manifest_number));
 
         // Replay MANIFEST records in two passes:
         // Pass 1: Collect all edits to determine the final file set.
@@ -1015,7 +1029,7 @@ impl VersionSet {
         // whose floor WAL is missing would mutate the MANIFEST and then fail
         // the open, breaking fail-closed non-mutation.
         if enforce_db_wal_floor && log_number != 0 {
-            let expected_floor = format!("{log_number:06}.wal");
+            let expected_floor = StoreFileKind::Wal.file_name(log_number);
             let floor_path = db_path.join(&expected_floor);
             if !floor_path
                 .try_exists()
@@ -1091,7 +1105,7 @@ impl VersionSet {
         };
         let manifest_path = self
             .db_path
-            .join(format!("MANIFEST-{:06}", self.manifest_number));
+            .join(StoreFileKind::Manifest.file_name(self.manifest_number));
         match WalWriter::open_append_truncated(&manifest_path, valid_offset).ctx() {
             Ok(manifest_writer) => {
                 *writer = Some(manifest_writer);
@@ -1446,7 +1460,7 @@ impl VersionSet {
                 tracing::warn!("MANIFEST rotation deferred: database file numbers exhausted");
                 return;
             };
-            let manifest_name = format!("MANIFEST-{candidate:06}");
+            let manifest_name = StoreFileKind::Manifest.file_name(candidate);
             let manifest_path = self.db_path.join(&manifest_name);
             let manifest_file = match OpenOptions::new()
                 .write(true)
@@ -1475,7 +1489,9 @@ impl VersionSet {
                     return;
                 }
             };
-            let tmp_path = self.db_path.join(format!("CURRENT.tmp.{}", candidate));
+            let tmp_path = self
+                .db_path
+                .join(StoreFileKind::CurrentTmp.file_name(candidate));
             let tmp_file = match OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1618,7 +1634,7 @@ impl VersionSet {
         // Delete old manifest
         let old_manifest_path = self
             .db_path
-            .join(format!("MANIFEST-{:06}", old_manifest_number));
+            .join(StoreFileKind::Manifest.file_name(old_manifest_number));
         if let Err(e) = fs::remove_file(&old_manifest_path) {
             tracing::warn!(
                 "failed to remove old manifest {}: {}",
@@ -1633,7 +1649,7 @@ impl VersionSet {
         manifest_number: u64,
         replace_existing: bool,
     ) -> Result<()> {
-        let tmp_path = db_path.join(format!("CURRENT.tmp.{}", manifest_number));
+        let tmp_path = db_path.join(StoreFileKind::CurrentTmp.file_name(manifest_number));
 
         // Never hand a non-regular pre-existing entry to `File::create`: a
         // FIFO would block until a reader appears, a directory would fail
@@ -1655,7 +1671,7 @@ impl VersionSet {
     }
 
     fn write_current_tmp_contents(file: File, manifest_number: u64) -> Result<()> {
-        let contents = format!("MANIFEST-{:06}\n", manifest_number);
+        let contents = format!("{}\n", StoreFileKind::Manifest.file_name(manifest_number));
         let mut writer = BufWriter::new(file);
         writer.write_all(contents.as_bytes()).ctx()?;
         writer.flush().ctx()?;
@@ -1664,7 +1680,7 @@ impl VersionSet {
     }
 
     fn rename_current_file(db_path: &Path, manifest_number: u64) -> Result<()> {
-        let tmp_path = db_path.join(format!("CURRENT.tmp.{}", manifest_number));
+        let tmp_path = db_path.join(StoreFileKind::CurrentTmp.file_name(manifest_number));
         // Atomic rename
         fs::rename(&tmp_path, db_path.join("CURRENT")).ctx()?;
         Ok(())

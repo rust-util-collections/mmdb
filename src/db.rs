@@ -1003,7 +1003,9 @@ impl LevelRewrite<'_> {
                     // numbers do not determine read order.
                     for (_, m) in output.edit.new_files {
                         self.table_cache.evict(m.number);
-                        let _ = fs::remove_file(ctx.db_path.join(format!("{:06}.sst", m.number)));
+                        let _ = fs::remove_file(
+                            ctx.db_path.join(StoreFileKind::Sst.file_name(m.number)),
+                        );
                     }
                     drop(claim);
                     move_l0 = true;
@@ -2012,7 +2014,7 @@ impl DB {
         // The zero log number belongs to a fresh MANIFEST before the first
         // WAL is installed. Every later floor names a dir-synced WAL.
         let log_number = versions.log_number();
-        let floor_path = path.join(format!("{log_number:06}.wal"));
+        let floor_path = path.join(StoreFileKind::Wal.file_name(log_number));
         if log_number != 0
             && !floor_path
                 .try_exists()
@@ -2093,7 +2095,7 @@ impl DB {
         // removed by the writable open's post-recovery cleanup.
         let mut recoverable_tail_wal_num = None;
         for wal_num in wal_numbers.iter().rev().copied() {
-            let wal_path = path.join(format!("{:06}.wal", wal_num));
+            let wal_path = path.join(StoreFileKind::Wal.file_name(wal_num));
             let meta = fs::metadata(&wal_path)
                 .with_ctx(|| format!("checking WAL {}", wal_path.display()))?;
             if !meta.is_file() && !meta.is_dir() {
@@ -2131,7 +2133,7 @@ impl DB {
         };
         let mut last_wal_seq = 0u64;
         for wal_num in &wal_numbers {
-            let wal_path = path.join(format!("{:06}.wal", wal_num));
+            let wal_path = path.join(StoreFileKind::Wal.file_name(*wal_num));
             let mut reader = WalReader::new(&wal_path)
                 .with_ctx(|| format!("opening WAL {}", wal_path.display()))?;
             loop {
@@ -2230,7 +2232,7 @@ impl DB {
             let (wal_number, wal_writer) =
                 WalWriter::create_numbered(&path, &versions.file_numbers).ctx()?;
             let pending_wal = PendingWal {
-                path: path.join(format!("{wal_number:06}.wal")),
+                path: path.join(StoreFileKind::Wal.file_name(wal_number)),
                 writer: Some(wal_writer),
             };
 
@@ -5145,7 +5147,10 @@ impl DB {
                 && let Some((stale_num, stale_writer)) = standby.take()
             {
                 drop(stale_writer);
-                let _ = fs::remove_file(self.storage_path.join(format!("{stale_num:06}.wal")));
+                let _ = fs::remove_file(
+                    self.storage_path
+                        .join(StoreFileKind::Wal.file_name(stale_num)),
+                );
             }
             (
                 inner.versions.file_numbers.clone(),

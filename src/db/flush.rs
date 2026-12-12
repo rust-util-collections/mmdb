@@ -285,7 +285,7 @@ impl FlushQueue {
     pub(super) fn cleanup_standby_wal(&self, storage_path: &Path) {
         if let Some((num, writer)) = self.standby_wal.lock().take() {
             drop(writer);
-            let _ = fs::remove_file(storage_path.join(format!("{num:06}.wal")));
+            let _ = fs::remove_file(storage_path.join(StoreFileKind::Wal.file_name(num)));
         }
         self.standby_armed.store(false, Ordering::Release);
     }
@@ -482,7 +482,9 @@ impl FlushContext {
                 return;
             }
         };
-        let path = self.storage_path.join(format!("{standby_num:06}.wal"));
+        let path = self
+            .storage_path
+            .join(StoreFileKind::Wal.file_name(standby_num));
         let stopped = {
             let p = queue.progress.lock();
             p.shutdown || p.error.is_some()
@@ -641,7 +643,7 @@ impl FlushContext {
         });
         let old_wal = self
             .storage_path
-            .join(format!("{:06}.wal", frozen.old_wal_number));
+            .join(StoreFileKind::Wal.file_name(frozen.old_wal_number));
         if let Err(e) = fs::remove_file(&old_wal) {
             tracing::warn!("failed to remove old WAL {}: {}", old_wal.display(), e);
         }

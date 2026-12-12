@@ -26,7 +26,7 @@ use crate::iterator::range_del::RangeTombstoneTracker;
 use crate::manifest::file_numbers::{FileNumbers, PendingSsts};
 use crate::manifest::version::{LevelFiles, TableFile, Version};
 use crate::manifest::version_edit::{FileMetaData, VersionEdit};
-use crate::manifest::version_set::{DirSynced, VersionSet, sync_new_sst_parent_dir};
+use crate::manifest::version_set::{DirSynced, StoreFileKind, VersionSet, sync_new_sst_parent_dir};
 use crate::options::{CompactionFilterDecision, DbOptions};
 use crate::rate_limiter::RateLimiter;
 use crate::sst::SstBuilds;
@@ -566,7 +566,7 @@ impl OutputEntry {
 
 fn cleanup_output_files(db_path: &Path, new_files: &[(u32, FileMetaData)]) {
     for (_, meta) in new_files {
-        let orphan = db_path.join(format!("{:06}.sst", meta.number));
+        let orphan = db_path.join(StoreFileKind::Sst.file_name(meta.number));
         let _ = remove_file(&orphan);
     }
 }
@@ -1779,7 +1779,7 @@ impl LeveledCompaction {
     /// Delete old SST files after manifest has been synced.
     pub fn run_post_compaction_cleanup(cleanup: &PostCompactionCleanup, db_path: &Path) {
         for num in &cleanup.files_to_delete {
-            let old_path = db_path.join(format!("{:06}.sst", num));
+            let old_path = db_path.join(StoreFileKind::Sst.file_name(*num));
             if let Err(e) = remove_file(&old_path) {
                 tracing::warn!("failed to remove old SST {}: {}", old_path.display(), e);
             }

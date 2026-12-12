@@ -10,6 +10,7 @@ use std::{
 use parking_lot::Mutex;
 
 use crate::error::{Error, Result, ResultExt};
+use crate::manifest::version_set::StoreFileKind;
 
 pub(crate) struct FileNumbers(AtomicU64);
 
@@ -60,7 +61,7 @@ impl<'a> PendingSsts<'a> {
     pub fn create_file(&self) -> Result<(u64, File)> {
         loop {
             let number = self.numbers.allocate()?;
-            let file_name = format!("{number:06}.sst");
+            let file_name = StoreFileKind::Sst.file_name(number);
             let path = self.directory.join(&file_name);
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => {
@@ -92,7 +93,7 @@ impl<'a> PendingSsts<'a> {
 impl Drop for PendingSsts<'_> {
     fn drop(&mut self) {
         for number in self.allocated.get_mut().drain(..) {
-            let _ = fs::remove_file(self.directory.join(format!("{number:06}.sst")));
+            let _ = fs::remove_file(self.directory.join(StoreFileKind::Sst.file_name(number)));
         }
     }
 }

@@ -9,6 +9,7 @@ use arc_swap::ArcSwapOption;
 
 use crate::cache::block_cache::BlockCache;
 use crate::error::{Result, ResultExt};
+use crate::manifest::version_set::StoreFileKind;
 use crate::sst::table_reader::TableReader;
 use crate::stats::DbStats;
 
@@ -61,7 +62,7 @@ impl TableCache {
             .as_ref()
             .ok_or_else(crate::Error::db_closed)?
             .try_get_with(file_number, || {
-                let path = db_path.join(format!("{:06}.sst", file_number));
+                let path = db_path.join(StoreFileKind::Sst.file_name(file_number));
                 TableReader::open_with_all(&path, file_number, block_cache, stats).map(Arc::new)
             })
             .map_err(|e: Arc<crate::error::Error>| (*e).clone())

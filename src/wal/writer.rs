@@ -6,6 +6,7 @@ use std::io::{self, BufWriter, IoSlice, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::error::{Result, ResultExt};
+use crate::manifest::version_set::StoreFileKind;
 use crate::wal::record::*;
 
 #[cfg(all(test, unix))]
@@ -110,7 +111,7 @@ impl WalWriter {
     ) -> Result<(u64, Self)> {
         loop {
             let number = file_numbers.allocate()?;
-            let file_name = format!("{number:06}.wal");
+            let file_name = StoreFileKind::Wal.file_name(number);
             let path = dir.join(&file_name);
             #[cfg(test)]
             WAL_NEW_CALLS.with(|n| n.set(n.get() + 1));
