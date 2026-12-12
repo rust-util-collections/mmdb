@@ -29,10 +29,13 @@ filter. Configured prefix filters retain their base budget. Block-property
 collectors see the user keys of both point values and point deletions.
 [SST builder](../../src/sst/table_builder.rs) · [Bloom filter](../../src/sst/filter.rs)
 
-The MANIFEST records the extreme internal keys actually emitted across
-point data and range-fragment starts. A range's exclusive end can be far
-beyond the last such key. Point lookup and compaction therefore consult
-the range-partition extents separately. [File-bound validation](../../src/sst/table_reader/mod.rs) ·
+Current writers record the extreme internal keys actually emitted across
+point data and range-fragment starts in the MANIFEST (legacy v5 tables
+without `table.max_sequence` recorded the unfragmented input tombstone start;
+see [reopen validation](recovery.md#validate-the-manifest-and-live-ssts)). A
+range's exclusive end can be far beyond the last such key. Point lookup and
+compaction therefore consult the range-partition extents separately.
+[File-bound validation](../../src/sst/table_reader/mod.rs) ·
 [Recovery of older SSTs](recovery.md#validate-the-manifest-and-live-ssts)
 
 ## Cache ownership

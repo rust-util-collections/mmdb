@@ -23,8 +23,13 @@ MMDB v6 reads MANIFEST format 5, SST v2 files, and v5 WAL records.
 
 The v5.0.1 fixture uses `num_levels = 3` and `prefix_len = 2`. On reopen,
 `get(b"p:w")` returns the bytes `WAL only` from the replayed log, and
-`get(b"p:b")` returns `None` because the log also recorded its deletion.
-[v5.0.1 fixture](../tests/fixtures/v5.0.1/) · [Compatibility test](../tests/integration.rs)
+`get(b"p:b")` returns `None` because the log also recorded its deletion. A
+companion v5.0.1 range-deletion fixture verifies reopen and compaction when
+overlapping flushed tombstones (`[p:a, p:c)` and `[p:b, p:d)`) recorded the
+unfragmented v5 input start `p:b` as `largest_key` in the MANIFEST.
+[v5.0.1 fixture](../tests/fixtures/v5.0.1/) ·
+[v5.0.1 range-deletion fixture](../tests/fixtures/v5.0.1-rangedel/) ·
+[Compatibility tests](../tests/integration.rs)
 
 To inspect before switching writers, `DB::open_read_only` adopts the stored
 geometry and replays WALs in memory. Close it before the writable reopen in

@@ -27,7 +27,7 @@ to unsupported architectures under `Won't Fix`.
 |---------------|-----------------|
 | Public operations, errors, defaults | [Usage guide](../usage.md), public rustdoc on the items re-exported by [the crate root](../../src/lib.rs), and the corresponding API tests |
 | Read, write, compaction, or resource behavior | The relevant chapter in the [architecture subsystem map](../architecture.md#subsystem-map), its implementation, and its tests |
-| Persistence and version compatibility | [Database files and recovery](../architecture/recovery.md), [upgrade guide](../migration.md), and the [native v5 fixture](../../tests/fixtures/v5.0.1/) |
+| Persistence and version compatibility | [Database files and recovery](../architecture/recovery.md), [upgrade guide](../migration.md), and the native v5 fixtures ([`v5.0.1`](../../tests/fixtures/v5.0.1/), [`v5.0.1-rangedel`](../../tests/fixtures/v5.0.1-rangedel/)) |
 | Engine performance or diagnostics | [Criterion benchmarks](../../benches/benchmarks.rs), [profiling counters](../architecture.md#profiling-foreground-and-background-work), and [performance priorities](#performance-priorities). Match the revision, feature flags, workload and counter scope to the claim. |
 | Skill scope, outputs, and validation | [Project guide](../../AGENTS.md#skills), each project skill's entry point and its `agents/openai.yaml`, [workflow policy](workflow-policy.md) and [commit protocol](commit-protocol.md) |
 

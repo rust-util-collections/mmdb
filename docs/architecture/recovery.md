@@ -9,7 +9,7 @@ rows on disk. Read-only open retains them in memory.
 
 | Name | Role and format |
 |---|---|
-| `LOCK` | On Unix targets where MMDB enables `flock`-based locking (whose `libc` provides `flock` and the `LOCK_*` flags), a writable opener takes an exclusive nonblocking `flock`. Read-only openers share a lock if the file exists. With no `LOCK`, or where MMDB uses the unlocked fallback, a read-only caller must keep the directory stable. |
+| `LOCK` | On Unix targets where MMDB enables `flock`-based locking (whose `libc` provides `flock` and the `LOCK_*` flags), a writable opener takes an exclusive nonblocking `flock`. Read-only openers share a lock if the file exists. Lock contention (`WouldBlock`) returns `InvalidArgument`; other OS `flock` failures return `Io` naming `LOCK`. With no `LOCK`, or where MMDB uses the unlocked fallback, a read-only caller must keep the directory stable. |
 | `CURRENT` | Names the active `MANIFEST-{number}`. On creation and rotation, MMDB syncs the new MANIFEST, writes and syncs a temporary `CURRENT` file, renames it to `CURRENT`, and syncs the directory. |
 | `MANIFEST-*` | WAL-framed metadata. The first logical record is the 16-byte `DBHeader` containing `MMDB` followed by three little-endian `u32` fields for format version (5), level count (2–16), and prefix length. Further `VersionEdit` records describe file additions and deletions, WAL and file numbers, and sequence state. |
 | `*.wal` | A log of encoded write batches. Its 32 KiB blocks contain `Full`, `First`, `Middle`, or `Last` fragments. Each seven-byte header holds CRC32 of the type and payload, a little-endian 16-bit payload length, and the type byte. A batch starts with its little-endian first sequence (8 bytes) and operation count (4 bytes). |
@@ -67,7 +67,13 @@ syncs the header and initial edit before publishing `CURRENT`.
    writable opens with `adopt_manifest_geometry` adopt both stored values.
 2. Replay the edits to determine the surviving files, then open those SSTs.
    Validate sizes, file-key bounds, range-deletion metadata, and disjoint
-   file-key bounds within every level below L0.
+   file-key bounds within every level below L0. Current tables (with
+   `table.max_sequence`), point-only tables, and every table's
+   `smallest_key` must match the SST directories byte-for-byte; legacy v5
+   range-deletion tables without `table.max_sequence` also accept a
+   `largest_key` recorded from an unfragmented input tombstone start in the
+   final contiguous range-interval suffix, while narrowed bounds that hide
+   disjoint trailing intervals or points fail with `Corruption`.
 3. Verify that MANIFEST `last_sequence` covers the sequence evidence for
    every live SST. Newly built tables include an eight-byte little-endian
    `table.max_sequence` in the checksummed metaindex. For older tables
@@ -87,15 +93,20 @@ syncs the header and initial edit before publishing `CURRENT`.
 
 ## Replay eligible WALs
 
-A nonzero MANIFEST `log_number` identifies a required WAL. A missing
-required WAL yields `Corruption` in either mode; a path that exists but
-cannot be read as a WAL (for example a directory) surfaces its underlying
-`ErrorKind::Io`. Neither case repairs the MANIFEST. MMDB enumerates canonical
-WALs with numbers at or above that floor and replays them in increasing
-order, checking fragment framing and batch contents. Writable recovery
-allocates fresh file numbers beyond every canonical WAL, SST, and MANIFEST
-number already on disk; transient `CURRENT.tmp.<n>` publication names are
-deleted as orphans and reserve no number.
+A nonzero MANIFEST `log_number` identifies a required WAL under its exact
+canonical filename. A missing required WAL (including a case-insensitive
+non-canonical alias omitted from `read_dir`) yields `Corruption` in either
+mode; a path that exists under the canonical name but cannot be read as a WAL
+(for example a directory) surfaces its underlying `ErrorKind::Io`. Neither
+case repairs the MANIFEST. MMDB enumerates canonical WALs with numbers at or
+above that floor and replays them in increasing order, checking fragment
+framing and batch contents. Writable recovery allocates fresh file numbers
+beyond every canonical WAL, SST, and MANIFEST number already on disk;
+transient `CURRENT.tmp.<n>` publication names are deleted as orphans and
+reserve no number. Fresh numbered WALs, SSTs, rotated MANIFESTs, and
+`CURRENT.tmp.<n>` files open exclusively with `create_new`, advancing past
+non-canonical `AlreadyExists` aliases while failing on an exact canonical
+collision (or deferring MANIFEST rotation).
 
 Only the **highest nonempty regular eligible WAL** can have a recoverable torn
 tail. A higher-numbered empty standby file does not move this boundary. A
@@ -124,7 +135,10 @@ is reclassified as corruption or repaired.
 | `DB::open` | While validating the WALs, stage recovered L0 SSTs when replay reaches the write-buffer threshold and at WAL boundaries. Once all eligible WALs validate, create a fresh WAL and install one MANIFEST edit with its number, the recovered files, and the last sequence. Sync the MANIFEST before removing obsolete WALs and orphan SSTs. |
 | `DB::open_read_only` | Retain replayed entries in the active memtable. Start no flush or compaction workers. A large WAL can exceed the configured write buffer because recovery keeps the rows in memory. |
 
-If a later WAL fails validation, the writable opener discards staged recovery
-SSTs. The source WALs remain available because the combined recovery edit
-has not been installed. [Open and replay paths](../../src/db.rs) ·
+If a later WAL fails validation, or if syncing the new WAL's parent directory
+or another pre-append step fails before the recovery edit is appended to the
+MANIFEST, the writable opener unlinks any uncommitted fresh WAL and discards
+staged recovery SSTs. Once appended to the MANIFEST, the fresh WAL is
+retained. On any pre-append failure the source WALs remain available because
+the combined recovery edit has not been installed. [Open and replay paths](../../src/db.rs) ·
 [Read-only acceptance tests](../../tests/read_only.rs)
