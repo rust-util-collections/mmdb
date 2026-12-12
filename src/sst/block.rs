@@ -145,14 +145,8 @@ pub(crate) struct ColdLocateMatch {
     pub value_type: ValueType,
 }
 
-/// Validate a point SST data block's entries, strict `compare_internal_key`
-/// monotonicity, and index `[first_key, sep]` bounds in a single linear pass
-/// while locating the first entry `>= seek_key` matching `user_key`.
-///
-/// Even after locating a match or passing `user_key`, validation continues to
-/// the end of the block so trailing corruption is still rejected and never
-/// cached.
-pub(crate) fn validate_point_block_bytes_and_locate(
+#[inline]
+fn validate_point_block_inner<const LOCATE: bool>(
     data: &[u8],
     restart_offset: usize,
     num_restarts: u32,
@@ -176,7 +170,7 @@ pub(crate) fn validate_point_block_bytes_and_locate(
     let mut locate_done = false;
     let mut matched = None;
     let seek_has_expected_prefix =
-        seek_key.len() == user_key.len() + 8 && &seek_key[..user_key.len()] == user_key;
+        LOCATE && seek_key.len() == user_key.len() + 8 && &seek_key[..user_key.len()] == user_key;
     let seek_trailer = if seek_has_expected_prefix {
         &seek_key[user_key.len()..]
     } else {
@@ -211,7 +205,7 @@ pub(crate) fn validate_point_block_bytes_and_locate(
             }
             first = false;
         }
-        if !locate_done {
+        if LOCATE && !locate_done {
             if seek_has_expected_prefix {
                 // `decode_point_entry_monotonic_with_shared` guarantees `key_buf.len() >= 8`.
                 let cur_uk_len = key_buf.len() - 8;
@@ -278,6 +272,33 @@ pub(crate) fn validate_point_block_bytes_and_locate(
     Ok(matched)
 }
 
+/// Validate a point SST data block's entries, strict `compare_internal_key`
+/// monotonicity, and index `[first_key, sep]` bounds in a single linear pass
+/// while locating the first entry `>= seek_key` matching `user_key`.
+///
+/// Even after locating a match or passing `user_key`, validation continues to
+/// the end of the block so trailing corruption is still rejected and never
+/// cached.
+pub(crate) fn validate_point_block_bytes_and_locate(
+    data: &[u8],
+    restart_offset: usize,
+    num_restarts: u32,
+    first_key: &[u8],
+    sep: &[u8],
+    user_key: &[u8],
+    seek_key: &[u8],
+) -> Result<Option<ColdLocateMatch>> {
+    validate_point_block_inner::<true>(
+        data,
+        restart_offset,
+        num_restarts,
+        first_key,
+        sep,
+        user_key,
+        seek_key,
+    )
+}
+
 impl Block {
     /// Construct a `Block` whose restart table was already validated on cache admission.
     #[inline]
@@ -311,44 +332,34 @@ impl Block {
     /// Get the restart point offset at index `i`.
     #[inline]
     pub(crate) fn restart_point(&self, i: u32) -> u32 {
-        let offset = self.restart_offset + (i as usize) * 4;
-        u32::from_le_bytes(self.data[offset..offset + 4].try_into().unwrap())
+        restart_point_in(&self.data, self.restart_offset, i)
+    }
+
+    #[inline]
+    fn restart_segment_bounds(&self, restart_index: u32) -> (usize, usize) {
+        let start = self.restart_point(restart_index) as usize;
+        let end = if restart_index + 1 < self.num_restarts {
+            self.restart_point(restart_index + 1) as usize
+        } else {
+            self.restart_offset
+        };
+        (start, end)
     }
 
     /// Decode the unshared `(key, value, next_offset)` directly at restart point `i`
     /// with zero key/value copies. At every restart point `shared_len` must be 0.
     #[inline]
     pub(crate) fn decode_restart_entry(&self, i: u32) -> Result<(&[u8], &[u8], usize)> {
-        let offset = self.restart_point(i) as usize;
-        let seg_end = if i + 1 < self.num_restarts {
-            self.restart_point(i + 1) as usize
-        } else {
-            self.restart_offset
-        };
+        let (offset, seg_end) = self.restart_segment_bounds(i);
         let data = &self.data[..seg_end];
-        if let Some(&[0, b1, b2, ref rest @ ..]) = data.get(offset..)
-            && b1 < 0x80
-        {
-            if b2 < 0x80 {
-                let key_start = offset + 3;
-                let key_end = key_start + b1 as usize;
-                let val_end = key_end + b2 as usize;
-                if val_end <= data.len() {
-                    return Ok((&data[key_start..key_end], &data[key_end..val_end], val_end));
-                }
-            } else if let Some(&b3) = rest.first()
-                && b3 < 0x80
-            {
-                let vlen = ((b2 & 0x7f) as usize) | ((b3 as usize) << 7);
-                let key_start = offset + 4;
-                let key_end = key_start + b1 as usize;
-                let val_end = key_end + vlen;
-                if val_end <= data.len() {
-                    return Ok((&data[key_start..key_end], &data[key_end..val_end], val_end));
-                }
-            }
+        let (shared, _unshared, vlen, key_start, key_end) = decode_entry_header(data, offset)?;
+        if shared != 0 {
+            return Err(Error::corruption(
+                "shared prefix exceeds previous key length",
+            ));
         }
-        decode_restart_entry_slow(data, offset)
+        let val_end = key_end + vlen;
+        Ok((&data[key_start..key_end], &data[key_end..val_end], val_end))
     }
 
     /// Entry bytes only; excludes the restart array and restart count.
@@ -496,12 +507,7 @@ impl Block {
             return Ok(());
         }
 
-        let start = self.restart_point(restart_index) as usize;
-        let end = if restart_index + 1 < self.num_restarts {
-            self.restart_point(restart_index + 1) as usize
-        } else {
-            self.restart_offset
-        };
+        let (start, end) = self.restart_segment_bounds(restart_index);
 
         let mut offset = start;
         let mut current_key = SmallVec::<[u8; 128]>::new();
@@ -530,12 +536,7 @@ impl Block {
             return Ok(Vec::new());
         }
 
-        let start = self.restart_point(restart_index) as usize;
-        let end = if restart_index + 1 < self.num_restarts {
-            self.restart_point(restart_index + 1) as usize
-        } else {
-            self.restart_offset
-        };
+        let (start, end) = self.restart_segment_bounds(restart_index);
 
         let mut offset = start;
         let mut current_key = Vec::new();
@@ -564,12 +565,7 @@ impl Block {
         let mut maximum = 0;
         let mut key = SmallVec::<[u8; 128]>::new();
         for restart in 0..self.num_restarts {
-            let mut offset = self.restart_point(restart) as usize;
-            let end = if restart + 1 < self.num_restarts {
-                self.restart_point(restart + 1) as usize
-            } else {
-                self.restart_offset
-            };
+            let (mut offset, end) = self.restart_segment_bounds(restart);
             key.clear();
             while offset < end {
                 let Ok((_, _, next)) = decode_entry_reuse(&self.data[..end], offset, &mut key)
@@ -607,51 +603,16 @@ impl Block {
     /// obey restart-segment boundaries, point `InternalKey` encoding, strict
     /// `compare_internal_key` monotonicity, and index `[first_key, sep]` bounds.
     pub(crate) fn validate_point_block_ordered(&self, first_key: &[u8], sep: &[u8]) -> Result<()> {
-        if self.restart_offset == 0 || self.num_restarts == 0 {
-            return Err(Error::corruption("empty SST data block"));
-        }
-        let mut key_buf = SmallVec::<[u8; 128]>::new();
-        let mut offset = 0usize;
-        let mut next_restart = 1u32;
-        let mut seg_end = if self.num_restarts > 1 {
-            self.restart_point(1) as usize
-        } else {
-            self.restart_offset
-        };
-        let mut first = true;
-        while offset < self.restart_offset {
-            let mut at_restart = first;
-            if offset == seg_end {
-                at_restart = true;
-                let r = next_restart;
-                next_restart = r + 1;
-                seg_end = if r + 1 < self.num_restarts {
-                    self.restart_point(r + 1) as usize
-                } else {
-                    self.restart_offset
-                };
-            }
-            let (_, _, next_off) = decode_point_entry_monotonic(
-                &self.data[..seg_end],
-                offset,
-                !first,
-                at_restart,
-                &mut key_buf,
-            )?;
-            if first {
-                if key_buf.as_slice() != first_key {
-                    return Err(Error::corruption(
-                        "SST data block disagrees with index bounds",
-                    ));
-                }
-                first = false;
-            }
-            offset = next_off;
-        }
-        if crate::types::compare_internal_key(&key_buf, sep).is_gt() {
-            return Err(Error::corruption("SST data block exceeds index separator"));
-        }
-        Ok(())
+        validate_point_block_inner::<false>(
+            &self.data,
+            self.restart_offset,
+            self.num_restarts,
+            first_key,
+            sep,
+            &[],
+            &[],
+        )
+        .map(|_| ())
     }
 
     /// Binary search for a key using restart points, then linear scan.
@@ -757,34 +718,6 @@ impl KeyBuffer for SmallVec<[u8; 128]> {
         self.truncate(shared);
         self.extend_from_slice(suffix);
     }
-}
-
-#[cold]
-fn decode_restart_entry_slow(data: &[u8], offset: usize) -> Result<(&[u8], &[u8], usize)> {
-    if offset >= data.len() {
-        return Err(Error::corruption("entry offset past block data"));
-    }
-    let (shared_len, n1) = decode_varint(&data[offset..])?;
-    if shared_len != 0 {
-        return Err(Error::corruption(
-            "shared prefix exceeds previous key length",
-        ));
-    }
-    let pos = offset + n1;
-    let (unshared_len, n2) = decode_varint(&data[pos..])?;
-    let pos = pos + n2;
-    let (value_len, n3) = decode_varint(&data[pos..])?;
-    let key_start = pos + n3;
-    let key_end = key_start
-        .checked_add(unshared_len as usize)
-        .ok_or_else(|| Error::corruption("entry key length overflow"))?;
-    let val_end = key_end
-        .checked_add(value_len as usize)
-        .ok_or_else(|| Error::corruption("entry value length overflow"))?;
-    if val_end > data.len() {
-        return Err(Error::corruption("block entry truncated"));
-    }
-    Ok((&data[key_start..key_end], &data[key_end..val_end], val_end))
 }
 
 #[inline]
