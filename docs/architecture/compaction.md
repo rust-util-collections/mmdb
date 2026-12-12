@@ -30,7 +30,10 @@ the target has no overlap and the effective filter is a no-op. This
 For a rewrite, the job releases `DB::inner` before merging data or building
 SSTs. An eligible job below L0 can split at target-level file boundaries, up
 to `max_subcompactions`. Subranges are half-open and the boundary key belongs
-to the range on its right. `rate_limiter_bytes_per_sec` paces compaction output.
+to the range on its right; joining parallel sub-compaction threads preserves
+`&str` and `String` panic payloads (such as a `CompactionFilter` panic) in
+the surfaced `Background` error. `rate_limiter_bytes_per_sec` paces
+compaction output.
 [Merge and split implementation](../../src/compaction/leveled.rs) · [Rate limiter](../../src/rate_limiter.rs)
 
 ### Versions, deletions, and output boundaries

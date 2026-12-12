@@ -19,9 +19,11 @@ durable SST. [Caller-facing durability guarantees](../usage.md#write-and-choose-
    the head request even when it exceeds that size. Followers wait for their
    own result. The leader rechecks immutable capacity for queued
    `no_slowdown` requests and the actual L0 count under `DB::inner`.
-4. The leader checks metadata budgets and reserves one sequence per admitted
-   operation, in request order. A rejected member can have successful
-   neighbors. Each WAL-enabled batch appends one logical record using
+4. The leader checks metadata budgets and remaining 56-bit sequence space,
+   reserving one sequence per admitted operation in request order. A
+   rejected member consumes no sequences or peer budget and can have
+   successful neighbors (including zero-operation fences). Each WAL-enabled
+   batch appends one logical record using
    `WalWriter::add_record_parts` with a sequence/count header and the batch's
    encoded payload. `DisableWal` batches can leave gaps in the WAL sequences.
 5. The group shares a WAL flush for asynchronous writes, or a data sync when
@@ -56,6 +58,11 @@ flush. Only a confirmed sync establishes WAL durability.
   `MAX_RANGE_STRIPES`. Registering another snapshot at an existing sequence
   adds no distinct sequence. [Batch limits](../../src/types.rs) ·
   [SST size invariants](../../src/sst/table_builder.rs)
+- Sequence numbers fit in 56 bits (`MAX_SEQUENCE_NUMBER`).
+  `DB::admit_group_budgets` and sequence reservation check remaining
+  capacity per request in FIFO order, rejecting an oversized nonempty batch
+  with `InvalidArgument` before it charges same-key or snapshot budgets or
+  blocks later fitting requests or zero-operation `sync_wal()` fences.
 
 ## Freeze and FIFO flush
 
@@ -71,7 +78,7 @@ nonempty memtable, MMDB rotates the generation. [Memtable accounting](../../src/
 | Freeze | The write leader takes the old WAL writer, seals it with `sync_data()` outside `DB::inner`, and uses a standby or newly created WAL. It swaps in a new active memtable, puts the frozen one at the front of the immutable list, and publishes the updated `SuperVersion`. |
 | Build L0 | One flush worker processes queued generations oldest first. It finishes and syncs the new SST files, syncs their parent directory, and prepares validated table readers and the configured L0 pins. |
 | Install | Under `DB::inner` the worker installs a MANIFEST edit containing the new L0 files and next WAL number. The new files remain protected by a compaction claim while the worker confirms MANIFEST durability outside the mutex. |
-| Retire | After confirmation, the worker removes the oldest immutable memtable, refreshes the read view, and releases the claim. It can now retire the old WAL, signal compaction, and advance the durable generation counter. |
+| Retire | After confirmation, the worker removes the oldest immutable memtable, refreshes the read view, and releases the claim. It retires the old WAL, signals compaction, and drops its local reference to the frozen memtable before advancing the durable generation counter. |
 
 `DB::flush()` captures a target generation while serializing with writers
 and waits until the durable counter covers it. Later writers can fill a new
