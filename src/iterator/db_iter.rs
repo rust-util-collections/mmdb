@@ -358,16 +358,11 @@ impl DBIterator {
         self.backward_positioned = false;
     }
 
-    /// Advance the streaming iterator to the next visible `(user_key, value)` pair,
-    /// populating `self.scratch_key` and `self.scratch_val` in place (`0` steady-state
-    /// heap allocations for both skipped and returned rows).
-    fn next_visible_into(&mut self) -> bool {
-        if self.has_failed() {
-            self.halt_on_error();
-            return false;
-        }
-        // After a backward operation (prev/seek_to_last), the merger is in backward mode.
-        // Re-seek forward past the last user key so forward iteration resumes correctly.
+    /// After a backward operation (prev/seek_to_last), the merger is in backward
+    /// mode. Re-seek forward past the last user key so forward iteration
+    /// resumes correctly.
+    #[inline(always)]
+    fn resume_forward_after_backward(&mut self) {
         if self.backward_positioned {
             self.backward_positioned = false;
             self.prev_ov_source = None;
@@ -378,6 +373,17 @@ impl DBIterator {
                 self.merger.seek(seek_key.as_bytes());
             }
         }
+    }
+
+    /// Advance the streaming iterator to the next visible `(user_key, value)` pair,
+    /// populating `self.scratch_key` and `self.scratch_val` in place (`0` steady-state
+    /// heap allocations for both skipped and returned rows).
+    fn next_visible_into(&mut self) -> bool {
+        if self.has_failed() {
+            self.halt_on_error();
+            return false;
+        }
+        self.resume_forward_after_backward();
         // Decisions extracted from peek_key() to avoid borrow conflicts.
         // peek_key() borrows self.merger; we need
         // self.range_tombstones.max_covering_tombstone_seq_for_level(..) etc.
@@ -458,7 +464,7 @@ impl DBIterator {
                 }
             };
 
-            match action {
+            let uk_len = match action {
                 Action::Skip => {
                     self.merger.advance_entry();
                     continue;
@@ -483,48 +489,29 @@ impl DBIterator {
                         self.merger.advance_entry();
                         continue;
                     }
-                    if !self
-                        .merger
-                        .take_entry_into(&mut self.scratch_key, &mut self.scratch_val)
-                    {
-                        return false;
-                    }
-                    self.scratch_key.truncate(uk_len);
-                    if self
-                        .skip_point
-                        .as_ref()
-                        .is_some_and(|sp| sp(&self.scratch_key))
-                        || !self.config.matches(&self.scratch_key)
-                    {
-                        continue;
-                    }
-                    self.last_user_key.clear();
-                    self.last_user_key.extend_from_slice(&self.scratch_key);
-                    self.has_last_key = true;
-                    return true;
+                    uk_len
                 }
-                Action::Take { uk_len } => {
-                    if !self
-                        .merger
-                        .take_entry_into(&mut self.scratch_key, &mut self.scratch_val)
-                    {
-                        return false;
-                    }
-                    self.scratch_key.truncate(uk_len);
-                    if self
-                        .skip_point
-                        .as_ref()
-                        .is_some_and(|sp| sp(&self.scratch_key))
-                        || !self.config.matches(&self.scratch_key)
-                    {
-                        continue;
-                    }
-                    self.last_user_key.clear();
-                    self.last_user_key.extend_from_slice(&self.scratch_key);
-                    self.has_last_key = true;
-                    return true;
-                }
+                Action::Take { uk_len } => uk_len,
+            };
+            if !self
+                .merger
+                .take_entry_into(&mut self.scratch_key, &mut self.scratch_val)
+            {
+                return false;
             }
+            self.scratch_key.truncate(uk_len);
+            if self
+                .skip_point
+                .as_ref()
+                .is_some_and(|sp| sp(&self.scratch_key))
+                || !self.config.matches(&self.scratch_key)
+            {
+                continue;
+            }
+            self.last_user_key.clear();
+            self.last_user_key.extend_from_slice(&self.scratch_key);
+            self.has_last_key = true;
+            return true;
         }
     }
 
@@ -537,16 +524,7 @@ impl DBIterator {
             self.halt_on_error();
             return false;
         }
-        if self.backward_positioned {
-            self.backward_positioned = false;
-            self.prev_ov_source = None;
-            self.has_dedup_key = false;
-            if self.has_last_key {
-                use crate::types::InternalKey;
-                let seek_key = InternalKey::new(&self.last_user_key, 0, ValueType::Deletion);
-                self.merger.seek(seek_key.as_bytes());
-            }
-        }
+        self.resume_forward_after_backward();
         // Copy visibility parameters out of self: peek_key() holds a
         // mutable borrow of self.merger across the checks below.
         let snapshot = self.sequence;
