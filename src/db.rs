@@ -4144,17 +4144,44 @@ impl DB {
                 .any(|h| h.thread().id() == current_id)
     }
 
+    /// Publish compaction shutdown under the notify lock and wake every
+    /// sleeping compaction worker.
+    fn notify_compaction_shutdown(&self) {
+        let (lock, cvar) = &*self.read.compaction_notify;
+        let _guard = lock.lock();
+        self.compaction_shutdown.store(true, Ordering::Release);
+        cvar.notify_all();
+    }
+
+    /// Ask the flush worker, compaction workers, and rate limiter to stop
+    /// without joining them.
+    fn signal_background_stop(&self) {
+        self.flush_queue.stop();
+        self.notify_compaction_shutdown();
+        self.rate_limiter.stop();
+    }
+
+    /// Teardown state for the last worker exit, taking the held `LOCK` file.
+    fn take_deferred_teardown(&self) -> DeferredTeardown {
+        DeferredTeardown {
+            flush_queue: Arc::clone(&self.flush_queue),
+            storage_path: self.storage_path.clone(),
+            block_cache: Arc::clone(&self.block_cache),
+            table_cache: Arc::clone(&self.table_cache),
+            inner: Arc::clone(&self.inner),
+            super_version: Arc::clone(&self.read.super_version),
+            dir_sync: Arc::clone(&self.dir_sync),
+            lock_file: self.lock_file.lock().take(),
+            crash: self.flush_queue.is_crash_teardown(),
+        }
+    }
+
     fn stop_background_and_detach_cache(&self) {
         self.flush_queue.stop();
         if let Some(worker) = self.flush_worker.lock().take() {
             let _ = worker.join();
         }
-        {
-            let (lock, cvar) = &*self.read.compaction_notify;
-            let _guard = lock.lock();
-            self.compaction_shutdown.store(true, Ordering::Release);
-            cvar.notify_all();
-        }
+        self.notify_compaction_shutdown();
         self.rate_limiter.stop();
         for handle in self.compaction_handles.lock().drain(..) {
             let _ = handle.join();
@@ -5628,14 +5655,7 @@ impl DB {
             // Do not join the current thread. Leaving the join handles and the
             // flush-worker handle in place lets `DB::drop` recognize this
             // still-live worker and defer resource teardown to the last exit.
-            self.flush_queue.stop();
-            {
-                let (lock, cvar) = &*self.read.compaction_notify;
-                let _guard = lock.lock();
-                self.compaction_shutdown.store(true, Ordering::Release);
-                cvar.notify_all();
-            }
-            self.rate_limiter.stop();
+            self.signal_background_stop();
         } else {
             self.stop_background_and_detach_cache();
         }
@@ -5666,43 +5686,16 @@ impl Drop for DB {
             let _ = wal.sync();
         }
         if self.on_worker_or_callback_thread() {
-            self.flush_queue.stop();
-            {
-                let (lock, cvar) = &*self.read.compaction_notify;
-                let _guard = lock.lock();
-                self.compaction_shutdown.store(true, Ordering::Release);
-                cvar.notify_all();
-            }
-            self.rate_limiter.stop();
+            self.signal_background_stop();
             drop(self.flush_worker.lock().take());
             drop(mem::take(&mut *self.compaction_handles.lock()));
-            self.worker_lifecycle.defer_teardown(DeferredTeardown {
-                flush_queue: Arc::clone(&self.flush_queue),
-                storage_path: self.storage_path.clone(),
-                block_cache: Arc::clone(&self.block_cache),
-                table_cache: Arc::clone(&self.table_cache),
-                inner: Arc::clone(&self.inner),
-                super_version: Arc::clone(&self.read.super_version),
-                dir_sync: Arc::clone(&self.dir_sync),
-                lock_file: self.lock_file.lock().take(),
-                crash: self.flush_queue.is_crash_teardown(),
-            });
+            self.worker_lifecycle
+                .defer_teardown(self.take_deferred_teardown());
             return;
         }
         self.stop_background_and_detach_cache();
         self.worker_lifecycle.wait_until_stopped();
-        DeferredTeardown {
-            flush_queue: Arc::clone(&self.flush_queue),
-            storage_path: self.storage_path.clone(),
-            block_cache: Arc::clone(&self.block_cache),
-            table_cache: Arc::clone(&self.table_cache),
-            inner: Arc::clone(&self.inner),
-            super_version: Arc::clone(&self.read.super_version),
-            dir_sync: Arc::clone(&self.dir_sync),
-            lock_file: self.lock_file.lock().take(),
-            crash: self.flush_queue.is_crash_teardown(),
-        }
-        .run();
+        self.take_deferred_teardown().run();
     }
 }
 
@@ -6507,15 +6500,7 @@ mod tests {
                 .unwrap(),
             );
             // Keep the race deterministic: this test drives compaction itself.
-            {
-                let (lock, cv) = &*db.read.compaction_notify;
-                let _guard = lock.lock();
-                db.compaction_shutdown.store(true, Ordering::Release);
-                cv.notify_all();
-            }
-            for handle in db.compaction_handles.lock().drain(..) {
-                handle.join().unwrap();
-            }
+            stop_background_workers(&db);
             db.put(b"a", b"lower").unwrap();
             db.put(b"z", b"lower").unwrap();
             db.flush().unwrap();
@@ -7591,12 +7576,7 @@ mod tests {
 
     /// Join the compaction workers so a test drives compaction itself.
     fn stop_background_workers(db: &DB) {
-        {
-            let (lock, cv) = &*db.read.compaction_notify;
-            let _guard = lock.lock();
-            db.compaction_shutdown.store(true, Ordering::Release);
-            cv.notify_all();
-        }
+        db.notify_compaction_shutdown();
         for handle in db.compaction_handles.lock().drain(..) {
             handle.join().unwrap();
         }
@@ -8319,15 +8299,7 @@ mod tests {
             dir.path(),
         )
         .unwrap();
-        {
-            let (lock, cv) = &*db.read.compaction_notify;
-            let _guard = lock.lock();
-            db.compaction_shutdown.store(true, Ordering::Release);
-            cv.notify_all();
-        }
-        for handle in db.compaction_handles.lock().drain(..) {
-            handle.join().unwrap();
-        }
+        stop_background_workers(&db);
         db.put(b"k", b"v").unwrap();
         db.flush().unwrap();
 
@@ -8799,15 +8771,7 @@ mod tests {
         {
             let db = DB::open(options.clone(), dir.path()).unwrap();
             // This test drives the sweep step itself.
-            {
-                let (lock, cv) = &*db.read.compaction_notify;
-                let _guard = lock.lock();
-                db.compaction_shutdown.store(true, Ordering::Release);
-                cv.notify_all();
-            }
-            for handle in db.compaction_handles.lock().drain(..) {
-                handle.join().unwrap();
-            }
+            stop_background_workers(&db);
             db.put(b"k", b"v1").unwrap();
             db.flush().unwrap();
             db.put(b"x", b"x").unwrap();
