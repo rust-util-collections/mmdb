@@ -1432,11 +1432,18 @@ impl ClaimedCompaction {
         num_levels: usize,
         file_numbers: Arc<FileNumbers>,
         task: CompactionTask,
-        l0_inputs: Vec<u64>,
         claimed: &mut HashSet<u64>,
         snapshots: &SnapshotList,
     ) -> Self {
         let all_inputs = task.all_inputs();
+        let l0_inputs = if task.level == 0 {
+            task.input_files_level
+                .iter()
+                .map(|f| f.meta.number)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let is_bottom =
             LeveledCompaction::is_bottommost_level(version, task.level, num_levels, &all_inputs);
         let claimed_numbers: Vec<u64> = all_inputs.iter().map(|f| f.meta.number).collect();
@@ -1449,6 +1456,32 @@ impl ClaimedCompaction {
             active_snapshots: snapshots.as_sorted_vec(),
             claimed_numbers,
         }
+    }
+
+    /// Claim `task` unless any of its inputs is already present in `claimed`.
+    fn try_claim(
+        version: &Version,
+        num_levels: usize,
+        file_numbers: Arc<FileNumbers>,
+        task: CompactionTask,
+        claimed: &mut HashSet<u64>,
+        snapshots: &SnapshotList,
+    ) -> Option<Self> {
+        if task
+            .all_inputs()
+            .iter()
+            .any(|tf| claimed.contains(&tf.meta.number))
+        {
+            return None;
+        }
+        Some(Self::claim(
+            version,
+            num_levels,
+            file_numbers,
+            task,
+            claimed,
+            snapshots,
+        ))
     }
 }
 
@@ -2460,6 +2493,21 @@ impl DB {
                             }
                             .prune_candidates(candidates, should_stop);
                         };
+                        macro_rules! bg_ctx {
+                            ($snaps:expr) => {
+                                CompactionContext {
+                                    db_path: &bg_path,
+                                    table_cache: Some(&bg_table_cache),
+                                    dir_sync: &bg_dir_sync,
+                                    manifest_poisoned: &bg_read.manifest_poisoned,
+                                    options: &bg_options,
+                                    builds: &bg_read.builds,
+                                    rate_limiter: Some(&bg_rate_limiter),
+                                    stats: Some(&bg_read.stats),
+                                    active_snapshots: $snaps,
+                                }
+                            };
+                        }
                         // Run one claimed job: I/O with no lock held, install and
                         // publish under `inner`, then MANIFEST sync and SST cleanup
                         // with no lock held. Returns whether an edit was installed;
@@ -2483,17 +2531,7 @@ impl DB {
                                 let _publish_panic = PublishFailStopOnPanic(Some(&publish_panic));
 
                                 // Phase 2: I/O (no lock held)
-                                let ctx = CompactionContext {
-                                    db_path: &bg_path,
-                                    table_cache: Some(&bg_table_cache),
-                                    dir_sync: &bg_dir_sync,
-                                    manifest_poisoned: &bg_read.manifest_poisoned,
-                                    options: &bg_options,
-                                    builds: &bg_read.builds,
-                                    rate_limiter: Some(&bg_rate_limiter),
-                                    stats: Some(&bg_read.stats),
-                                    active_snapshots: &active_snapshots,
-                                };
+                                let ctx = bg_ctx!(&active_snapshots);
                                 let output = LeveledCompaction::execute_compaction_io(
                                     &ctx,
                                     &task,
@@ -2595,21 +2633,11 @@ impl DB {
                                                         &claimed,
                                                     )
                                                     .map(|task| {
-                                                        let l0_inputs: Vec<u64> = if task.level == 0
-                                                        {
-                                                            task.input_files_level
-                                                                .iter()
-                                                                .map(|f| f.meta.number)
-                                                                .collect()
-                                                        } else {
-                                                            Vec::new()
-                                                        };
                                                         ClaimedCompaction::claim(
                                                             &version,
                                                             bg_options.num_levels,
                                                             inner.versions.file_numbers.clone(),
                                                             task,
-                                                            l0_inputs,
                                                             &mut claimed,
                                                             &bg_snapshot_list,
                                                         )
@@ -2667,7 +2695,6 @@ impl DB {
                                                                 bg_options.num_levels,
                                                                 inner.versions.file_numbers.clone(),
                                                                 task,
-                                                                Vec::new(),
                                                                 &mut claimed,
                                                                 &bg_snapshot_list,
                                                             )
@@ -2709,17 +2736,7 @@ impl DB {
                                                     return Ok(());
                                                 }
                                                 blocked_by_snapshot |= !bg_snapshot_list.is_empty();
-                                                let ctx = CompactionContext {
-                                                    db_path: &bg_path,
-                                                    table_cache: Some(&bg_table_cache),
-                                                    dir_sync: &bg_dir_sync,
-                                                    manifest_poisoned: &bg_read.manifest_poisoned,
-                                                    options: &bg_options,
-                                                    builds: &bg_read.builds,
-                                                    rate_limiter: Some(&bg_rate_limiter),
-                                                    stats: Some(&bg_read.stats),
-                                                    active_snapshots: &[],
-                                                };
+                                                let ctx = bg_ctx!(&[]);
                                                 let on_sweep_error = |e: &Error| {
                                                     latch_error(format!(
                                                         "dead-key sweep error at L{level}: {e}"
@@ -3442,31 +3459,9 @@ impl DB {
                     &settled_bottom,
                 ) {
                     Some(task) => {
-                        let l0_inputs: Vec<u64> = if task.level == 0 {
-                            task.input_files_level
-                                .iter()
-                                .map(|f| f.meta.number)
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        let file_numbers = inner.versions.file_numbers.clone();
-                        let all_inputs = task.all_inputs();
-                        let is_bottom = LeveledCompaction::is_bottommost_level(
-                            &version,
-                            task.level,
-                            self.options.num_levels,
-                            &all_inputs,
-                        );
-                        // Capture the snapshot list under the DB lock, consistent
-                        // with the inputs just picked, so no concurrently-acquired
-                        // snapshot can be missed.
-                        let active_snaps = self.snapshot_list.as_sorted_vec();
                         // The flush worker also holds new L0 files claimed until its
                         // immutable generation retires. Never compact a file that is
                         // still shadowed by that memtable.
-                        let claimed_inputs: Vec<_> =
-                            all_inputs.iter().map(|tf| tf.meta.number).collect();
                         let mut claimed = self.compacting_files.lock();
                         // Re-check under the claim lock: a worker that
                         // published fail-stop without `inner` releases its
@@ -3476,46 +3471,45 @@ impl DB {
                         if let Some(fatal) = self.read.fail_stop_error() {
                             return Err(fatal);
                         }
-                        if claimed_inputs.iter().any(|n| claimed.contains(n)) {
+                        // Capture the snapshot list under the DB lock, consistent
+                        // with the inputs just picked, so no concurrently-acquired
+                        // snapshot can be missed.
+                        let Some(job) = ClaimedCompaction::try_claim(
+                            &version,
+                            self.options.num_levels,
+                            inner.versions.file_numbers.clone(),
+                            task,
+                            &mut claimed,
+                            &self.snapshot_list,
+                        ) else {
                             drop(claimed);
                             drop(inner);
                             self.compacting_files.wait_until_empty();
                             continue;
-                        }
-                        claimed.extend(claimed_inputs.iter().copied());
-                        Some((
-                            task,
-                            file_numbers,
-                            l0_inputs,
-                            is_bottom,
-                            active_snaps,
-                            claimed_inputs,
-                        ))
+                        };
+                        Some(job)
                     }
                     None => None,
                 }
             };
 
-            let Some((task, file_numbers, l0_inputs, is_bottom, active_snaps, claimed)) = pick
+            let Some(ClaimedCompaction {
+                task,
+                file_numbers,
+                l0_inputs,
+                is_bottom,
+                active_snapshots,
+                claimed_numbers,
+            }) = pick
             else {
                 break;
             };
             let _claim = CompactionClaim {
                 claims: Arc::clone(&self.compacting_files),
-                numbers: claimed,
+                numbers: claimed_numbers,
             };
 
-            let ctx = CompactionContext {
-                db_path: &self.storage_path,
-                table_cache: Some(&self.table_cache),
-                dir_sync: &self.dir_sync,
-                manifest_poisoned: &self.read.manifest_poisoned,
-                options: &self.options,
-                builds: &self.read.builds,
-                rate_limiter: Some(&self.rate_limiter),
-                stats: Some(&self.read.stats),
-                active_snapshots: &active_snaps,
-            };
+            let ctx = self.compaction_context(&active_snapshots);
             let output = match LeveledCompaction::execute_compaction_io(
                 &ctx,
                 &task,
@@ -5040,10 +5034,6 @@ impl DB {
     /// and write stalls wait for it and pick again. A write stall also latches
     /// failure before releasing its claim, so no worker retries those inputs.
     fn drain_l0(&self, mode: L0Drain) -> Result<()> {
-        let force_opts = DbOptions {
-            l0_compaction_trigger: 1,
-            ..self.options.clone()
-        };
         let mut installed = false;
         loop {
             // Phase 1: pick and claim (short lock). Only L0 work: deeper
@@ -5063,19 +5053,13 @@ impl DB {
                 }
                 match LeveledCompaction::pick_l0_compaction(&version, &claimed) {
                     Some(task) => {
-                        let l0_inputs: Vec<u64> = task
-                            .input_files_level
-                            .iter()
-                            .map(|f| f.meta.number)
-                            .collect();
                         // `claim` captures the snapshot list under the DB
                         // lock, consistent with the inputs just picked.
                         let job = ClaimedCompaction::claim(
                             &version,
-                            force_opts.num_levels,
+                            self.options.num_levels,
                             inner.versions.file_numbers.clone(),
                             task,
-                            l0_inputs,
                             &mut claimed,
                             &self.snapshot_list,
                         );
@@ -5120,17 +5104,7 @@ impl DB {
                 .then_some(PublishFailStopOnPanic(Some(&publish_panic)));
 
             // Phase 2: I/O (no lock held)
-            let ctx = CompactionContext {
-                db_path: &self.storage_path,
-                table_cache: Some(&self.table_cache),
-                dir_sync: &self.dir_sync,
-                manifest_poisoned: &self.read.manifest_poisoned,
-                options: &force_opts,
-                builds: &self.read.builds,
-                rate_limiter: Some(&self.rate_limiter),
-                stats: Some(&self.read.stats),
-                active_snapshots: &active_snapshots,
-            };
+            let ctx = self.compaction_context(&active_snapshots);
             let output =
                 LeveledCompaction::execute_compaction_io(&ctx, &task, &file_numbers, is_bottom)
                     .map_err(|e| self.l0_drain_error(mode, e))
@@ -5202,6 +5176,23 @@ impl DB {
         }
     }
 
+    fn compaction_context<'a>(
+        &'a self,
+        active_snapshots: &'a [SequenceNumber],
+    ) -> CompactionContext<'a> {
+        CompactionContext {
+            db_path: &self.storage_path,
+            table_cache: Some(&self.table_cache),
+            dir_sync: &self.dir_sync,
+            manifest_poisoned: &self.read.manifest_poisoned,
+            options: &self.options,
+            builds: &self.read.builds,
+            rate_limiter: Some(&self.rate_limiter),
+            stats: Some(&self.read.stats),
+            active_snapshots,
+        }
+    }
+
     fn level_rewrite(&self) -> LevelRewrite<'_> {
         LevelRewrite {
             inner: &self.inner,
@@ -5228,17 +5219,7 @@ impl DB {
             self.signal_compaction_unless_fail_stopped();
             return Err(e);
         }
-        let ctx = CompactionContext {
-            db_path: &self.storage_path,
-            table_cache: Some(&self.table_cache),
-            dir_sync: &self.dir_sync,
-            manifest_poisoned: &self.read.manifest_poisoned,
-            options: &self.options,
-            builds: &self.read.builds,
-            rate_limiter: Some(&self.rate_limiter),
-            stats: Some(&self.read.stats),
-            active_snapshots: &[],
-        };
+        let ctx = self.compaction_context(&[]);
         for level in (1..self.options.num_levels).rev() {
             self.level_rewrite()
                 .run(level, &ctx, false)
@@ -12353,17 +12334,7 @@ mod tests {
             let l0_num = task.input_files_level[0].meta.number;
             (task, inner.versions.file_numbers.clone(), l0_num)
         };
-        let ctx = CompactionContext {
-            db_path: &db.storage_path,
-            table_cache: Some(&db.table_cache),
-            dir_sync: &db.dir_sync,
-            manifest_poisoned: &db.read.manifest_poisoned,
-            options: &db.options,
-            builds: &db.read.builds,
-            rate_limiter: Some(&db.rate_limiter),
-            stats: Some(&db.read.stats),
-            active_snapshots: &[],
-        };
+        let ctx = db.compaction_context(&[]);
         let output =
             LeveledCompaction::execute_compaction_io(&ctx, &task, &file_numbers, true).unwrap();
 
@@ -12789,17 +12760,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = open_picker_test_db(dir.path());
         publish_fail_stop_on_next_claim_lock(&db);
-        let ctx = CompactionContext {
-            db_path: &db.storage_path,
-            table_cache: Some(&db.table_cache),
-            dir_sync: &db.dir_sync,
-            manifest_poisoned: &db.read.manifest_poisoned,
-            options: &db.options,
-            builds: &db.read.builds,
-            rate_limiter: Some(&db.rate_limiter),
-            stats: Some(&db.read.stats),
-            active_snapshots: &[],
-        };
+        let ctx = db.compaction_context(&[]);
         let err = db.level_rewrite().run(1, &ctx, false).err().unwrap();
         assert_eq!(err.kind(), ErrorKind::Background);
         assert_eq!(db.close().unwrap_err().kind(), ErrorKind::Background);
