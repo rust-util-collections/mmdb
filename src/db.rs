@@ -1049,6 +1049,68 @@ impl LevelRewrite<'_> {
     }
 }
 
+macro_rules! apply_dir_flock_cfg {
+    ($pred:meta, yes, $($item:item)+) => {
+        $(#[cfg($pred)] $item)+
+    };
+    ($pred:meta, no, $($item:item)+) => {
+        $(#[cfg(not($pred))] $item)+
+    };
+    ($pred:meta, test_const, $vis:vis $name:ident) => {
+        #[cfg(test)]
+        $vis const $name: bool = cfg!($pred);
+    };
+}
+
+// `libc 0.2.191` provides `flock` and every `LOCK_*` flag on exactly these
+// Unix targets. Define the predicate once and gate acquisition, unlock, test
+// hooks, and lock-exclusion tests through this macro.
+macro_rules! dir_flock {
+    ($mode:ident, $($rest:tt)+) => {
+        apply_dir_flock_cfg!(
+            all(
+                unix,
+                any(
+                    target_vendor = "apple",
+                    target_os = "aix",
+                    target_os = "android",
+                    target_os = "cygwin",
+                    target_os = "dragonfly",
+                    target_os = "emscripten",
+                    target_os = "freebsd",
+                    target_os = "fuchsia",
+                    target_os = "haiku",
+                    target_os = "hurd",
+                    target_os = "illumos",
+                    target_os = "l4re",
+                    target_os = "linux",
+                    target_os = "netbsd",
+                    target_os = "nto",
+                    target_os = "openbsd",
+                    target_os = "qnx",
+                    target_os = "redox",
+                )
+            ),
+            $mode,
+            $($rest)+
+        );
+    };
+}
+
+dir_flock!(test_const, pub(super) DIR_FLOCK_SUPPORTED);
+
+dir_flock!(
+    yes,
+    fn unlock_dir_flock(file: &fs::File) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `file` is open for the whole call and is the fd that acquired
+        // the flock.
+        let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+    }
+);
+
+dir_flock!(no, fn unlock_dir_flock(_file: &fs::File) {});
+
 /// The `LOCK` file holding the directory flock. On targets where MMDB enables
 /// `flock`-based locking, dropping it calls `LOCK_UN` before the fd closes:
 /// flock belongs to the open file description, and a plain close releases it
@@ -1059,45 +1121,47 @@ impl LevelRewrite<'_> {
 /// the open path's error returns as well as the constructed `DB`.
 struct DirLock(fs::File);
 
+impl DirLock {
+    fn acquire(db_path: &Path, read_only: bool) -> Result<Option<Self>> {
+        let lock_path = db_path.join("LOCK");
+        match directory::verify_openable_store_path(&lock_path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if read_only {
+                    return Ok(None);
+                }
+            }
+            Err(e) => {
+                return Err(e).with_ctx(|| format!("checking LOCK {}", lock_path.display()));
+            }
+        }
+        let file = if read_only {
+            OpenOptions::new()
+                .read(true)
+                .open(&lock_path)
+                .with_ctx(|| format!("opening LOCK {}", lock_path.display()))?
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .ctx()?
+        };
+        acquire_dir_flock(&file, &lock_path, db_path, read_only)?;
+        #[cfg(test)]
+        if !read_only && let Some(hook) = AFTER_DIRECTORY_LOCK.with(|hook| hook.borrow_mut().take())
+        {
+            hook(&file);
+        }
+        Ok(Some(Self(file)))
+    }
+}
+
 impl Drop for DirLock {
     fn drop(&mut self) {
-        // Keep the retained handle read on every target: the unlock branch
-        // below is compiled out where the fallback does not call `flock`, and
-        // the fd must not become dead private state under `-D warnings`.
-        let _ = &self.0;
-        // `libc 0.2.191` provides `flock` and every `LOCK_*` flag on exactly
-        // these Unix targets. Keep this predicate identical at every
-        // directory-lock gate: acquisition, unlock, the test hook, and tests
-        // that assert writer or reader exclusion.
-        #[cfg(all(
-            unix,
-            any(
-                target_vendor = "apple",
-                target_os = "aix",
-                target_os = "android",
-                target_os = "cygwin",
-                target_os = "dragonfly",
-                target_os = "emscripten",
-                target_os = "freebsd",
-                target_os = "fuchsia",
-                target_os = "haiku",
-                target_os = "hurd",
-                target_os = "illumos",
-                target_os = "l4re",
-                target_os = "linux",
-                target_os = "netbsd",
-                target_os = "nto",
-                target_os = "openbsd",
-                target_os = "qnx",
-                target_os = "redox",
-            )
-        ))]
-        {
-            use std::os::fd::AsRawFd;
-            // SAFETY: `self.0` is open for the whole call and is the fd that
-            // acquired the flock.
-            let _ = unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-        }
+        unlock_dir_flock(&self.0);
     }
 }
 
@@ -1606,104 +1670,78 @@ thread_local! {
     /// the unlocked fallback where no `flock` is taken.
     static AFTER_DIRECTORY_LOCK: std::cell::RefCell<Option<DirectoryLockHook>> =
         const { std::cell::RefCell::new(None) };
-    /// Makes the next supported `flock` call on this thread fail with this
-    /// errno.
-    #[cfg(all(
-        unix,
-        any(
-            target_vendor = "apple",
-            target_os = "aix",
-            target_os = "android",
-            target_os = "cygwin",
-            target_os = "dragonfly",
-            target_os = "emscripten",
-            target_os = "freebsd",
-            target_os = "fuchsia",
-            target_os = "haiku",
-            target_os = "hurd",
-            target_os = "illumos",
-            target_os = "l4re",
-            target_os = "linux",
-            target_os = "netbsd",
-            target_os = "nto",
-            target_os = "openbsd",
-            target_os = "qnx",
-            target_os = "redox",
-        )
-    ))]
-    static FAIL_NEXT_FLOCK_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
 }
 
-#[cfg(all(
-    unix,
-    any(
-        target_vendor = "apple",
-        target_os = "aix",
-        target_os = "android",
-        target_os = "cygwin",
-        target_os = "dragonfly",
-        target_os = "emscripten",
-        target_os = "freebsd",
-        target_os = "fuchsia",
-        target_os = "haiku",
-        target_os = "hurd",
-        target_os = "illumos",
-        target_os = "l4re",
-        target_os = "linux",
-        target_os = "netbsd",
-        target_os = "nto",
-        target_os = "openbsd",
-        target_os = "qnx",
-        target_os = "redox",
-    )
-))]
-fn acquire_dir_flock(
-    file: &fs::File,
-    lock_path: &Path,
-    db_path: &Path,
-    read_only: bool,
-) -> Result<()> {
-    use std::os::fd::AsRawFd;
-
-    let op = if read_only {
-        libc::LOCK_SH
-    } else {
-        libc::LOCK_EX
-    };
-    let err = loop {
-        #[cfg(test)]
-        if let Some(errno) = FAIL_NEXT_FLOCK_ERRNO.with(|cell| cell.take()) {
-            break io::Error::from_raw_os_error(errno);
-        }
-        // SAFETY: flock only observes the valid fd borrowed from `file`.
-        let ret = unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) };
-        if ret == 0 {
-            return Ok(());
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        break err;
-    };
-    if err.kind() == io::ErrorKind::WouldBlock {
-        let msg = if read_only {
-            format!(
-                "failed to lock DB directory {} for reading: {} (is a writer using it?)",
-                db_path.display(),
-                err
-            )
-        } else {
-            format!(
-                "failed to lock DB directory {}: {} (is another process using it?)",
-                db_path.display(),
-                err
-            )
-        };
-        return Err(Error::invalid_argument(msg));
+dir_flock!(
+    yes,
+    #[cfg(test)]
+    thread_local! {
+        /// Makes the next supported `flock` call on this thread fail with this
+        /// errno.
+        static FAIL_NEXT_FLOCK_ERRNO: std::cell::Cell<Option<i32>> =
+            const { std::cell::Cell::new(None) };
     }
-    Err(err).with_ctx(|| format!("locking LOCK {}", lock_path.display()))
-}
+
+    fn acquire_dir_flock(
+        file: &fs::File,
+        lock_path: &Path,
+        db_path: &Path,
+        read_only: bool,
+    ) -> Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let op = if read_only {
+            libc::LOCK_SH
+        } else {
+            libc::LOCK_EX
+        };
+        let err = loop {
+            #[cfg(test)]
+            if let Some(errno) = FAIL_NEXT_FLOCK_ERRNO.with(|cell| cell.take()) {
+                break io::Error::from_raw_os_error(errno);
+            }
+            // SAFETY: flock only observes the valid fd borrowed from `file`.
+            let ret = unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) };
+            if ret == 0 {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break err;
+        };
+        if err.kind() == io::ErrorKind::WouldBlock {
+            let msg = if read_only {
+                format!(
+                    "failed to lock DB directory {} for reading: {} (is a writer using it?)",
+                    db_path.display(),
+                    err
+                )
+            } else {
+                format!(
+                    "failed to lock DB directory {}: {} (is another process using it?)",
+                    db_path.display(),
+                    err
+                )
+            };
+            return Err(Error::invalid_argument(msg));
+        }
+        Err(err).with_ctx(|| format!("locking LOCK {}", lock_path.display()))
+    }
+);
+
+dir_flock!(
+    no,
+    fn acquire_dir_flock(
+        _file: &fs::File,
+        _lock_path: &Path,
+        _db_path: &Path,
+        _read_only: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+);
 
 /// Read the `u32` little-endian length-prefixed `field` of WAL batch entry
 /// `entry` at `*offset` and advance past it. A short length prefix or body is
@@ -1901,91 +1939,7 @@ impl DB {
         // without write intent and take LOCK_SH. Immutable snapshots that do
         // not contain LOCK proceed unlocked by design, as does every target
         // using the documented unlocked fallback.
-        let lock_file = if read_only {
-            let lock_path = path.join("LOCK");
-            match directory::verify_openable_store_path(&lock_path) {
-                Ok(()) => {
-                    let file = OpenOptions::new()
-                        .read(true)
-                        .open(&lock_path)
-                        .with_ctx(|| format!("opening LOCK {}", lock_path.display()))?;
-                    #[cfg(all(
-                        unix,
-                        any(
-                            target_vendor = "apple",
-                            target_os = "aix",
-                            target_os = "android",
-                            target_os = "cygwin",
-                            target_os = "dragonfly",
-                            target_os = "emscripten",
-                            target_os = "freebsd",
-                            target_os = "fuchsia",
-                            target_os = "haiku",
-                            target_os = "hurd",
-                            target_os = "illumos",
-                            target_os = "l4re",
-                            target_os = "linux",
-                            target_os = "netbsd",
-                            target_os = "nto",
-                            target_os = "openbsd",
-                            target_os = "qnx",
-                            target_os = "redox",
-                        )
-                    ))]
-                    acquire_dir_flock(&file, &lock_path, &path, true)?;
-                    Some(DirLock(file))
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => {
-                    return Err(e).with_ctx(|| format!("checking LOCK {}", lock_path.display()));
-                }
-            }
-        } else {
-            let lock_path = path.join("LOCK");
-            match directory::verify_openable_store_path(&lock_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(e).with_ctx(|| format!("checking LOCK {}", lock_path.display()));
-                }
-            }
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .open(&lock_path)
-                .ctx()?;
-            #[cfg(all(
-                unix,
-                any(
-                    target_vendor = "apple",
-                    target_os = "aix",
-                    target_os = "android",
-                    target_os = "cygwin",
-                    target_os = "dragonfly",
-                    target_os = "emscripten",
-                    target_os = "freebsd",
-                    target_os = "fuchsia",
-                    target_os = "haiku",
-                    target_os = "hurd",
-                    target_os = "illumos",
-                    target_os = "l4re",
-                    target_os = "linux",
-                    target_os = "netbsd",
-                    target_os = "nto",
-                    target_os = "openbsd",
-                    target_os = "qnx",
-                    target_os = "redox",
-                )
-            ))]
-            acquire_dir_flock(&file, &lock_path, &path, false)?;
-            #[cfg(test)]
-            if let Some(hook) = AFTER_DIRECTORY_LOCK.with(|hook| hook.borrow_mut().take()) {
-                hook(&file);
-            }
-            Some(DirLock(file))
-        };
+        let lock_file = DirLock::acquire(&path, read_only)?;
 
         // Create caches and infra
         let block_cache = Arc::new(match options.block_cache {
@@ -8396,63 +8350,43 @@ mod tests {
         );
     }
 
-    /// Regression: open error paths closed the lock file without `LOCK_UN`.
-    /// flock belongs to the open file description, so while another
-    /// reference to it outlived the close, the failed open kept the lock and
-    /// a same-process retry could not open the store.
-    #[cfg(all(
-        unix,
-        any(
-            target_vendor = "apple",
-            target_os = "aix",
-            target_os = "android",
-            target_os = "cygwin",
-            target_os = "dragonfly",
-            target_os = "emscripten",
-            target_os = "freebsd",
-            target_os = "fuchsia",
-            target_os = "haiku",
-            target_os = "hurd",
-            target_os = "illumos",
-            target_os = "l4re",
-            target_os = "linux",
-            target_os = "netbsd",
-            target_os = "nto",
-            target_os = "openbsd",
-            target_os = "qnx",
-            target_os = "redox",
-        )
-    ))]
-    #[test]
-    fn failed_open_releases_the_directory_lock() {
-        use std::cell::RefCell;
-        use std::rc::Rc;
+    dir_flock!(
+        yes,
+        /// Regression: open error paths closed the lock file without `LOCK_UN`.
+        /// flock belongs to the open file description, so while another
+        /// reference to it outlived the close, the failed open kept the lock and
+        /// a same-process retry could not open the store.
+        #[test]
+        fn failed_open_releases_the_directory_lock() {
+            use std::cell::RefCell;
+            use std::rc::Rc;
 
-        let dir = tempfile::tempdir().unwrap();
-        DB::open(DbOptions::default(), dir.path())
-            .unwrap()
-            .close()
-            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            DB::open(DbOptions::default(), dir.path())
+                .unwrap()
+                .close()
+                .unwrap();
 
-        // A second reference to the lock's open file description, standing in
-        // for a deferred final `fput` or a descriptor shared with a child.
-        let shared: Rc<RefCell<Option<fs::File>>> = Rc::default();
-        let slot = Rc::clone(&shared);
-        AFTER_DIRECTORY_LOCK.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move |file: &fs::File| {
-                *slot.borrow_mut() = Some(file.try_clone().unwrap());
-            }));
-        });
-        FAIL_COMPACTION_SPAWN_AT.with(|f| f.set(Some(0)));
-        let result = DB::open(DbOptions::default(), dir.path());
-        FAIL_COMPACTION_SPAWN_AT.with(|f| f.set(None));
-        assert!(result.is_err(), "the injected spawn failure must fail open");
-        let shared_fd = shared.borrow_mut().take().expect("lock hook ran");
+            // A second reference to the lock's open file description, standing in
+            // for a deferred final `fput` or a descriptor shared with a child.
+            let shared: Rc<RefCell<Option<fs::File>>> = Rc::default();
+            let slot = Rc::clone(&shared);
+            AFTER_DIRECTORY_LOCK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |file: &fs::File| {
+                    *slot.borrow_mut() = Some(file.try_clone().unwrap());
+                }));
+            });
+            FAIL_COMPACTION_SPAWN_AT.with(|f| f.set(Some(0)));
+            let result = DB::open(DbOptions::default(), dir.path());
+            FAIL_COMPACTION_SPAWN_AT.with(|f| f.set(None));
+            assert!(result.is_err(), "the injected spawn failure must fail open");
+            let shared_fd = shared.borrow_mut().take().expect("lock hook ran");
 
-        let reopened = DB::open_read_only(dir.path());
-        assert!(reopened.is_ok(), "{:?}", reopened.err());
-        drop(shared_fd);
-    }
+            let reopened = DB::open_read_only(dir.path());
+            assert!(reopened.is_ok(), "{:?}", reopened.err());
+            drop(shared_fd);
+        }
+    );
 
     /// Regression: the background loops never re-checked `compaction_shutdown`,
     /// so `close()` joined workers only after every pending compaction ran.
@@ -10054,43 +9988,23 @@ mod tests {
         assert!(db.lock_file.lock().is_none());
     }
 
-    #[cfg(all(
-        unix,
-        any(
-            target_vendor = "apple",
-            target_os = "aix",
-            target_os = "android",
-            target_os = "cygwin",
-            target_os = "dragonfly",
-            target_os = "emscripten",
-            target_os = "freebsd",
-            target_os = "fuchsia",
-            target_os = "haiku",
-            target_os = "hurd",
-            target_os = "illumos",
-            target_os = "l4re",
-            target_os = "linux",
-            target_os = "netbsd",
-            target_os = "nto",
-            target_os = "openbsd",
-            target_os = "qnx",
-            target_os = "redox",
-        )
-    ))]
-    #[test]
-    fn test_directory_lock_prevents_double_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let _db = open_test_db(dir.path());
-        // Attempting to open the same directory again should fail
-        let result = DB::open(
-            DbOptions {
-                create_if_missing: true,
-                ..Default::default()
-            },
-            dir.path(),
-        );
-        assert!(result.is_err(), "double-open should fail with lock error");
-    }
+    dir_flock!(
+        yes,
+        #[test]
+        fn test_directory_lock_prevents_double_open() {
+            let dir = tempfile::tempdir().unwrap();
+            let _db = open_test_db(dir.path());
+            // Attempting to open the same directory again should fail
+            let result = DB::open(
+                DbOptions {
+                    create_if_missing: true,
+                    ..Default::default()
+                },
+                dir.path(),
+            );
+            assert!(result.is_err(), "double-open should fail with lock error");
+        }
+    );
 
     #[test]
     fn test_many_keys() {
@@ -11247,69 +11161,16 @@ mod tests {
                     }
                     // Even after teardown started on the subcompaction worker,
                     // `LOCK` must stay held while workers are still live.
-                    #[cfg(all(
-                        unix,
-                        any(
-                            target_vendor = "apple",
-                            target_os = "aix",
-                            target_os = "android",
-                            target_os = "cygwin",
-                            target_os = "dragonfly",
-                            target_os = "emscripten",
-                            target_os = "freebsd",
-                            target_os = "fuchsia",
-                            target_os = "haiku",
-                            target_os = "hurd",
-                            target_os = "illumos",
-                            target_os = "l4re",
-                            target_os = "linux",
-                            target_os = "netbsd",
-                            target_os = "nto",
-                            target_os = "openbsd",
-                            target_os = "qnx",
-                            target_os = "redox",
-                        )
-                    ))]
-                    {
-                        let probe = DB::open(
+                    let held = !DIR_FLOCK_SUPPORTED
+                        || DB::open(
                             DbOptions::default()
                                 .with_num_levels(3)
                                 .with_max_subcompactions(2)
                                 .with_max_bytes_for_level_base(128),
                             &self.storage_path,
-                        );
-                        self.lock_held_during_work
-                            .store(probe.is_err(), Ordering::Release);
-                    }
-                    #[cfg(not(all(
-                        unix,
-                        any(
-                            target_vendor = "apple",
-                            target_os = "aix",
-                            target_os = "android",
-                            target_os = "cygwin",
-                            target_os = "dragonfly",
-                            target_os = "emscripten",
-                            target_os = "freebsd",
-                            target_os = "fuchsia",
-                            target_os = "haiku",
-                            target_os = "hurd",
-                            target_os = "illumos",
-                            target_os = "l4re",
-                            target_os = "linux",
-                            target_os = "netbsd",
-                            target_os = "nto",
-                            target_os = "openbsd",
-                            target_os = "qnx",
-                            target_os = "redox",
                         )
-                    )))]
-                    {
-                        // The path is only probed on flock targets; read it in
-                        // the fallback so the fixture field stays used.
-                        let _ = &self.storage_path;
-                        self.lock_held_during_work.store(true, Ordering::Release);
-                    }
+                        .is_err();
+                    self.lock_held_during_work.store(held, Ordering::Release);
                 }
                 CompactionFilterDecision::Keep
             }
@@ -13739,69 +13600,49 @@ mod tests {
         db.close().unwrap();
     }
 
-    #[cfg(all(
-        unix,
-        any(
-            target_vendor = "apple",
-            target_os = "aix",
-            target_os = "android",
-            target_os = "cygwin",
-            target_os = "dragonfly",
-            target_os = "emscripten",
-            target_os = "freebsd",
-            target_os = "fuchsia",
-            target_os = "haiku",
-            target_os = "hurd",
-            target_os = "illumos",
-            target_os = "l4re",
-            target_os = "linux",
-            target_os = "netbsd",
-            target_os = "nto",
-            target_os = "openbsd",
-            target_os = "qnx",
-            target_os = "redox",
-        )
-    ))]
-    #[test]
-    fn unix_flock_distinguishes_contention_from_os_lock_failures() {
-        use std::error::Error as StdError;
+    dir_flock!(
+        yes,
+        #[test]
+        fn unix_flock_distinguishes_contention_from_os_lock_failures() {
+            use std::error::Error as StdError;
 
-        let dir = tempfile::tempdir().unwrap();
-        let path = fs::canonicalize(dir.path()).unwrap();
-        let lock_path = path.join("LOCK");
-        let writer = DB::open(DbOptions::default(), &path).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = fs::canonicalize(dir.path()).unwrap();
+            let lock_path = path.join("LOCK");
+            let writer = DB::open(DbOptions::default(), &path).unwrap();
 
-        // Real WouldBlock contention reports InvalidArgument in both open modes.
-        let err_rw = DB::open(DbOptions::default(), &path)
-            .err()
-            .expect("competing writable open must fail");
-        assert_eq!(err_rw.kind(), ErrorKind::InvalidArgument);
-        let err_ro = DB::open_read_only(&path)
-            .err()
-            .expect("competing read-only open must fail");
-        assert_eq!(err_ro.kind(), ErrorKind::InvalidArgument);
-        writer.close().unwrap();
+            // Real WouldBlock contention reports InvalidArgument in both open modes.
+            let err_rw = DB::open(DbOptions::default(), &path)
+                .err()
+                .expect("competing writable open must fail");
+            assert_eq!(err_rw.kind(), ErrorKind::InvalidArgument);
+            let err_ro = DB::open_read_only(&path)
+                .err()
+                .expect("competing read-only open must fail");
+            assert_eq!(err_ro.kind(), ErrorKind::InvalidArgument);
+            writer.close().unwrap();
 
-        // Non-WouldBlock OS lock failures (e.g. ENOLCK) report ErrorKind::Io
-        // with the original io::Error source and the LOCK pathname.
-        for read_only in [false, true] {
-            FAIL_NEXT_FLOCK_ERRNO.with(|cell| cell.set(Some(libc::ENOLCK)));
-            let err = if read_only {
-                DB::open_read_only(&path)
-            } else {
-                DB::open(DbOptions::default(), &path)
+            // Non-WouldBlock OS lock failures (e.g. ENOLCK) report ErrorKind::Io
+            // with the original io::Error source and the LOCK pathname.
+            for read_only in [false, true] {
+                FAIL_NEXT_FLOCK_ERRNO.with(|cell| cell.set(Some(libc::ENOLCK)));
+                let err = if read_only {
+                    DB::open_read_only(&path)
+                } else {
+                    DB::open(DbOptions::default(), &path)
+                }
+                .err()
+                .expect("ENOLCK must fail open");
+                assert_eq!(err.kind(), ErrorKind::Io);
+                let io_src = StdError::source(&err)
+                    .and_then(|source| source.downcast_ref::<io::Error>())
+                    .expect("flock I/O failure must preserve io::Error source");
+                assert_eq!(io_src.raw_os_error(), Some(libc::ENOLCK));
+                assert!(
+                    err.to_string().contains(&lock_path.display().to_string()),
+                    "flock I/O failure must name LOCK path: {err}"
+                );
             }
-            .err()
-            .expect("ENOLCK must fail open");
-            assert_eq!(err.kind(), ErrorKind::Io);
-            let io_src = StdError::source(&err)
-                .and_then(|source| source.downcast_ref::<io::Error>())
-                .expect("flock I/O failure must preserve io::Error source");
-            assert_eq!(io_src.raw_os_error(), Some(libc::ENOLCK));
-            assert!(
-                err.to_string().contains(&lock_path.display().to_string()),
-                "flock I/O failure must name LOCK path: {err}"
-            );
         }
-    }
+    );
 }

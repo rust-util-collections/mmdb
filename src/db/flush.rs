@@ -1448,63 +1448,9 @@ mod tests {
                     // Even after teardown started on `mmdb-flush`, `LOCK` must
                     // stay held while the worker finishes. Use the same
                     // platform predicate as directory lock acquisition.
-                    #[cfg(all(
-                        unix,
-                        any(
-                            target_vendor = "apple",
-                            target_os = "aix",
-                            target_os = "android",
-                            target_os = "cygwin",
-                            target_os = "dragonfly",
-                            target_os = "emscripten",
-                            target_os = "freebsd",
-                            target_os = "fuchsia",
-                            target_os = "haiku",
-                            target_os = "hurd",
-                            target_os = "illumos",
-                            target_os = "l4re",
-                            target_os = "linux",
-                            target_os = "netbsd",
-                            target_os = "nto",
-                            target_os = "openbsd",
-                            target_os = "qnx",
-                            target_os = "redox",
-                        )
-                    ))]
-                    {
-                        let probe = DB::open(options(), &self.storage_path);
-                        self.lock_held_during_flush
-                            .store(probe.is_err(), Ordering::Release);
-                    }
-                    #[cfg(not(all(
-                        unix,
-                        any(
-                            target_vendor = "apple",
-                            target_os = "aix",
-                            target_os = "android",
-                            target_os = "cygwin",
-                            target_os = "dragonfly",
-                            target_os = "emscripten",
-                            target_os = "freebsd",
-                            target_os = "fuchsia",
-                            target_os = "haiku",
-                            target_os = "hurd",
-                            target_os = "illumos",
-                            target_os = "l4re",
-                            target_os = "linux",
-                            target_os = "netbsd",
-                            target_os = "nto",
-                            target_os = "openbsd",
-                            target_os = "qnx",
-                            target_os = "redox",
-                        )
-                    )))]
-                    {
-                        // The path is only probed on flock targets; read it in
-                        // the fallback so the fixture field stays used.
-                        let _ = &self.storage_path;
-                        self.lock_held_during_flush.store(true, Ordering::Release);
-                    }
+                    let held = !super::DIR_FLOCK_SUPPORTED
+                        || DB::open(options(), &self.storage_path).is_err();
+                    self.lock_held_during_flush.store(held, Ordering::Release);
                 }
             }
             fn finish_block(&mut self) -> Vec<u8> {

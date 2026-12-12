@@ -182,71 +182,53 @@ fn read_only_ignores_writer_only_open_options() {
         target_os = "redox",
     )
 ))]
-#[test]
-fn directory_lock_reopen_does_not_see_stale_flock() {
-    // close/fput can defer releasing a flock. A same-process reopen must not
-    // observe EAGAIN after the previous handle has been dropped.
-    for _ in 0..20 {
+mod flock_tests {
+    use super::*;
+
+    #[test]
+    fn directory_lock_reopen_does_not_see_stale_flock() {
+        // close/fput can defer releasing a flock. A same-process reopen must not
+        // observe EAGAIN after the previous handle has been dropped.
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let db = DB::open(DbOptions::default(), path).unwrap();
+            db.put(b"k", b"v").unwrap();
+            db.simulate_crash();
+            let reader = DB::open_read_only(path).unwrap();
+            assert_eq!(reader.get(b"k").unwrap().as_deref(), Some(b"v".as_slice()));
+            drop(reader);
+
+            let first = DB::open_read_only(path).unwrap();
+            let second = DB::open_read_only(path).unwrap();
+            drop(first);
+            drop(second);
+            let writer =
+                DB::open(DbOptions::default().with_create_if_missing(false), path).unwrap();
+            writer.close().unwrap();
+        }
+    }
+
+    #[test]
+    fn read_only_handles_share_lock_and_exclude_writers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let db = DB::open(DbOptions::default(), path).unwrap();
-        db.put(b"k", b"v").unwrap();
-        db.simulate_crash();
-        let reader = DB::open_read_only(path).unwrap();
-        assert_eq!(reader.get(b"k").unwrap().as_deref(), Some(b"v".as_slice()));
-        drop(reader);
+        db.close().unwrap();
+        drop(db);
 
         let first = DB::open_read_only(path).unwrap();
         let second = DB::open_read_only(path).unwrap();
+        let writer = DB::open(DbOptions::default().with_create_if_missing(false), path);
+        assert!(writer.is_err(), "LOCK_EX must conflict with shared readers");
+
         drop(first);
         drop(second);
         let writer = DB::open(DbOptions::default().with_create_if_missing(false), path).unwrap();
+        let reader = DB::open_read_only(path);
+        assert!(reader.is_err(), "LOCK_SH must conflict with a live writer");
         writer.close().unwrap();
     }
-}
-
-#[cfg(all(
-    unix,
-    any(
-        target_vendor = "apple",
-        target_os = "aix",
-        target_os = "android",
-        target_os = "cygwin",
-        target_os = "dragonfly",
-        target_os = "emscripten",
-        target_os = "freebsd",
-        target_os = "fuchsia",
-        target_os = "haiku",
-        target_os = "hurd",
-        target_os = "illumos",
-        target_os = "l4re",
-        target_os = "linux",
-        target_os = "netbsd",
-        target_os = "nto",
-        target_os = "openbsd",
-        target_os = "qnx",
-        target_os = "redox",
-    )
-))]
-#[test]
-fn read_only_handles_share_lock_and_exclude_writers() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path();
-    let db = DB::open(DbOptions::default(), path).unwrap();
-    db.close().unwrap();
-    drop(db);
-
-    let first = DB::open_read_only(path).unwrap();
-    let second = DB::open_read_only(path).unwrap();
-    let writer = DB::open(DbOptions::default().with_create_if_missing(false), path);
-    assert!(writer.is_err(), "LOCK_EX must conflict with shared readers");
-
-    drop(first);
-    drop(second);
-    let writer = DB::open(DbOptions::default().with_create_if_missing(false), path).unwrap();
-    let reader = DB::open_read_only(path);
-    assert!(reader.is_err(), "LOCK_SH must conflict with a live writer");
-    writer.close().unwrap();
 }
 
 const STORE_TRACE: &str = "trace=open,openat,creat,write,writev,pwrite64,pwritev,pwritev2,truncate,ftruncate,rename,renameat,renameat2,unlink,unlinkat,mkdir,mkdirat,rmdir,fsync,fdatasync";
