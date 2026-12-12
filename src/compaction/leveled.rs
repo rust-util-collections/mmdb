@@ -31,7 +31,7 @@ use crate::options::{CompactionFilterDecision, DbOptions};
 use crate::rate_limiter::RateLimiter;
 use crate::sst::SstBuilds;
 use crate::sst::range::RangeFragment;
-use crate::sst::table_builder::{META_BLOCK_SPLIT_THRESHOLD, TableBuildOptions, TableBuilder};
+use crate::sst::table_builder::{META_BLOCK_SPLIT_THRESHOLD, TableBuilder};
 use crate::sst::table_reader::TableIterator;
 use crate::stats::DbStats;
 use crate::types::{
@@ -438,7 +438,6 @@ struct SubCompactionParams<'a> {
     target_level: usize,
     is_bottommost: bool,
     deeper_disjoint_levels: Option<&'a [Arc<LevelFiles>]>,
-    build_opts: &'a TableBuildOptions,
     oldest_snapshot_seq: SequenceNumber,
     pending: &'a PendingSsts<'a>,
     range_fragments: &'a [RangeFragment],
@@ -884,14 +883,8 @@ fn execute_sub_compaction_io(
         if builder.is_none() {
             let (num, file) = params.pending.create_file().ctx()?;
             current_file_number = num;
-            let mut opts = params.build_opts.clone();
-            opts.block_property_collectors = ctx
-                .options
-                .block_property_collectors
-                .iter()
-                .map(|f| f())
-                .collect();
-            let mut output = TableBuilder::from_file(file, opts);
+            let mut output =
+                TableBuilder::from_file(file, ctx.options.table_build_options(params.target_level));
             output.start_output(ctx.active_snapshots, std::mem::take(&mut carry));
             builder = Some(output);
             current_size = 0;
@@ -1413,23 +1406,6 @@ impl LeveledCompaction {
             .copied()
             .unwrap_or(SequenceNumber::MAX);
 
-        let target_compression = if !ctx.options.compression_per_level.is_empty()
-            && target_level < ctx.options.compression_per_level.len()
-        {
-            ctx.options.compression_per_level[target_level]
-        } else {
-            ctx.options.compression
-        };
-        let build_opts = TableBuildOptions {
-            block_size: ctx.options.block_size,
-            block_restart_interval: ctx.options.block_restart_interval,
-            bloom_bits_per_key: ctx.options.bloom_bits_for_level(target_level),
-            prefix_bloom_bits_per_key: Some(ctx.options.bloom_bits_per_key),
-            compression: target_compression,
-            prefix_len: ctx.options.prefix_len,
-            block_property_collectors: Vec::new(),
-        };
-
         // Compute split points from target-level file boundaries.
         // L0 files overlap arbitrarily, so every sub-task would have to
         // include all L0 sources — redundant I/O with no benefit.
@@ -1465,7 +1441,6 @@ impl LeveledCompaction {
             target_level,
             is_bottommost,
             deeper_disjoint_levels: task.deeper_disjoint_levels.as_deref(),
-            build_opts: &build_opts,
             oldest_snapshot_seq,
             pending: &pending,
             range_fragments: &range_fragments,

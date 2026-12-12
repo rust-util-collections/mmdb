@@ -768,29 +768,6 @@ fn publish_installed_compaction(
     Some(inner.versions.manifest_sync_handle())
 }
 
-/// Table options for memtable flush outputs, which always land in L0.
-/// Shared by live flushes and the open-time recovery flush.
-fn l0_build_opts(options: &DbOptions) -> TableBuildOptions {
-    let compression = if !options.compression_per_level.is_empty() {
-        options.compression_per_level[0]
-    } else {
-        options.compression
-    };
-    TableBuildOptions {
-        block_size: options.block_size,
-        block_restart_interval: options.block_restart_interval,
-        bloom_bits_per_key: options.bloom_bits_for_level(0),
-        prefix_bloom_bits_per_key: Some(options.bloom_bits_per_key),
-        compression,
-        prefix_len: options.prefix_len,
-        block_property_collectors: options
-            .block_property_collectors
-            .iter()
-            .map(|f| f())
-            .collect(),
-    }
-}
-
 enum RewriteMode<'a> {
     Foreground(&'a ReadState, &'a DeadKeySweepScheduler),
     Background {
@@ -2131,7 +2108,7 @@ impl DB {
             let outputs = Self::write_memtable_ssts(
                 mem,
                 &path,
-                &|| l0_build_opts(&options),
+                &|| options.table_build_options(0),
                 &file_numbers,
                 &[],
             )?;

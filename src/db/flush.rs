@@ -541,7 +541,7 @@ impl FlushContext {
         let outputs = DB::write_memtable_ssts(
             &frozen.old_mem,
             &self.storage_path,
-            &|| l0_build_opts(&self.options),
+            &|| self.options.table_build_options(0),
             &frozen.file_numbers,
             &frozen.snapshots,
         )

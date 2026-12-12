@@ -74,30 +74,6 @@ fn validate_ingest_entry(key: &[u8], val: &[u8]) -> Result<()> {
 }
 
 impl DB {
-    fn ingest_build_opts(&self, target_level: usize) -> TableBuildOptions {
-        let compression = if !self.options.compression_per_level.is_empty()
-            && target_level < self.options.compression_per_level.len()
-        {
-            self.options.compression_per_level[target_level]
-        } else {
-            self.options.compression
-        };
-        TableBuildOptions {
-            block_size: self.options.block_size,
-            block_restart_interval: self.options.block_restart_interval,
-            bloom_bits_per_key: self.options.bloom_bits_for_level(target_level),
-            prefix_bloom_bits_per_key: Some(self.options.bloom_bits_per_key),
-            compression,
-            prefix_len: self.options.prefix_len,
-            block_property_collectors: self
-                .options
-                .block_property_collectors
-                .iter()
-                .map(|f| f())
-                .collect(),
-        }
-    }
-
     /// Stream strictly ascending `(key, value)` pairs directly into bottommost
     /// (`num_levels - 1`) SST files without writing to the WAL or MemTable.
     ///
@@ -197,7 +173,8 @@ impl DB {
 
             if current_builder.is_none() {
                 let (num, file) = pending.create_file().ctx()?;
-                let b = TableBuilder::from_file(file, self.ingest_build_opts(target_level));
+                let b =
+                    TableBuilder::from_file(file, self.options.table_build_options(target_level));
                 current_builder = Some((num, b, 0));
             }
 

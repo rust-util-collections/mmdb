@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::db::SnapshotRef;
-use crate::sst::format::CompressionType;
+use crate::sst::{format::CompressionType, table_builder::TableBuildOptions};
 
 /// Callback that returns `true` for user keys that should be skipped during iteration.
 pub type SkipPointFn = Arc<dyn Fn(&[u8]) -> bool + Send + Sync>;
@@ -626,6 +626,26 @@ impl DbOptions {
             24
         } else {
             (target as u32).max(base)
+        }
+    }
+
+    /// Build SST writer options for outputs landing at `level`, applying
+    /// per-level compression, Monkey bloom bit allocation, prefix filter
+    /// settings, and fresh block-property collectors.
+    pub(crate) fn table_build_options(&self, level: usize) -> TableBuildOptions {
+        let compression = self
+            .compression_per_level
+            .get(level)
+            .copied()
+            .unwrap_or(self.compression);
+        TableBuildOptions {
+            block_size: self.block_size,
+            block_restart_interval: self.block_restart_interval,
+            bloom_bits_per_key: self.bloom_bits_for_level(level),
+            prefix_bloom_bits_per_key: Some(self.bloom_bits_per_key),
+            compression,
+            prefix_len: self.prefix_len,
+            block_property_collectors: self.block_property_collectors.iter().map(|f| f()).collect(),
         }
     }
 }
