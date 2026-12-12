@@ -826,6 +826,39 @@ impl LevelRewrite<'_> {
         }
     }
 
+    /// Stop check made under `inner` and repeated under the claim lock. A
+    /// foreground rewrite returns the store's fail-stop error. The background
+    /// sweep fails on a latched error or poisoned MANIFEST and yields its
+    /// outcome on shutdown.
+    fn stop_outcome(&self, waited_for_claim: bool) -> Result<Option<LevelRewriteOutcome>> {
+        match self.mode {
+            RewriteMode::Foreground(read, _) => {
+                if let Some(fatal) = read.fail_stop_error() {
+                    return Err(fatal);
+                }
+            }
+            RewriteMode::Background {
+                shutdown,
+                has_bg_error,
+                manifest_poisoned,
+                ..
+            } => {
+                if has_bg_error.load(Ordering::Acquire) || manifest_poisoned.load(Ordering::Acquire)
+                {
+                    return Err(Error::background("database stopped"));
+                }
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(Some(LevelRewriteOutcome {
+                        swept: false,
+                        blocked_by_snapshot: true,
+                        waited_for_claim,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn run(
         &self,
         level: usize,
@@ -838,31 +871,8 @@ impl LevelRewrite<'_> {
         loop {
             let (task, numbers, snapshots, bottom, epoch, claim) = {
                 let inner = self.inner.lock();
-                match self.mode {
-                    RewriteMode::Foreground(read, _) => {
-                        if let Some(fatal) = read.fail_stop_error() {
-                            return Err(fatal);
-                        }
-                    }
-                    RewriteMode::Background {
-                        shutdown,
-                        has_bg_error,
-                        manifest_poisoned,
-                        ..
-                    } => {
-                        if has_bg_error.load(Ordering::Acquire)
-                            || manifest_poisoned.load(Ordering::Acquire)
-                        {
-                            return Err(Error::background("database stopped"));
-                        }
-                        if shutdown.load(Ordering::Acquire) {
-                            return Ok(LevelRewriteOutcome {
-                                swept: false,
-                                blocked_by_snapshot: true,
-                                waited_for_claim,
-                            });
-                        }
-                    }
+                if let Some(outcome) = self.stop_outcome(waited_for_claim)? {
+                    return Ok(outcome);
                 }
                 let version = inner.versions.current();
                 if level == 0 && !inner.immutable_memtables.is_empty() && !move_l0 {
@@ -878,31 +888,8 @@ impl LevelRewrite<'_> {
                 // its claim. Re-check under the claim lock, which
                 // synchronizes with that release, before picking the
                 // released inputs again.
-                match self.mode {
-                    RewriteMode::Foreground(read, _) => {
-                        if let Some(fatal) = read.fail_stop_error() {
-                            return Err(fatal);
-                        }
-                    }
-                    RewriteMode::Background {
-                        shutdown,
-                        has_bg_error,
-                        manifest_poisoned,
-                        ..
-                    } => {
-                        if has_bg_error.load(Ordering::Acquire)
-                            || manifest_poisoned.load(Ordering::Acquire)
-                        {
-                            return Err(Error::background("database stopped"));
-                        }
-                        if shutdown.load(Ordering::Acquire) {
-                            return Ok(LevelRewriteOutcome {
-                                swept: false,
-                                blocked_by_snapshot: true,
-                                waited_for_claim,
-                            });
-                        }
-                    }
+                if let Some(outcome) = self.stop_outcome(waited_for_claim)? {
+                    return Ok(outcome);
                 }
                 let task = if level == 0 && move_l0 {
                     LeveledCompaction::pick_l0_compaction(&version, &claimed)
