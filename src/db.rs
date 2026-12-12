@@ -1680,6 +1680,36 @@ fn acquire_dir_flock(
     Err(err).with_ctx(|| format!("locking LOCK {}", lock_path.display()))
 }
 
+/// Read the `u32` little-endian length-prefixed `field` of WAL batch entry
+/// `entry` at `*offset` and advance past it. A short length prefix or body is
+/// `ErrorKind::Corruption`.
+fn take_wal_field<'a>(
+    data: &'a [u8],
+    offset: &mut usize,
+    field: &str,
+    entry: u32,
+) -> Result<&'a [u8]> {
+    let len_end = offset
+        .checked_add(4)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| {
+            Error::corruption(format!(
+                "WAL record truncated reading {field} length at entry {entry}"
+            ))
+        })?;
+    let len = u32::from_le_bytes(data[*offset..len_end].try_into().unwrap()) as usize;
+    let end = len_end
+        .checked_add(len)
+        .filter(|&end| end <= data.len())
+        .ok_or_else(|| {
+            Error::corruption(format!(
+                "WAL record truncated reading {field} at entry {entry}"
+            ))
+        })?;
+    *offset = end;
+    Ok(&data[len_end..end])
+}
+
 #[cfg(test)]
 type DirectoryLockHook = Box<dyn FnOnce(&fs::File)>;
 
@@ -5574,59 +5604,22 @@ impl DB {
 
             let vt = data[offset];
             offset += 1;
-            let key_len_end = offset
-                .checked_add(4)
-                .filter(|&end| end <= data.len())
-                .ok_or_else(|| {
-                    Error::corruption(format!(
-                        "WAL record truncated reading key length at entry {i}"
-                    ))
-                })?;
-            let key_len =
-                u32::from_le_bytes(data[offset..key_len_end].try_into().unwrap()) as usize;
-            offset = key_len_end;
-            let key_end = offset
-                .checked_add(key_len)
-                .filter(|&end| end <= data.len())
-                .ok_or_else(|| {
-                    Error::corruption(format!("WAL record truncated reading key at entry {i}"))
-                })?;
+            let key = take_wal_field(data, &mut offset, "key", i)?;
+            let key_len = key.len();
             if key_len > MAX_USER_KEY_SIZE {
                 return Err(Error::corruption(format!(
                     "WAL record key length {key_len} exceeds maximum {MAX_USER_KEY_SIZE}"
                 )));
             }
-            let key = &data[offset..key_end];
-            offset = key_end;
 
             match ValueType::from_u8(vt) {
                 Some(ValueType::Value) => {
-                    let val_len_end = offset
-                        .checked_add(4)
-                        .filter(|&end| end <= data.len())
-                        .ok_or_else(|| {
-                            Error::corruption(format!(
-                                "WAL record truncated reading value length at entry {i}"
-                            ))
-                        })?;
-                    let val_len =
-                        u32::from_le_bytes(data[offset..val_len_end].try_into().unwrap()) as usize;
-                    offset = val_len_end;
-                    let val_end = offset
-                        .checked_add(val_len)
-                        .filter(|&end| end <= data.len())
-                        .ok_or_else(|| {
-                            Error::corruption(format!(
-                                "WAL record truncated reading value at entry {i}"
-                            ))
-                        })?;
-                    if key_len.saturating_add(val_len) > MAX_WRITE_ENTRY_SIZE {
+                    let value = take_wal_field(data, &mut offset, "value", i)?;
+                    if key_len.saturating_add(value.len()) > MAX_WRITE_ENTRY_SIZE {
                         return Err(Error::corruption(format!(
                             "WAL record entry size exceeds maximum {MAX_WRITE_ENTRY_SIZE}"
                         )));
                     }
-                    let value = &data[offset..val_end];
-                    offset = val_end;
                     mem.put(key, value, entry_seq, ValueType::Value);
                 }
                 Some(ValueType::Deletion) => {
@@ -5634,39 +5627,19 @@ impl DB {
                 }
                 Some(ValueType::RangeDeletion) => {
                     // RangeDeletion: value is the end key
-                    let val_len_end = offset
-                        .checked_add(4)
-                        .filter(|&end| end <= data.len())
-                        .ok_or_else(|| {
-                            Error::corruption(format!(
-                                "WAL record truncated reading range-del end key length at entry {i}"
-                            ))
-                        })?;
-                    let val_len =
-                        u32::from_le_bytes(data[offset..val_len_end].try_into().unwrap()) as usize;
-                    offset = val_len_end;
-                    let val_end = offset
-                        .checked_add(val_len)
-                        .filter(|&end| end <= data.len())
-                        .ok_or_else(|| {
-                            Error::corruption(format!(
-                                "WAL record truncated reading range-del end key at entry {i}"
-                            ))
-                        })?;
-                    if val_len > MAX_USER_KEY_SIZE
-                        || key_len.saturating_add(val_len) > MAX_RANGE_DELETE_SIZE
+                    let value = take_wal_field(data, &mut offset, "range-del end key", i)?;
+                    if value.len() > MAX_USER_KEY_SIZE
+                        || key_len.saturating_add(value.len()) > MAX_RANGE_DELETE_SIZE
                     {
                         return Err(Error::corruption(format!(
                             "WAL range deletion size exceeds maximum {MAX_RANGE_DELETE_SIZE}"
                         )));
                     }
-                    let value = &data[offset..val_end];
                     if key >= value {
                         return Err(Error::corruption(
                             "WAL range deletion has empty or inverted bounds",
                         ));
                     }
-                    offset = val_end;
                     mem.put(key, value, entry_seq, ValueType::RangeDeletion);
                 }
                 None => {
