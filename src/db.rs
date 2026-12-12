@@ -2160,10 +2160,7 @@ impl DB {
                         // later valid records, so zero bytes past the advanced
                         // position are not proof of a safe prefix.
                         if Some(*wal_num) == recoverable_tail_wal_num
-                            && reader.last_error_is_truncation()
-                            && reader
-                                .rest_is_zero_padding()
-                                .with_ctx(|| format!("checking WAL tail {}", wal_path.display()))?
+                            && reader.has_recoverable_torn_tail("WAL", &wal_path)?
                         {
                             tracing::warn!(
                                 "WAL {} has corrupt tail, stopping replay: {}",

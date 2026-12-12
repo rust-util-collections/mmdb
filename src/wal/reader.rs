@@ -57,7 +57,7 @@ impl WalReader {
     /// that recovery may treat as a torn active log tail (subject to
     /// [`Self::rest_is_zero_padding`]). A zero-extended payload can also be a
     /// candidate; any complete checksum-valid fragment makes the failure fatal.
-    pub fn last_error_is_truncation(&self) -> bool {
+    fn last_error_is_truncation(&self) -> bool {
         self.last_error_is_truncation
     }
 
@@ -76,7 +76,7 @@ impl WalReader {
     ///
     /// Consumes the remaining bytes; the reader is not usable for further
     /// record reads afterwards (`last_valid_offset` is unaffected).
-    pub fn rest_is_zero_padding(&mut self) -> Result<bool> {
+    fn rest_is_zero_padding(&mut self) -> Result<bool> {
         let mut buf = [0u8; 4096];
         loop {
             #[cfg(test)]
@@ -94,6 +94,30 @@ impl WalReader {
                 Err(e) => return Err(e).ctx(),
             }
         }
+    }
+
+    /// True when the last `read_record` failure was a structural truncation
+    /// followed only by zero bytes to EOF. Wraps suffix I/O errors with
+    /// `"checking {kind} tail {path}"`.
+    pub(crate) fn has_recoverable_torn_tail(&mut self, kind: &str, path: &Path) -> Result<bool> {
+        if !self.last_error_is_truncation() {
+            return Ok(false);
+        }
+        self.rest_is_zero_padding()
+            .with_ctx(|| format!("checking {kind} tail {}", path.display()))
+    }
+
+    fn read_up_to(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self.reader.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e).ctx(),
+            }
+        }
+        Ok(filled)
     }
 
     fn fail_truncation<T>(&mut self, msg: impl Into<String>) -> Result<T> {
@@ -252,23 +276,15 @@ impl WalReader {
                 // MANIFEST tolerates it.
                 if leftover > 0 {
                     let mut skip = [0u8; HEADER_SIZE];
-                    let mut skipped = 0;
-                    while skipped < leftover {
-                        match self.reader.read(&mut skip[skipped..leftover]) {
-                            Ok(0) if skipped == 0 => return Ok(None),
-                            Ok(0) => {
-                                if skip[..skipped].iter().any(|&b| b != 0) {
-                                    return self.fail_corruption("non-zero WAL block trailer");
-                                }
-                                return self.fail_truncation("truncated WAL block trailer");
-                            }
-                            Ok(n) => skipped += n,
-                            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                            Err(e) => return Err(e).ctx(),
-                        }
+                    let skipped = self.read_up_to(&mut skip[..leftover])?;
+                    if skipped == 0 {
+                        return Ok(None);
                     }
-                    if skip[..leftover].iter().any(|&b| b != 0) {
+                    if skip[..skipped].iter().any(|&b| b != 0) {
                         return self.fail_corruption("non-zero WAL block trailer");
+                    }
+                    if skipped < leftover {
+                        return self.fail_truncation("truncated WAL block trailer");
                     }
                     skipped_trailer = true;
                 }
@@ -280,23 +296,15 @@ impl WalReader {
             // unless we just consumed a non-empty block trailer, which the writer
             // only emits immediately before another fragment in the next block.
             let mut header_buf = [0u8; HEADER_SIZE];
-            let mut header_read = 0;
-            while header_read < HEADER_SIZE {
-                match self.reader.read(&mut header_buf[header_read..]) {
-                    Ok(0) if header_read == 0 => {
-                        if skipped_trailer {
-                            return self
-                                .fail_truncation("WAL block trailer without following record");
-                        }
-                        return Ok(None);
-                    }
-                    Ok(0) => {
-                        return self.fail_truncation("truncated WAL record header");
-                    }
-                    Ok(n) => header_read += n,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e).ctx(),
+            let header_read = self.read_up_to(&mut header_buf)?;
+            if header_read == 0 {
+                if skipped_trailer {
+                    return self.fail_truncation("WAL block trailer without following record");
                 }
+                return Ok(None);
+            }
+            if header_read < HEADER_SIZE {
+                return self.fail_truncation("truncated WAL record header");
             }
 
             // A full zero header is only valid in a zero-extended tail. Surface
@@ -330,23 +338,15 @@ impl WalReader {
             // Track actual bytes read: unwritten buffer zeros are not evidence
             // that an invalid stored length stopped at the final record.
             let mut data = vec![0u8; length];
-            let mut consumed = 0;
-            while consumed < length {
-                match self.reader.read(&mut data[consumed..]) {
-                    Ok(0) => {
-                        return if self.failed_payload_contains_complete_fragment(
-                            checksum,
-                            &data[..consumed],
-                        )? {
-                            self.fail_corruption("complete WAL fragment inside truncated payload")
-                        } else {
-                            self.fail_truncation("truncated WAL record payload")
-                        };
-                    }
-                    Ok(n) => consumed += n,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e).ctx(),
-                }
+            let consumed = self.read_up_to(&mut data)?;
+            if consumed < length {
+                return if self
+                    .failed_payload_contains_complete_fragment(checksum, &data[..consumed])?
+                {
+                    self.fail_corruption("complete WAL fragment inside truncated payload")
+                } else {
+                    self.fail_truncation("truncated WAL record payload")
+                };
             }
 
             if matches!(record_type, RecordType::Zero) {

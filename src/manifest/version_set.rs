@@ -458,50 +458,34 @@ impl VersionSet {
     fn validate_uncommitted_initial_manifest(path: &Path) -> Result<()> {
         let mut reader =
             WalReader::new(path).with_ctx(|| format!("checking MANIFEST {}", path.display()))?;
-        match reader.read_record() {
-            Ok(None) => return Ok(()),
-            Ok(Some(data)) => {
-                DBHeader::decode(&data)?;
-            }
-            Err(_)
-                if reader.last_error_is_truncation()
-                    && reader
-                        .rest_is_zero_padding()
-                        .with_ctx(|| format!("checking MANIFEST tail {}", path.display()))? =>
-            {
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        }
-        let mut edits = 0usize;
-        loop {
+        let mut next_record = || -> Result<Option<Vec<u8>>> {
             match reader.read_record() {
-                Ok(None) => return Ok(()),
-                Ok(Some(data)) => {
-                    edits += 1;
-                    let edit = VersionEdit::decode(&data).ctx()?;
-                    if edits > 1
-                        || edit.log_number.is_some()
-                        || edit.last_sequence.unwrap_or(0) != 0
-                        || !edit.new_files.is_empty()
-                        || !edit.deleted_files.is_empty()
-                    {
-                        return Err(Error::corruption(
-                            "CURRENT is missing alongside persisted MANIFEST state",
-                        ));
-                    }
-                }
-                Err(_)
-                    if reader.last_error_is_truncation()
-                        && reader.rest_is_zero_padding().with_ctx(|| {
-                            format!("checking MANIFEST tail {}", path.display())
-                        })? =>
-                {
-                    return Ok(());
-                }
-                Err(e) => return Err(e),
+                Ok(record) => Ok(record),
+                Err(_) if reader.has_recoverable_torn_tail("MANIFEST", path)? => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        let Some(header) = next_record()? else {
+            return Ok(());
+        };
+        DBHeader::decode(&header)?;
+
+        let mut edits = 0usize;
+        while let Some(data) = next_record()? {
+            edits += 1;
+            let edit = VersionEdit::decode(&data).ctx()?;
+            if edits > 1
+                || edit.log_number.is_some()
+                || edit.last_sequence.unwrap_or(0) != 0
+                || !edit.new_files.is_empty()
+                || !edit.deleted_files.is_empty()
+            {
+                return Err(Error::corruption(
+                    "CURRENT is missing alongside persisted MANIFEST state",
+                ));
             }
         }
+        Ok(())
     }
 
     fn ensure_creatable_store_dir(db_path: &Path) -> Result<(bool, bool)> {
@@ -839,12 +823,7 @@ impl VersionSet {
                 // validates the store. Checksum/type failure after a full
                 // untrusted length read can already have skipped later edits —
                 // fail the open instead of treating a zero suffix as proof.
-                Err(e)
-                    if reader.last_error_is_truncation()
-                        && reader.rest_is_zero_padding().with_ctx(|| {
-                            format!("checking MANIFEST tail {}", manifest_path.display())
-                        })? =>
-                {
+                Err(e) if reader.has_recoverable_torn_tail("MANIFEST", &manifest_path)? => {
                     tracing::warn!("MANIFEST {} has corrupt tail: {}", manifest_name, e);
                     break;
                 }
