@@ -177,7 +177,7 @@ Scope eligibility:
 - **`all` scope**: finalize one owed patch bump if shipped library inputs
   changed since `$base` (including finalizing an earlier unbumped library commit
   once the full audit and gate pass).
-- **Narrow scopes** (empty or `N`): finalize one owed patch bump **only if** this invocation
+- **Narrow scopes** (empty, `N`, or a commit sha): finalize one owed patch bump **only if** this invocation
   itself committed a shipped library change, or the frozen reviewed commit range
   itself contains shipped library changes since `$base`. Do not bump
   `Cargo.toml` during a narrow overhaul that touches no whitelist path merely

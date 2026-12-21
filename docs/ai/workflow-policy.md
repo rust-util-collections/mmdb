@@ -28,13 +28,14 @@ design changes. Workflows that create commits also use the commit protocol.
 ## Scope
 
 `$x-review`, `$x-review-audit` and `$x-overhaul` take one optional scope and
-nothing else. Read it from the user's invocation text. Reject options, revision
-names, ranges and multiple scopes.
+nothing else. Read it from the user's invocation text. Reject options, branch or
+tag names, ranges and multiple scopes.
 
 | Input | Scope |
 |-------|-------|
 | *(empty)* | `git diff HEAD`: uncommitted tracked changes (staged and unstaged) plus user-intended untracked source/test files and explicitly requested untracked documentation |
 | `N` | `git diff HEAD~N`: the last N commits plus the uncommitted changes, N a positive integer |
+| `<sha>` | `git diff <sha>`: everything after that commit plus the uncommitted changes; the commit must be an ancestor of `HEAD` |
 | `all` | Full repository |
 
 Freeze `HEAD` at invocation start. For a positive count N, verify that the
