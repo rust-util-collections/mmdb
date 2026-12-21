@@ -83,7 +83,7 @@ selection with `allow_implicit_invocation: false`.
 - [`$x-review-record`](.agents/skills/x-review-record/SKILL.md) — persist review findings and dispositions into `docs/audit.md` as one registry-only local commit
 - [`$x-fix`](.agents/skills/x-fix/SKILL.md) — resolve findings and atomically commit each validated root cause or owned unit vertically by category (security last)
 - [`$x-bump-version`](.agents/skills/x-bump-version/SKILL.md) — check version-bump eligibility and create at most one local bump commit and tag
-- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — compose `$x-tidy` → `$x-review-audit` → `$x-fix` → `$x-review-record` → `$x-bump-version` over one scope (default: latest commit) under a single ledger
+- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — compose `$x-tidy` → `$x-review-audit` → `$x-fix` → `$x-review-record` → `$x-bump-version` over one scope (default: uncommitted changes, `git diff HEAD`; `N` for `git diff HEAD~N`) under a single ledger
 
 The [MMDB skill rules](.agents/skill-rules/) link the storage, validation and release contracts.
 

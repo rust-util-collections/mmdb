@@ -27,33 +27,27 @@ design changes. Workflows that create commits also use the commit protocol.
 
 ## Scope
 
-`$x-review` and `$x-overhaul` take one optional scope and nothing else. Read
-the scope from the user's invocation text; empty means the latest commit.
-Reject options, unknown revisions and multiple scopes.
+`$x-review`, `$x-review-audit` and `$x-overhaul` take one optional scope and
+nothing else. Read it from the user's invocation text. Reject options, revision
+names, ranges and multiple scopes.
 
 | Input | Scope |
 |-------|-------|
-| *(empty)* | Latest commit |
-| `N` | Last N commits, N a positive integer |
-| `staged` | `git diff --cached` |
-| `worktree` | Tracked staged/unstaged changes + user-intended untracked source/test files and explicitly requested untracked documentation |
+| *(empty)* | `git diff HEAD`: uncommitted tracked changes (staged and unstaged) plus user-intended untracked source/test files and explicitly requested untracked documentation |
+| `N` | `git diff HEAD~N`: the last N commits plus the uncommitted changes, N a positive integer |
 | `all` | Full repository |
-| `<rev>` | One commit; `git rev-parse --verify --quiet '<rev>^{commit}'` must succeed |
-| `<rev1>..<rev2>` | Two-dot range; verify both commits (`git log <rev1>..<rev2>` and `git diff <rev1> <rev2>`), never three-dot |
 
-Freeze resolved commits at invocation start. Quote revisions, reject option-like
-tokens, and place pathspecs after `--`. Compare a single commit (including the
-empty default) against its first parent, or the empty tree for a root commit.
-For a positive count N, verify that the first-parent history has at least N commits.
-Use the empty tree when the oldest selected commit is the root. Otherwise use
-`HEAD~N` as the base; clarify if an all-digit token also
-resolves as a commit hash. Reject invalid or out-of-range counts rather than
-broadening scope.
+Freeze `HEAD` at invocation start. For a positive count N, verify that the
+first-parent history has at least N commits (`git rev-list --first-parent
+--count HEAD`); when N equals the count, use the empty tree only if the oldest
+commit is the root. Reject invalid or out-of-range counts rather than
+broadening scope. An empty default selection with no changes stops with that
+report instead of falling back to a commit.
 
 Historical scopes fix only defects rooted in that diff that remain present at
 `HEAD`. That includes an incomplete fix: a sibling path that breaks the same
 invariant a reviewed `fix(...)` commit establishes. Report independent variants outside the frozen scope separately. A repair
-workflow may record an actionable variant under `Open` for later work. Empty is never
+workflow may record an actionable variant under `Open` for later work. An empty scope is never
 the full repository; full repository requires `all`.
 
 ## Supported architectures
@@ -108,7 +102,7 @@ Before mutating files or creating commits:
 3. Stop on an unfinished merge/rebase/cherry-pick or detached `HEAD` unless the
    user resolves it.
 4. Define this invocation's owned files/hunks; baseline changes stay untouched.
-   In `worktree` mode, leave untracked design drafts or scratch notes outside the
+   In the default uncommitted-changes scope, leave untracked design drafts or scratch notes outside the
    owned set unless the user asked to commit them.
 5. **Commit workflows:** freeze owned paths and planned units before editing.
    Stage only the frozen set plus this invocation's in-unit fix/rustfmt paths —
@@ -122,7 +116,7 @@ A dirty worktree is permitted when ownership boundaries remain disjoint.
   destructive `git reset` to manufacture a clean tree, and do not create a
   separate worktree to hide dirty baseline files.
 - Never revert, overwrite, stage, commit, or reformat unrelated baseline files.
-- If a required fix overlaps dirty baseline hunks, or if `staged` scope touches
+- If a required fix overlaps dirty baseline hunks, or if the selected scope touches
   a file that also has unstaged edits affecting worktree `cargo` validation,
   stop and report before editing.
 - For the `$x-overhaul` revert probe, temporarily reverse only behavior-changing
