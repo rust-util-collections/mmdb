@@ -14,7 +14,7 @@ Keys always carry `member_id`; IDs are monotonic and never reused after `detach(
 
 **CA3 Pin snapshots** — `get()` loads immutable pins through `ArcSwap` without `pin_updates`. Insert, unpin, and detach serialize on `pin_updates`, load the latest snapshot under the lock, and publish `entries` + `bytes` atomically. In-flight readers finish via retained `Arc<Vec<u8>>`s (including `PinnedSlice` `LazyValue::BlockRef`).
 
-**CA4 Reverse index, lock order, & weight bounds** — lock order is `BlockCache::sweep_lock` -> `{pin_updates, segment[i] -> overflow -> FileOffsetsIndex}`. `ClockShard::insert` and `insert_into_overflow` acquire the shard write lock first, evict victims synchronously via `evict_one` (pruning `FileOffsetsIndex` under the shard lock using the same `shard_for` as `take_file`), and call `index.add` only when `!replaced` after capacity checks pass. `invalidate_file` and `detach` serialize per member on `sweep_lock` and drain `take_file` / `take_member` before acquiring shard locks, so a concurrent caller waits until the active sweep finishes removing entries. Allocations whose `capacity().max(1) > u32::MAX` or `> capacity_bytes` bypass insertion and call `invalidate_key` to retire any prior cached entry at that key.
+**CA4 Reverse index, lock order, & weight bounds** — lock order is `BlockCache::sweep_lock` -> `{pin_updates, segment[i] -> overflow -> FileOffsetsIndex}`. `BlockCache::insert_entry` acquires the shard write lock first (and `overflow` when needed), then calls `ClockShard::insert` or `BlockCachePool::insert_into_overflow`, both of which delegate to `ClockShard::insert_with_evict`. That helper evicts victims synchronously via `evict_one` (pruning `FileOffsetsIndex` under the shard lock using the same `shard_for` as `take_file`) and calls `reverse_index.add` only when `!replaced` after capacity checks pass. `invalidate_file` and `detach` serialize per member on `sweep_lock` and drain `take_file` / `take_member` before acquiring shard locks, so a concurrent caller waits until the active sweep finishes removing entries. Allocations whose `capacity().max(1) > u32::MAX` or `> capacity_bytes` bypass insertion and call `invalidate_key` to retire any prior cached entry at that key.
 
 **CA5 Detach** — idempotent (`AcqRel` swap under `sweep_lock` -> `pin_updates`); own member only; clears `PinnedBlocks` and `pinned_mask` under `pin_updates` (re-checked by `insert_pinned` and `unpin_file`); drains `take_member` and synchronously sweeps unpinned entries via `invalidate_key` before releasing `sweep_lock`. Afterwards the view is a permanent uncached pass-through.
 
@@ -32,7 +32,7 @@ Unpinned `insert` vs `invalidate_file` / `detach` is a cutoff rather than a barr
 - [ ] L0 `prepare_first_block_pin` runs unlocked; `unpin_file` runs on every L0 removal/move
 - [ ] Pin entry count and `pinned_bytes` stay exact across replace, unpin, and detach
 - [ ] Same-key replacement followed by invalidate/detach removes the successor's charge while preserving sibling members' data and charges
-- [ ] `u32::try_from(arc.capacity())` overflow invalidates stale key instead of under-weighing
+- [ ] `u32::try_from(value.0.raw_arc().capacity().max(1))` overflow invalidates stale key instead of under-weighing
 - [ ] Shard selection + eviction pruning consistent across add/remove/take_file/take_member
 - [ ] `detach()` idempotent, serialized with `insert_pinned`, siblings unaffected
 - [ ] Capacity `0` disables admission and pinning. Both weighted stores participate in file invalidation and detach

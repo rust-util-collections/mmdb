@@ -1,6 +1,6 @@
 # WAL Review Patterns
 
-**Files:** `writer.rs`, `reader.rs`, `record.rs`, `src/db.rs` (`write_batch_group`, `freeze_memtable`, `open_impl`), `src/db/flush.rs`.
+**Files:** `writer.rs`, `reader.rs`, `record.rs`, `mod.rs`, `src/db.rs` (`write_batch_group`, `freeze_memtable`, `open_impl`), `src/db/flush.rs`.
 
 Use the [WAL format and recovery rules](../../architecture/recovery.md) and
 the [write and flush sequence](../../architecture/writes.md) when tracing these invariants.

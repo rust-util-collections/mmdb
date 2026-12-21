@@ -1,6 +1,6 @@
 # Compaction Review Patterns
 
-**Files:** `leveled.rs`, `mod.rs`, `src/db.rs` (`LevelRewrite`, `drain_l0`, `DeadKeySweepScheduler`).
+**Files:** `leveled.rs`, `mod.rs`, `profile.rs`, `src/db.rs` (`LevelRewrite`, `drain_l0`, `DeadKeySweepScheduler`).
 
 For file selection, garbage collection, and publication order, see the
 [compaction chapter](../../architecture/compaction.md).

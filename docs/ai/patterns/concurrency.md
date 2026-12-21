@@ -7,7 +7,7 @@ the [write and flush stages](../../architecture/writes.md).
 
 ## Lock & Synchronization Hierarchy
 
-Derive edges from live code (`src/db.rs`, `src/db/flush.rs`, `src/db/read.rs`, `src/db/snapshot.rs`, `src/manifest/version_set.rs`):
+Derive edges from live code (`src/db.rs`, `src/db/flush.rs`, `src/db/ingest.rs`, `src/db/read.rs`, `src/db/snapshot.rs`, `src/manifest/version_set.rs`):
 
 `lock_file` → `maintenance` / `write_queue` → `inner` → `compacting_files` → `{snapshot_list, manifest_writer, dir_sync → manifest_writer, flush_queue.progress, flush_queue.standby_wal, table_cache, block_cache, dead_keys → dead_key_sweep.owed, read_compaction_hints}` → `{compaction_notify, bg_error, builds}`.
 
