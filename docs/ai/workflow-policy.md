@@ -5,7 +5,7 @@ Skills must not weaken these rules.
 
 **Hard rules:** user-invoked only · no push, PR, or history rewrite without
 the user's explicit request · one independent issue per commit · at most one
-eligible patch bump finalized by `$x-bump-version` (standalone or Phase 4
+eligible patch bump finalized by `$x-bump-version` (standalone or Phase 5
 of `$x-overhaul`), with a local tag on the version commit.
 
 ## Skill discovery and invocation
@@ -87,7 +87,7 @@ category. **At most one vertical category `C` may be active at any time:**
 never launch `run_workflow` or spawn multi-category subagent matrices across
 categories (`1..9` or `2..9`), and never delegate Security categories (`7`–`9`)
 before non-security categories (`1`–`6`) have completely finished and committed
-(or persisted `docs/audit.md` in `$x-review`). Spawn at most 1–2 bounded
+(or logged in the `$x-review` report). Spawn at most 1–2 bounded
 read-only file-slice helpers scoped **exclusively to the single active category
 `C`** only when `all` genuinely exceeds one context window.
 
@@ -190,7 +190,7 @@ passing gate.
 | `Rejected` | Material claim disproven by code or tests (no severity label; omit routine noise) |
 | *omit* | Feature request, documented contract, or pure style preference |
 
-A standalone review reports the recommended disposition. When updating the
+A review reports the recommended disposition. When `$x-record` updates the
 registry, record a defect confined to unsupported architectures under `Won't Fix`. Cost and regression-risk decisions remain with
 `$x-fix` and `$x-overhaul` during fix triage. Never relabel an active defect merely to empty
 `Open`. Formats and severities follow `review-core.md`, with no dates or "last

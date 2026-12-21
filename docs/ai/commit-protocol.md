@@ -3,7 +3,7 @@
 Validation, staging, and immediate incremental local commit rules for
 `$x-tidy`, `$x-fix`, `$x-overhaul`, and `$x-bump-version`.
 Crate version finalization, including the local Git tag, is owned by
-`$x-bump-version` (standalone or Phase 4 of `$x-overhaul`). Use alongside
+`$x-bump-version` (standalone or Phase 5 of `$x-overhaul`). Use alongside
 `workflow-policy.md`.
 
 ## Invocation ledger

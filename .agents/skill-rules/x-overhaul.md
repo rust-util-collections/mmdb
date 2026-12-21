@@ -9,7 +9,7 @@ once for qualifying shipped library changes.
 
 For `all`, run the final repository gate before the first edit and record
 existing failures. Reuse that run if the state stays identical. Execute
-`$x-tidy` → `$x-review` → `$x-fix` → `$x-bump-version` strictly in order:
+`$x-tidy` → `$x-review` → `$x-fix` → `$x-record` → `$x-bump-version` strictly in order:
 walk the
 [vertical review categories](../../docs/ai/review-core.md#2-review-priority-effort-allocation-not-automatic-severity)
 sequentially inside `$x-review` and `$x-fix` (documentation and non-security
