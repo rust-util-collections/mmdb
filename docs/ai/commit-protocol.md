@@ -2,8 +2,9 @@
 
 Validation, staging, and immediate incremental local commit rules for
 `$x-commit`, `$x-fix`, `$x-overhaul`, `$x-tidy-docs`, and `$x-tidy-code`.
-Crate version finalization, including the local Git tag, applies only to
-`$x-overhaul`. Use alongside `workflow-policy.md`.
+Crate version finalization, including the local Git tag, is owned by
+`$x-commit` (run once at standalone finalization, or once after a composing
+`$x-overhaul`'s final gate). Use alongside `workflow-policy.md`.
 
 ## Invocation ledger
 
@@ -14,7 +15,7 @@ earlier commits in the same run):
   in `Cargo.toml` at `HEAD` and in the working tree;
 - staged, unstaged, and untracked baseline paths;
 - **frozen owned paths** (sorted) and planned atomic commit units;
-- for `$x-overhaul`: whether shipped library inputs changed since the latest
+- for `$x-commit` / `$x-overhaul`: whether shipped library inputs changed since the latest
   `Cargo.toml` version commit and whether the current scope covers or adds
   shipped library changes.
 
@@ -143,10 +144,11 @@ Notes on gate execution:
 
 ## Version and tag
 
-`$x-commit`, `$x-fix`, `$x-tidy-docs`, and `$x-tidy-code` never bump
-`Cargo.toml` or create tags. `$x-overhaul` performs at most one patch bump
-(`X.Y.Z` → `X.Y.(Z+1)`) after the Final repository gate passes with zero
-in-scope `Open` findings and zero unreviewed ledger gaps.
+`$x-fix`, `$x-tidy-docs`, and `$x-tidy-code` never bump `Cargo.toml` or create
+tags. `$x-commit` owns at most one patch bump (`X.Y.Z` → `X.Y.(Z+1)`), run once
+at standalone finalization or once at the end of a composing `$x-overhaul`,
+after the Final repository gate passes with zero in-scope `Open` findings and
+zero unreviewed ledger gaps.
 
 A bump is owed **only** when **shipped library inputs** changed since the latest
 commit that modified `package.version` in `Cargo.toml`. This is a whitelist: a
@@ -213,6 +215,7 @@ requests it; never force-add gitignored `Cargo.lock`.
 
 ## Final state
 
-Report all new commit hashes/subjects and, for `$x-overhaul`, the version
-outcome and the verified tag name and target commit when a bump was made.
+Report all new commit hashes/subjects and, when `$x-commit` runs version
+finalization (standalone or via `$x-overhaul`), the version outcome and the
+verified tag name and target commit when a bump was made.
 Owned changes are committed; unrelated baseline files remain untouched.

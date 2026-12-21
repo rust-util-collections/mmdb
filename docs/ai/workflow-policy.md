@@ -5,7 +5,8 @@ Skills must not weaken these rules.
 
 **Hard rules:** user-invoked only · no push, PR, or history rewrite without
 the user's explicit request · one independent issue per commit · at most one
-eligible patch bump in `$x-overhaul`, with a local tag on the version commit.
+eligible patch bump finalized by `$x-commit` (standalone or once at the end
+of `$x-overhaul`), with a local tag on the version commit.
 
 ## Skill discovery and invocation
 
