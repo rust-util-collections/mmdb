@@ -81,7 +81,7 @@ selection with `allow_implicit_invocation: false`.
 - [`$x-review`](.agents/skills/x-review/SKILL.md) — review a scope vertically by objective category (security last), incrementally reconcile `docs/audit.md` after each category, and report findings and decisions
 - [`$x-fix`](.agents/skills/x-fix/SKILL.md) — resolve Open findings vertically by category (security last), one immediate validated local commit per root cause
 - [`$x-commit`](.agents/skills/x-commit/SKILL.md) — review, validate, and commit selected changes incrementally, one root-cause unit at a time
-- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — vertically review, repair, and incrementally commit one scope by objective category (security last; default: latest commit)
+- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — compose `$x-tidy-docs` → `$x-review` → `$x-fix` → `$x-commit` over one scope (default: latest commit) under a single ledger
 - [`$x-tidy-code`](.agents/skills/x-tidy-code/SKILL.md) — merge duplicated and redundant code into its owner cluster by cluster without changing behavior, committing each validated cluster locally (versions unchanged)
 
 The [MMDB skill rules](.agents/skill-rules/) link the storage, validation and release contracts.

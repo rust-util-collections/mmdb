@@ -8,13 +8,14 @@ once for qualifying shipped library changes.
 ## Establish the baseline
 
 For `all`, run the final repository gate before the first edit and record
-existing failures. Reuse that run if the state stays identical. Walk the
+existing failures. Reuse that run if the state stays identical. Execute
+`$x-tidy-docs` → `$x-review` → `$x-fix` → `$x-commit` strictly in order:
+walk the
 [vertical review categories](../../docs/ai/review-core.md#2-review-priority-effort-allocation-not-automatic-severity)
-sequentially (documentation and non-security storage categories `1`–`6`
-first; security categories `7`–`9` strictly last in ascending adversarial
-order). Within each category, prioritize recent fix history, preserve
-disjoint read-only coverage for large files, and commit each verified
-root-cause repair immediately before moving to the next finding or category.
+sequentially inside `$x-review` and `$x-fix` (documentation and non-security
+storage categories `1`–`6` first; security categories `7`–`9` strictly last in
+ascending adversarial order), prioritizing recent fix history and preserving
+disjoint read-only coverage for large files.
 
 ## Verify historical commit claims
 
