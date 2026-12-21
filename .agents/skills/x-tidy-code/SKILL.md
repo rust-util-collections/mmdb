@@ -60,10 +60,10 @@ behavior-preserving refactor. Preserve unrelated edits throughout.
      update every call site in the same change, remove now-dead code, and
      update docs/examples referencing the old shape. Keep behavior identical,
      including error messages, ordering, and edge cases encoded by tests.
-   - **Verify:** Run formatting (`rustfmt --edition 2024 --config
-     skip_children=true <owned-paths>` if needed), linters, and focused tests
-     and compare against the recorded baseline. Confirm no public API,
-     persisted format, or wire format changed.
+   - **Verify:** Run formatting, linters, and focused tests (with isolated
+     scratch directory where required by repository rules) and compare against
+     the recorded baseline. Confirm no public API, persisted format, or wire
+     format changed.
    - **Commit immediately:** Stage only the cluster's exact owned paths,
      inspect `git diff --cached` (including `--check`), and create one atomic
      local commit before starting the next cluster.

@@ -39,7 +39,7 @@ not create one; registry-based steps below then apply to the report only.
 
 ## Input
 
-At most one scope token, using the same table as `$x-review` (`N`, `<rev>`,
+At most one scope token, using the [scope table in `$x-review`](../x-review/SKILL.md#select-the-scope) (`N`, `<rev>`,
 `<a>..<b>`, `staged`, `worktree`, `all`). Empty → the latest commit; only
 `all` selects the whole repository. Reject multiple scopes, unknown
 options, and unresolvable revisions; never guess.
@@ -72,57 +72,22 @@ in that diff; callers and tests are evidence, not license for unrelated work.
 
 ## Vertical review-and-repair categories (security last)
 
-Walk these fine-grained review objective categories **strictly in order**.
-Complete each category end-to-end—audit, repair, focused validation, immediate
-atomic local commits, and any registry-only dispositions for that category—so
-the owned working tree is clean before entering the next category on the new
-`HEAD`. If a narrow scope has no surface in a category, verify that briefly in
-the ledger and advance without reordering. Always execute all security-related
-categories (`7`–`9`) after non-security categories (`1`–`6`), with more
-directly adversarial topics closest to the very end:
+Walk the nine
+[vertical review categories defined in `$x-review`](../x-review/SKILL.md#vertical-review-categories-security-last)
+**strictly in order** (`1`–`6` non-security categories first, then `7`–`9`
+security-related categories in ascending adversarial order). Complete each
+category end-to-end—audit, repair, focused validation, immediate atomic local
+commits, and any registry-only dispositions for that category—so the owned
+working tree is clean before entering the next category on the new `HEAD`. If a
+narrow scope has no surface in a category, verify that briefly in the ledger
+and advance without reordering.
 
-1. **Documentation, Contracts & Metadata Alignment:** Apply `$x-tidy-docs`
-   rules to the frozen scope (`all`: every tracked guide, example, rustdoc
-   claim, and skill metadata; diff: affected documentation). Fix, validate, and
-   commit each coherent documentation topic immediately—do not defer repairs to
-   a later pass. Route genuine code-vs-contract contradictions to their
-   matching functional category.
-2. **API Semantics, Core Domain Logic & Boundary Conditions:** Public exports,
-   defaults, types, domain state machines and invariants, boundary/edge inputs
-   (empty/single-entry, `[start, end)` bounds, split/merge edges), and
-   reachable incomplete placeholders (`todo!`, `unimplemented!`, stubs).
-3. **Persistence, Format Compatibility & Crash Recovery:** Multi-step durable
-   transitions, sync and publication ordering, interrupted-write / torn-tail
-   replay, reopen consistency, and persisted/wire format, handle-tag, or
-   fixture compatibility.
-4. **Error Handling, Failure Propagation & Resource Lifecycle:** Typed error
-   classification and source preservation, fail-stop latches, post-commit error
-   rules, partial-failure rollback/cleanup, bounded memory/queues/caches,
-   FD/handle/temp-file/orphan cleanup, and background teardown.
-5. **Concurrency, Synchronization & Ordering:** Lock acquisition order,
-   deadlock/convoy avoidance, lock scope across I/O, waiter/condvar wakeup
-   ordering, atomic memory orderings, and snapshot/view/collection isolation.
-6. **Performance, Test Fidelity & Build/CI Gates:** Quantified hot/warm-path
-   regressions, regression test coverage and assertion fidelity (including
-   repository-required fix-commit revert probes), parallel-test isolation,
-   `#[allow(...)]` avoidance, feature gates, and CI/build gate parity.
-7. **Security I — Memory & Aliasing Safety (`unsafe` Soundness):** All in-scope
-   `unsafe` blocks, raw pointers, arenas/slabs, FFI/syscall wrappers,
-   `Send`/`Sync` bounds, Stacked/Tree Borrows provenance, aliasing exclusion,
-   and `// SAFETY:` preconditions (fast-verify `#![deny(unsafe_code)]` /
-   `#![forbid(unsafe_code)]` when no `unsafe` exists in scope).
-8. **Security II — Data Storage, Decoding & Untrusted-Record Safety:**
-   Hardening against corrupted, truncated, or malformed persisted/wire records
-   and inputs: integer/length/offset overflow or narrowing checks before
-   allocation or slicing, checksum/CRC/header/magic/tag cross-checks, bounded
-   decoding without amplification or unbounded allocation, and
-   hash/Merkle/cryptographic proof verification soundness.
-9. **Security III — Isolation, Privilege & Adversarial Boundary Security (last):**
-   Direct boundary and offensive/defensive attack surfaces where present: path
-   traversal, symlink/FIFO/device-file substitution on storage or workspace
-   paths, lock/file-permission boundaries, secret/credential/environment
-   hygiene, and—where external processes or untrusted transcripts exist—command,
-   argument, or prompt injection and sandbox/transport isolation.
+In Category `1` (**Documentation, Contracts & Metadata Alignment**), apply
+[`$x-tidy-docs`](../x-tidy-docs/SKILL.md) rules to the frozen scope (`all`:
+every tracked guide, example, API doc/rustdoc claim, and skill metadata; diff: affected
+documentation), committing each coherent documentation topic immediately and
+routing genuine code-vs-contract contradictions to their matching functional or
+security category (`2`–`9`).
 
 ### Per-category execution loop
 
@@ -160,12 +125,11 @@ For each category `C` in `1..9`:
      `git diff --cached` (including `--check`), and **create one atomic local
      commit immediately** before touching the next defect.
 3. **Settle category registry dispositions:** If `C` confirmed standalone
-   registry-only dispositions (`Won't Fix` under repository policy, `Rejected`,
-   or pruned entries) without an accompanying code commit, update
-   `docs/audit.md`, verify the disposition against source, and create one
-   atomic documentation commit before leaving `C`. Never commit an unfixed
-   `Open` inventory ahead of fixing actionable defects in `C`, and never clear
-   the registry merely to empty `Open`.
+   registry-only dispositions (`Won't Fix`, `Rejected`, or pruned entries per
+   repository policy) without an accompanying code commit, update `docs/audit.md`, verify the disposition
+   against source, and create one atomic documentation commit before leaving
+   `C`. Never commit an unfixed `Open` inventory ahead of fixing actionable
+   defects in `C`, and never clear the registry merely to empty `Open`.
 4. **Update ledger:** Record `C`'s reviewed paths, commits, validation, and
    remaining blockers in the ledger, then advance to `C + 1`.
 

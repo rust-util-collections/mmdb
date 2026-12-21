@@ -1,6 +1,6 @@
 interface:
   display_name: "mmdb Commit"
-  short_description: "Validate worktree changes and commit one root-cause unit at a time"
-  default_prompt: "Use $x-commit to validate intended worktree changes and create atomic local commits incrementally, one coherent root-cause unit at a time, in this repository."
+  short_description: "Review and commit intended worktree changes in atomic local units"
+  default_prompt: "Use $x-commit to validate and commit intended worktree changes one coherent root-cause unit at a time in this repository."
 policy:
   allow_implicit_invocation: false

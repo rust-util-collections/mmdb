@@ -55,15 +55,14 @@ validated clean units until the end:
    actionable finding in `docs/audit.md` where applicable, and move immediately
    to the next independent unit.
 4. **Validate the unit.** Run the repository's formatting, lint, build, and test
-   gates for the unit's affected surface. If unrelated dirty baseline could
-   affect validation, stop and report it rather than hiding it in another
-   worktree. Format only owned files.
+   gates for the unit's affected surface. Validate in a disposable worktree
+   when other dirty baseline could affect the result. Format only owned files.
 5. **Commit immediately.** Stage exact paths or hunks for this unit, inspect
    `git diff --cached` (including `--check`), and commit immediately with the
    repository's configured identity and message style. One root cause per
-   commit. Preserve unrelated staged hunks with an isolated index when needed.
-   When overlap cannot be separated safely, leave it untouched, report it, and
-   continue with independent units.
+   commit. Preserve unrelated staged hunks: use an isolated index or worktree
+   if other changes are already staged. When overlap cannot be separated
+   safely, leave it untouched, report it, and continue with independent units.
 6. **Finalize.** After the last unit commits, review the aggregate
    `starting_HEAD..HEAD` diff once and reuse unchanged-state results. Leave
    versions and tags unchanged; a composing `$x-overhaul` owns finalization for

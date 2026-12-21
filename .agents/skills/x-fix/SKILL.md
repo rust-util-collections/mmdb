@@ -38,13 +38,11 @@ With an empty selection, report it and stop without changing versions or tags.
 
 ## Protocol
 
-Order the selected findings by the vertical review categories in `$x-review`
-(1. Documentation/Contracts → 2. API/Core Logic/Boundaries → 3. Persistence/
-Compatibility/Recovery → 4. Error Handling/Resources → 5. Concurrency/Ordering
-→ 6. Performance/Tests/Build → **Security tail last**: 7. Memory & Aliasing
-Safety (`unsafe`) → 8. Data Storage/Decoding/Untrusted-Record Safety →
-9. Isolation/Privilege/Adversarial Boundaries), and `CRITICAL -> LOW` within
-each category.
+Order the selected findings by the
+[vertical review categories in `$x-review`](../x-review/SKILL.md#vertical-review-categories-security-last)
+(non-security categories `1`–`6` first, security-related categories `7`–`9`
+last in ascending adversarial order), and `CRITICAL -> LOW` within each
+category.
 
 Process **one root-cause finding completely end-to-end before touching the next
 finding**—never batch-edit multiple issues into a dirty worktree to classify
@@ -73,12 +71,12 @@ later:
    --cached` (including `--check`), and committing immediately. Return the
    owned working tree to clean before starting the next finding.
 5. **Dispositions.** `Won't Fix` requires a confirmed real defect plus a
-   concrete reason permitted by repository policy, such as an unsupported
-   target or disproportionate repair cost; commit standalone registry-only
-   dispositions (`Won't Fix`, `Rejected`, pruning) immediately so dirty edits
-   never carry over. Missing evidence, failed validation, or ownership overlap
-   is a blocker that leaves the entry `Open`, not a disposition. Continue with
-   independent safe units.
+   concrete reason the safe fix is disproportionate (or another repository
+   policy ground such as unsupported targets); commit standalone registry-only
+   dispositions (`Won't Fix`, `Rejected`, or pruning per repository policy)
+   immediately so dirty edits never carry over. Missing evidence, failed validation, or ownership overlap is a blocker
+   that leaves the entry `Open`, not a disposition. Continue with independent
+   safe units.
 6. **Self-review.** After all selected categories finish, re-review
    `starting_HEAD..HEAD` and any uncommitted in-scope paths with the same
    evidence standard. A newly confirmed in-scope defect enters this loop in its
@@ -91,7 +89,7 @@ later:
 
 ## Report
 
-Category order processed, dispositions, fixes, disproven entries removed/
-rejected, `Won't Fix` justifications, validation run, compatibility impact,
-commit hashes and subjects in order, confirmation that versions and tags were
-left unchanged, and the baseline left untouched.
+Category order processed, dispositions, fixes, disproven entries removed or
+rejected, `Won't Fix` justifications, validation run, compatibility impact, commit hashes
+and subjects in order, confirmation that versions and tags were left
+unchanged, and the baseline left untouched.

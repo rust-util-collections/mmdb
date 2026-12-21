@@ -1,6 +1,6 @@
 ---
 name: x-review
-description: Inspect a selected Git scope vertically by review objective category (security last), incrementally reconcile docs/audit.md after each category, and report evidence-backed findings and decisions. Use only when the user explicitly invokes $x-review.
+description: Inspect a selected Git scope vertically by review objective category (security last), incrementally record verified defects in the findings registry after each category, and report evidence-backed results. Use only when the user explicitly invokes $x-review.
 ---
 
 # Review a change
@@ -24,12 +24,12 @@ all writes until the end of the run:
 
 1. Open the registry and use the entry format it already uses.
 2. Append every confirmed finding for the completed category to `Open`,
-   deduplicated by root cause and maintaining `CRITICAL -> LOW` severity order.
-   Record a confirmed defect confined to an unsupported architecture under
-   `Won't Fix` with the affected target and evidence instead of `Open`.
+   deduplicated by root cause and maintaining `CRITICAL -> LOW` severity order
+   (or `Won't Fix` when repository policy specifies that disposition, such as
+   unsupported architectures).
 3. Recheck the existing registry entries that the scope and current category
    cover. Keep a disposition that still holds, revise one whose basis changed,
-   and move/remove an entry per repository policy when its defect no longer
+   and move or remove an entry per repository policy when its defect no longer
    reproduces.
 4. Preserve unrelated entries and the file's structure.
 
@@ -87,30 +87,34 @@ narrow scope has no surface in a category, verify that briefly and advance
 without reordering. Always keep security-related categories (`7`–`9`) after all
 non-security categories (`1`–`6`), with more directly adversarial topics last:
 
-1. **Documentation, Contracts & Metadata Alignment** — guides, rustdoc, specs,
-   examples, and skill/UI metadata vs actual code and contracts.
+1. **Documentation, Contracts & Metadata Alignment** — guides, API docs/rustdoc,
+   specs, examples, and skill/UI metadata vs actual code and contracts.
 2. **API Semantics, Core Domain Logic & Boundary Conditions** — public exports,
-   defaults, invariants, state transitions, edge/range bounds, and reachable
-   incomplete placeholders.
+   defaults, domain invariants, state transitions, edge/range bounds, and
+   reachable incomplete placeholders.
 3. **Persistence, Format Compatibility & Crash Recovery** — multi-step durable
-   transitions, sync/publication order, interrupted-write/torn-tail replay,
-   reopen consistency, and persisted/wire compatibility.
+   transitions, sync/publication order,
+   interrupted-write/torn-tail/staged-root recovery, reopen consistency, and
+   persisted/wire/schema compatibility.
 4. **Error Handling, Failure Propagation & Resource Lifecycle** — typed error
-   classification/chains, fail-stop latches, rollback/cleanup, bounded memory
-   and queues, FD/handle/temp-file cleanup, and teardown.
+   classification/chains, fail-stop latches, partial-failure rollback/cleanup,
+   bounded memory and queues/buffers, FD/handle/temp-file cleanup, and teardown.
 5. **Concurrency, Synchronization & Ordering** — lock order, deadlock/convoy
-   avoidance, lock scope across I/O, wakeup barriers, atomics, and snapshot
-   isolation.
+   avoidance, lock scope across I/O or heavy work, waiter/wakeup barriers,
+   resource/namespace exclusion, atomics, and snapshot isolation.
 6. **Performance, Test Fidelity & Build/CI Gates** — quantified hot/warm-path
-   regressions, regression test coverage/fidelity, parallel-test isolation,
-   `#[allow(...)]`, feature flags, and CI/build parity.
+   regressions, regression test coverage/fidelity, parallel-test and scratch
+   isolation, lint suppressions (such as `#[allow(...)]`), feature flags, and
+   CI/build parity.
 7. **Security I — Memory & Aliasing Safety (`unsafe` Soundness)** — `unsafe`
    blocks, raw pointers, arenas/slabs, FFI/syscalls, `Send`/`Sync`, provenance,
-   aliasing exclusion, and `// SAFETY:` preconditions.
+   aliasing exclusion, and `// SAFETY:` preconditions (or fast-verify language
+   memory-safety guarantees when none exist in scope).
 8. **Security II — Data Storage, Decoding & Untrusted-Record Safety** —
    malformed/truncated persisted or wire records, integer/length/offset
-   overflow and narrowing before allocation/slicing, checksum/CRC/header/tag
-   cross-checks, bounded decoding without amplification, and proof soundness.
+   overflow and narrowing before allocation/slicing,
+   checksum/CRC/header/tag/codec validation, bounded decoding without
+   amplification, and cryptographic/Merkle proof soundness.
 9. **Security III — Isolation, Privilege & Adversarial Boundary Security (last)**
    — path traversal, symlink/FIFO/device substitution, lock/permission
    boundaries, secret/env hygiene, and (when present) command/prompt injection
