@@ -78,11 +78,12 @@ commands explicitly. Each skill's `agents/openai.yaml` preserves explicit-only
 selection with `allow_implicit_invocation: false`.
 
 - [`$x-tidy`](.agents/skills/x-tidy/SKILL.md) — conservatively reconcile verified docs and provably safe code duplicates, committing each validated topic or cluster locally (versions unchanged)
-- [`$x-review`](.agents/skills/x-review/SKILL.md) — review a scope vertically by objective category (security last) and report structured findings and registry verdicts, strictly read-only
-- [`$x-record`](.agents/skills/x-record/SKILL.md) — persist review findings and dispositions into `docs/audit.md` as one registry-only local commit
+- [`$x-review`](.agents/skills/x-review/SKILL.md) — compose `$x-review-audit` → `$x-review-record`: audit a scope, then persist the findings in one registry-only local commit
+- [`$x-review-audit`](.agents/skills/x-review-audit/SKILL.md) — review a scope vertically by objective category (security last) and report structured findings and registry verdicts, strictly read-only
+- [`$x-review-record`](.agents/skills/x-review-record/SKILL.md) — persist review findings and dispositions into `docs/audit.md` as one registry-only local commit
 - [`$x-fix`](.agents/skills/x-fix/SKILL.md) — resolve findings and atomically commit each validated root cause or owned unit vertically by category (security last)
 - [`$x-bump-version`](.agents/skills/x-bump-version/SKILL.md) — check version-bump eligibility and create at most one local bump commit and tag
-- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — compose `$x-tidy` → `$x-review` → `$x-fix` → `$x-record` → `$x-bump-version` over one scope (default: latest commit) under a single ledger
+- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — compose `$x-tidy` → `$x-review-audit` → `$x-fix` → `$x-review-record` → `$x-bump-version` over one scope (default: latest commit) under a single ledger
 
 The [MMDB skill rules](.agents/skill-rules/) link the storage, validation and release contracts.
 

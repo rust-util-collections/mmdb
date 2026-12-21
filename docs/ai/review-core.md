@@ -89,7 +89,7 @@ measure the caller's workload.
 
 Walk vertical review categories in the order below so non-security categories
 complete end-to-end (with immediate per-unit commits in `$x-overhaul` /
-`$x-fix` or logged findings in `$x-review`) before any
+`$x-fix` or logged findings in `$x-review-audit`) before any
 security-related category begins. Within the trailing security categories, keep
 more directly adversarial topics closest to the very end. The *Default* column
 guides reading effort and typical impact—not automatic severity or execution
