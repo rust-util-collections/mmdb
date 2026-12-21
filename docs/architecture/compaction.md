@@ -66,13 +66,7 @@ the install discards that output.
 A new value written while its key is still registered can also be removed
 by a later rewrite. Pending registrations are lost at restart. A positive
 `lazy_delete_compaction_threshold` schedules a sweep when registrations reach
-the threshold. The request belongs to the registrations live at that crossing,
-and a registration added while the registry is still at or above the threshold
-joins it. It is forgotten once every owed registration has been pruned, so a
-registration added later below the threshold never inherits it. While such a
-request is still owed, a flush or sorted ingestion that publishes an SST
-covering an owed key re-arms the sweep, because an earlier pass could not
-inspect that file.
+the threshold; see the [owed-cohort and re-arm rules](../usage.md#compaction-and-properties).
 Registrations that have not joined an owed cohort do not arm a sweep from
 publication, and writes to an active memtable alone do not re-arm it, so neither
 can cause repeated rewrites. The scheduler coalesces a request that arrives

@@ -41,20 +41,9 @@ directories it opens and syncs each new entry's parent before descending
 further. It resolves the directory path so later operations use that
 location even if a symlink in the supplied path changes.
 
-Under the directory lock the opener checks again for an existing store.
-Without `CURRENT`, a canonical store file yields `Corruption`. Canonical
-SST, WAL, and MANIFEST names zero-pad their decimal number to at least six
-digits, so `1000000.sst`, `1000000.wal`, and `MANIFEST-1000000` are
-canonical as well. Any canonical SST or WAL blocks creation, as does any
-canonical MANIFEST other than an uncommitted initial `MANIFEST-000001`.
-Canonical `CURRENT.tmp.<n>` names are unpadded, and every `n != 1` blocks
-creation, including `CURRENT.tmp.0`. Names outside
-these spellings were not written by this engine and do not block creation.
-Creation can retry an interrupted initial publication when all that remains
-is compatible with an uncommitted empty store, that is, an uncommitted
-regular `MANIFEST-000001`, a regular `CURRENT.tmp.1`, or both. A symlink,
-FIFO, socket, directory, or device at either retryable path is rejected
-instead of being followed or truncated by `File::create`. It writes and
+Under the directory lock the opener checks again for an existing store,
+applying the canonical filename and interrupted-create retry rules documented in
+[Open and configure a store](../usage.md#open-and-configure-a-store). It writes and
 syncs the header and initial edit before publishing `CURRENT`.
 [Directory creation](../../src/db/directory.rs) · [Initial MANIFEST](../../src/manifest/version_set.rs)
 
