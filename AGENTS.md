@@ -77,12 +77,11 @@ Invocation arguments are plain prompt text; run the selected skill's preflight
 commands explicitly. Each skill's `agents/openai.yaml` preserves explicit-only
 selection with `allow_implicit_invocation: false`.
 
-- [`$x-tidy-docs`](.agents/skills/x-tidy-docs/SKILL.md) — tidy all project documentation or the specified paths vertically by owning topic, committing each validated unit locally (versions unchanged)
+- [`$x-tidy`](.agents/skills/x-tidy/SKILL.md) — conservatively reconcile verified docs and provably safe code duplicates, committing each validated topic or cluster locally (versions unchanged)
 - [`$x-review`](.agents/skills/x-review/SKILL.md) — review a scope vertically by objective category (security last), incrementally reconcile `docs/audit.md` after each category, and report findings and decisions
 - [`$x-fix`](.agents/skills/x-fix/SKILL.md) — resolve findings and atomically commit each validated root cause or owned unit vertically by category (security last)
 - [`$x-bump-version`](.agents/skills/x-bump-version/SKILL.md) — check version-bump eligibility and create at most one local bump commit and tag
-- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — compose `$x-tidy-docs` → `$x-review` → `$x-fix` → `$x-bump-version` over one scope (default: latest commit) under a single ledger
-- [`$x-tidy-code`](.agents/skills/x-tidy-code/SKILL.md) — merge duplicated and redundant code into its owner cluster by cluster without changing behavior, committing each validated cluster locally (versions unchanged)
+- [`$x-overhaul`](.agents/skills/x-overhaul/SKILL.md) — compose `$x-tidy` → `$x-review` → `$x-fix` → `$x-bump-version` over one scope (default: latest commit) under a single ledger
 
 The [MMDB skill rules](.agents/skill-rules/) link the storage, validation and release contracts.
 

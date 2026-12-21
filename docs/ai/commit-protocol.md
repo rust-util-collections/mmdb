@@ -1,7 +1,7 @@
 # Atomic Commit Protocol
 
 Validation, staging, and immediate incremental local commit rules for
-`$x-fix`, `$x-overhaul`, `$x-tidy-docs`, `$x-tidy-code`, and `$x-bump-version`.
+`$x-tidy`, `$x-fix`, `$x-overhaul`, and `$x-bump-version`.
 Crate version finalization, including the local Git tag, is owned by
 `$x-bump-version` (standalone or Phase 4 of `$x-overhaul`). Use alongside
 `workflow-policy.md`.
@@ -144,7 +144,7 @@ Notes on gate execution:
 
 ## Version and tag
 
-`$x-fix`, `$x-tidy-docs`, and `$x-tidy-code` never bump `Cargo.toml` or create
+`$x-fix` and `$x-tidy` never bump `Cargo.toml` or create
 tags. `$x-bump-version` owns at most one patch bump (`X.Y.Z` → `X.Y.(Z+1)`), run once
 at standalone finalization or once at the end of a composing `$x-overhaul`,
 after the Final repository gate passes with zero in-scope `Open` findings and
