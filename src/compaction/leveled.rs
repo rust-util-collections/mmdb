@@ -1379,7 +1379,7 @@ impl LeveledCompaction {
         // exactly the subset overlapping its own key range (straddlers
         // included), so tombstone visibility stays complete for every key it
         // processes — the cross-sub-task sharing this data structure exists
-        // for (INV-C2a) works correctly with `actual_subs > 1`.
+        // for (C2a) works correctly with `actual_subs > 1`.
         let max_subs = if task.level == 0 {
             1
         } else {

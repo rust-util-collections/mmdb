@@ -2126,8 +2126,12 @@ impl DB {
             //   `manifest_number`/`next_file_number`; an unpublished one left
             //   only an orphan MANIFEST-<n> (also swept), so reusing `<n>` for
             //   a new WAL cannot collide with a live file.
-            // - If rotation later allocates `<n>` again, `write_current_file_tmp`
-            //   truncates that stale temp file before writing and renaming it.
+            // - If orphan removal fails and rotation later allocates `<n>`
+            //   again, `VersionSet::maybe_compact_manifest` opens
+            //   `CURRENT.tmp.<n>` with `create_new(true)`, removes the
+            //   candidate MANIFEST on `AlreadyExists`, and retries with the
+            //   next number (`write_current_file_tmp` is only used for initial
+            //   `CURRENT.tmp.1` creation).
             // Counting these suffixes would instead let one stale temp file
             // push the allocator to its limit and fail the next writable open
             // with "database file numbers exhausted".
@@ -5022,7 +5026,7 @@ impl DB {
     /// Drain L0 down below its compaction trigger. Follows the same
     /// short-lock pick → unlocked I/O → short-lock install → unlocked sync
     /// pattern used by the background compaction thread pool
-    /// (`docs/ai/patterns/concurrency.md` INV-CC4), so this does not
+    /// (`docs/ai/patterns/concurrency.md` CC4), so this does not
     /// stall other `db_mutex` consumers (writers, other compactions, admin
     /// calls) for the duration of the merge I/O — unlike the previous
     /// `do_compaction`, which held the lock for its entire run. Used by the

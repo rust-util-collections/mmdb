@@ -103,8 +103,9 @@ impl DbStats {
             .fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Total key and value bytes returned by point lookups (`get*`); iterator
-    /// reads are not counted.
+    /// Total key and value bytes for point lookups that find a visible value
+    /// (`get*`, `get_many_pinned*`, `with_value`, and `contains_key*`);
+    /// iterator reads are not counted.
     pub fn bytes_read(&self) -> u64 {
         self.reader_shards.iter().fold(0u64, |acc, s| {
             acc.wrapping_add(s.bytes_read.load(Ordering::Relaxed))
