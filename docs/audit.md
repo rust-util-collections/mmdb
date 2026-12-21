@@ -1,6 +1,6 @@
 # Storage-Engine Review Findings
 
-> Maintained by `$x-review`, `$x-fix`, `$x-commit` and `$x-overhaul`. Forms and severities: `docs/ai/review-core.md`.
+> Maintained by `$x-review`, `$x-fix` and `$x-overhaul`. Forms and severities: `docs/ai/review-core.md`.
 >
 > Severities: CRITICAL, HIGH, MEDIUM, LOW.
 >

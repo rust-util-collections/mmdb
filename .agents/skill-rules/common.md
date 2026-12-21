@@ -3,8 +3,8 @@
 Use the [workflow policy](../../docs/ai/workflow-policy.md) for ownership,
 supported architectures and registry dispositions. Select checks from the
 [commit protocol](../../docs/ai/commit-protocol.md) for the affected storage
-operation. `$x-commit` owns any eligible version and tag finalization (run once
-standalone, or once after a composing `$x-overhaul`'s final gate).
+operation. `$x-bump-version` owns any eligible version and tag bump
+(standalone or Phase 4 of `$x-overhaul`).
 
 For repairs and pre-commit validation, select the affected
 [storage operations and proof](../../docs/ai/review-core.md#storage-contract-checks).

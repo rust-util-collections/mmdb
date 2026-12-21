@@ -1,10 +1,10 @@
 # Atomic Commit Protocol
 
 Validation, staging, and immediate incremental local commit rules for
-`$x-commit`, `$x-fix`, `$x-overhaul`, `$x-tidy-docs`, and `$x-tidy-code`.
+`$x-fix`, `$x-overhaul`, `$x-tidy-docs`, `$x-tidy-code`, and `$x-bump-version`.
 Crate version finalization, including the local Git tag, is owned by
-`$x-commit` (run once at standalone finalization, or once after a composing
-`$x-overhaul`'s final gate). Use alongside `workflow-policy.md`.
+`$x-bump-version` (standalone or Phase 4 of `$x-overhaul`). Use alongside
+`workflow-policy.md`.
 
 ## Invocation ledger
 
@@ -15,7 +15,7 @@ earlier commits in the same run):
   in `Cargo.toml` at `HEAD` and in the working tree;
 - staged, unstaged, and untracked baseline paths;
 - **frozen owned paths** (sorted) and planned atomic commit units;
-- for `$x-commit` / `$x-overhaul`: whether shipped library inputs changed since the latest
+- for `$x-bump-version` / `$x-overhaul`: whether shipped library inputs changed since the latest
   `Cargo.toml` version commit and whether the current scope covers or adds
   shipped library changes.
 
@@ -145,7 +145,7 @@ Notes on gate execution:
 ## Version and tag
 
 `$x-fix`, `$x-tidy-docs`, and `$x-tidy-code` never bump `Cargo.toml` or create
-tags. `$x-commit` owns at most one patch bump (`X.Y.Z` → `X.Y.(Z+1)`), run once
+tags. `$x-bump-version` owns at most one patch bump (`X.Y.Z` → `X.Y.(Z+1)`), run once
 at standalone finalization or once at the end of a composing `$x-overhaul`,
 after the Final repository gate passes with zero in-scope `Open` findings and
 zero unreviewed ledger gaps.
@@ -215,7 +215,7 @@ requests it; never force-add gitignored `Cargo.lock`.
 
 ## Final state
 
-Report all new commit hashes/subjects and, when `$x-commit` runs version
+Report all new commit hashes/subjects and, when `$x-bump-version` runs version
 finalization (standalone or via `$x-overhaul`), the version outcome and the
 verified tag name and target commit when a bump was made.
 Owned changes are committed; unrelated baseline files remain untouched.
