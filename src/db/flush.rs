@@ -55,6 +55,8 @@ pub(super) struct FlushQueue {
     before_crash_store: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     on_fail: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_flush_notify: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FlushQueue {
@@ -356,6 +358,10 @@ impl FlushQueue {
                             .store(p.submitted - p.durable, Ordering::Release);
                     }
                     self.changed.notify_all();
+                    #[cfg(test)]
+                    if let Some(hook) = self.after_flush_notify.lock().take() {
+                        hook();
+                    }
                 }
             }
         }
@@ -2084,6 +2090,32 @@ mod tests {
         assert!(
             memtable_contains_any_owed_key(&mem, &owed),
             "older point entry at owed key b past RangeDeletion start must remain eligible"
+        );
+    }
+
+    #[test]
+    fn flush_releases_frozen_memtable_before_publishing_completion() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DB::open(DbOptions::default(), dir.path()).unwrap();
+        db.put(b"first", b"generation").unwrap();
+        let frozen_weak = Arc::downgrade(&db.inner.lock().active_memtable);
+
+        let (notified_tx, notified_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *db.flush_queue.after_flush_notify.lock() = Some(Box::new(move || {
+            notified_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+
+        db.flush().unwrap();
+        notified_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let strong = frozen_weak.strong_count();
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            strong, 0,
+            "flush waiter observed the worker still pinning the frozen memtable"
         );
     }
 }
