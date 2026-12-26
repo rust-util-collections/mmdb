@@ -970,12 +970,10 @@ impl LeveledCompaction {
             return None;
         }
         let max_bytes = Self::max_bytes_for_level(options, level);
-        (size > max_bytes).then(|| {
-            if max_bytes == 0 {
-                f64::INFINITY
-            } else {
-                size as f64 / max_bytes as f64
-            }
+        (size > max_bytes).then_some(if max_bytes == 0 {
+            f64::INFINITY
+        } else {
+            size as f64 / max_bytes as f64
         })
     }
 
